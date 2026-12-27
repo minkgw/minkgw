@@ -11,6 +11,9 @@
 //! Where the authorization servers set a header, the backend gets it as they
 //! set it, although each client sends one of that name and lists it in
 //! `Connection`; without an authorization server, the backend gets none.
+//! Where clients claim another origin, each backend is told the scheme and the
+//! host of the client's own request, whatever it claims, whoever asks for auth
+//! and whatever host the route rewrites to.
 //! However a client spells the host, its request is accounted for alike, and one
 //! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
 //! open route for a wildcard of the host that a config may have beside it.
@@ -22,9 +25,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use minkgw_model_check::search::{Inconclusive, World};
+use rama::extensions::ExtensionsRef;
 use rama::http::body::util::BodyExt;
 use rama::http::{Body, Request};
 use rama::rt::Executor;
+use rama::tls::SecureTransport;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -38,7 +43,7 @@ use minkgw_dataplane_core::tls::PortServerConfigs;
 use minkgw_types::proto::envoy::service::auth::v3::{CheckRequest, OkHttpResponse};
 use minkgw_types::{
     BackendEndpoint, BackendGroup, CompiledConfig, ExternalAuthConfig, HeaderMutation, Listener,
-    MirrorBackend, PathRule, RouteConfig,
+    MirrorBackend, PathRule, RouteConfig, UrlRewriteFilter,
 };
 
 use super::super::client::Upstream;
@@ -60,6 +65,10 @@ const REQUEST: &str = "x-request";
 const CONFIG: &str = "x-config";
 /// The header that an authorization server sets on a request it allows.
 const USER: &str = "x-auth-user";
+/// The host and the scheme that a backend is told the client used.
+const ORIGIN: [&str; 2] = ["x-forwarded-proto", "x-forwarded-host"];
+/// The host that every client sends there.
+const SENT_HOST: &str = "public.example";
 /// Selects the mirror of both configs, which sample different fractions.
 const ROLL: f64 = 0.25;
 
@@ -128,6 +137,11 @@ pub(super) struct Requests {
     pub(super) names_user: bool,
     /// The `Host` fields of each request, in turn.
     pub(super) hosts: &'static [&'static [&'static str]],
+    /// Every other request, from the first on, arrives over TLS. Each client
+    /// sends the other scheme and another host in `ORIGIN`, and names one of
+    /// them in `Connection`, so that it does not count: the scheme with TLS, and
+    /// the host without. The route of both configs rewrites the host.
+    pub(super) claims_origin: bool,
     /// Both configs have a second route, for a wildcard of the host, without
     /// auth and mirrors.
     pub(super) open_wildcard: bool,
@@ -145,6 +159,19 @@ impl Requests {
     /// The `Host` fields of request `n`.
     fn hosts(&self, n: usize) -> &'static [&'static str] {
         self.hosts[n % self.hosts.len()]
+    }
+
+    /// How the events of request `n` name the origin that the authorization
+    /// servers and the backend were told.
+    fn origin(&self, n: usize) -> String {
+        if !self.claims_origin {
+            return String::new();
+        }
+        let host = match is_tls(n) {
+            true => &[SENT_HOST],
+            false => self.hosts(n),
+        };
+        origin([&["https"], host])
     }
 
     fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
@@ -225,6 +252,10 @@ impl Requests {
                 denominator: 100,
             }],
             external_auth_filters: filters(auth.route),
+            url_rewrite: self.claims_origin.then(|| UrlRewriteFilter {
+                hostname: "rewritten.internal".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let open = self.open_wildcard.then(|| RouteConfig {
@@ -365,7 +396,8 @@ impl Account {
             false => users(&[]),
         };
         let name = request.kind.name();
-        format!("r{n} sent to {} by {name}{user}", ip(endpoint))
+        let origin = world.origin(n);
+        format!("r{n} sent to {} by {name}{user}{origin}", ip(endpoint))
     }
 
     /// The events that `step` should lead to.
@@ -396,7 +428,7 @@ impl Account {
                 self.requests.push(Some(InFlight { kind, pool, phase }));
                 let n = self.requests.len() - 1;
                 if world.auth(kind).listener {
-                    return vec![format!("r{n} checked by {}", ip(kind.auth()))];
+                    return vec![checked(n, kind.auth(), &world.origin(n))];
                 }
                 (n, step)
             }
@@ -414,7 +446,7 @@ impl Account {
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
                     let phase = Phase::RouteAuth;
                     *self.in_flight(n) = Some(InFlight { phase, ..request });
-                    return vec![format!("r{n} checked by {}", ip(request.kind.auth()))];
+                    return vec![checked(n, request.kind.auth(), &world.origin(n))];
                 }
                 let mirrored = format!("mirrored to {}", ip(request.kind.mirror()));
                 vec![mirrored, self.send(world, n, request, false)]
@@ -499,20 +531,31 @@ impl Drop for Unfinished {
 }
 
 /// An authorization server that answers when the script says so, and sets
-/// `x-auth-user` on what it allows if `sets_user`. It reports a check that the
+/// `x-auth-user` on what it allows if the world's `names_user`. It reports a check that the
 /// dataplane gives up.
 fn auth_server(
     kind: Kind,
     answers: Waiting<oneshot::Sender<bool>>,
-    sets_user: bool,
+    world: &Requests,
 ) -> AuthHandler {
+    let (sets_user, claims_origin) = (world.names_user, world.claims_origin);
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
         Box::pin(async move {
             let attributes = check.into_inner().attributes.unwrap_or_default();
             let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
             let request = http.headers[REQUEST].parse().expect("a number");
-            record(format!("r{request} checked by {}", ip(kind.auth())));
+            // A header with several values arrives as one, joined by commas.
+            let origin = match claims_origin {
+                true => origin(
+                    ORIGIN
+                        .map(|name| http.headers.get(name).map(String::as_str))
+                        .each_ref()
+                        .map(Option::as_slice),
+                ),
+                false => String::new(),
+            };
+            record(checked(request, kind.auth(), &origin));
             let (answer, answered) = oneshot::channel();
             put(&answers, request, answer);
             let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
@@ -548,9 +591,30 @@ fn users(values: &[&str]) -> String {
     }
 }
 
+/// Whether request `n` arrives over TLS, where clients send an origin.
+fn is_tls(n: usize) -> bool {
+    n.is_multiple_of(2)
+}
+
+/// How a request's event names every value of the two `ORIGIN` headers.
+fn origin(values: [&[&str]; 2]) -> String {
+    let [schemes, hosts] = values;
+    format!(" from {schemes:?} {hosts:?}")
+}
+
+/// The event of an authorization server that gets a check.
+fn checked(n: usize, server: [u8; 4], origin: &str) -> String {
+    format!("r{n} checked by {}{origin}", ip(server))
+}
+
 /// One connection of a backend. It reports each request and the end, and sends
 /// what the script hands it.
-async fn backend(mut io: DuplexStream, address: [u8; 4], exchanges: Waiting<Answers>) {
+async fn backend(
+    mut io: DuplexStream,
+    address: [u8; 4],
+    exchanges: Waiting<Answers>,
+    claims_origin: bool,
+) {
     let (answers, mut script) = mpsc::unbounded_channel();
     let mut raw = Vec::new();
     loop {
@@ -567,7 +631,12 @@ async fn backend(mut io: DuplexStream, address: [u8; 4], exchanges: Waiting<Answ
                 let request = field(REQUEST).parse().expect("a number");
                 let user = users(&fields(&head, USER));
                 let config = field(CONFIG);
-                record(format!("r{request} sent to {} by {config}{user}", ip(address)));
+                let told = ORIGIN.map(|name| fields(&head, name));
+                let origin = match claims_origin {
+                    true => origin([&told[0], &told[1]]),
+                    false => String::new(),
+                };
+                record(format!("r{request} sent to {} by {config}{user}{origin}", ip(address)));
                 put(&exchanges, request, answers.clone());
             }
             Some(answer) = script.recv() => {
@@ -595,23 +664,29 @@ impl Choices for Script {
 
 /// Send request `n` and read the response. Aborting it is what the server does
 /// with a request whose client has left. It has a `Host` field for each of
-/// `hosts`. With `names_user` the client claims
-/// to be a user of its choice, and lists that header in `Connection`.
-async fn client(
-    proxy: Arc<ProxyService>,
-    n: usize,
-    hosts: &'static [&'static str],
-    names_user: bool,
-) {
+/// the world's `hosts`. With `names_user` the client claims to be a user of its
+/// choice, and lists that header in `Connection`. With `claims_origin` it sends
+/// another scheme and host.
+async fn client(proxy: Arc<ProxyService>, n: usize, world: Requests) {
     let pending = Unfinished::new(format!("r{n} stopped"));
     let mut request = Request::builder().uri("/").header(REQUEST, n);
-    for host in hosts {
+    for host in world.hosts(n) {
         request = request.header("host", *host);
     }
-    if names_user {
+    if world.names_user {
         request = request.header("connection", USER).header(USER, "client");
     }
+    if world.claims_origin {
+        let [scheme, host] = ORIGIN;
+        let sent = if is_tls(n) { "http" } else { "https" };
+        request = request.header(scheme, sent).header(host, SENT_HOST);
+        let named = if is_tls(n) { scheme } else { host };
+        request = request.header("connection", named);
+    }
     let request = request.body(Body::empty()).expect("a valid request");
+    if world.claims_origin && is_tls(n) {
+        request.extensions().insert(SecureTransport::default());
+    }
     let mut script = Script(Some(ROLL));
     let response = proxy.handle_with_choices(request, &mut script).await;
     let config = response.headers().get(CONFIG);
@@ -690,7 +765,7 @@ impl RequestHarness {
         let proxy = runtime.block_on(async {
             let mut auth = ExtAuthzClient::with_timeout(Duration::from_secs(60));
             for kind in [Kind::A, Kind::B] {
-                let server = auth_server(kind, Arc::clone(&checks), world.names_user);
+                let server = auth_server(kind, Arc::clone(&checks), world);
                 let channel = auth_in_memory(server).await;
                 auth = auth.with_channel((kind.auth(), 9001).into(), channel);
             }
@@ -704,7 +779,8 @@ impl RequestHarness {
                 // Enough that no request has to dial.
                 for _ in 0..world.requests {
                     let (near, far) = tokio::io::duplex(1 << 12);
-                    tokio::spawn(backend(far, address, Arc::clone(&exchanges)));
+                    let exchanges = Arc::clone(&exchanges);
+                    tokio::spawn(backend(far, address, exchanges, world.claims_origin));
                     client
                         .add_idle(SocketAddr::from((address, PORT)), near)
                         .await;
@@ -767,7 +843,7 @@ impl RequestHarness {
             RequestStep::Publish => {}
             RequestStep::Arrive => {
                 let (proxy, n) = (Arc::clone(&self.proxy), self.clients.len());
-                let request = client(proxy, n, self.world.hosts(n), self.world.names_user);
+                let request = client(proxy, n, self.world.clone());
                 self.clients.push(self.runtime.spawn(request));
             }
             RequestStep::Allow(n) | RequestStep::Deny(n) => {

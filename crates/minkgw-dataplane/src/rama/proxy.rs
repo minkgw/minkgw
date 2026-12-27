@@ -22,7 +22,7 @@ use rama::http::body::util::{BodyExt, Full};
 use rama::http::body::{Frame, SizeHint};
 use rama::http::header::{
     CONNECTION, CONTENT_LENGTH, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, X_FORWARDED_FOR,
-    X_REAL_IP,
+    X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::{
@@ -583,6 +583,22 @@ impl ProxyService {
             return reply_response(reply);
         };
 
+        // Before any filter runs, so that authorization servers, route matches,
+        // mirrors and the backend are all told the same origin, and what a
+        // filter sets stays.
+        #[cfg(all(test, not(coverage)))]
+        let set_origin = !Mutation::SetOriginAfterAuth.is_active();
+        #[cfg(not(all(test, not(coverage))))]
+        let set_origin = true;
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::ReplaceForwardedOrigin.is_active() {
+            req.headers_mut().remove(X_FORWARDED_PROTO);
+            req.headers_mut().remove(X_FORWARDED_HOST);
+        }
+        if set_origin {
+            set_forwarded_origin(req.headers_mut(), socket_is_tls, &raw_host_owned);
+        }
+
         // HTTP/2 carries the authority in `:authority`, not a `Host` header;
         // the backend must still see the client's authority, not ours.
         let authority = if req.headers().contains_key(HOST) {
@@ -976,7 +992,7 @@ impl ProxyService {
         let h2_upstream = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
         strip_hop_by_hop_headers(&mut headers, is_upgrade && !h2_upstream, h2_upstream);
 
-        // Headers the backend sees: forwarded-for, host rewrite and the
+        // Headers the backend sees: the forwarded set, host rewrite and the
         // route's mutations, applied once; retries reuse the result.
         if let Some(ip) = peer_ip
             && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
@@ -992,6 +1008,19 @@ impl ProxyService {
             };
             headers.insert(X_FORWARDED_FOR, xff);
             headers.insert(X_REAL_IP, ip_value);
+        }
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::SetOriginAfterAuth.is_active()
+            && let Some((_, ctx)) = &auth_ctx
+        {
+            set_forwarded_origin(&mut headers, ctx.socket_is_tls, &ctx.raw_host);
+        }
+        #[cfg(all(test, not(coverage)))]
+        if Mutation::ForwardRewrittenHost.is_active()
+            && let Some(rewritten) = &plan.rewrite_hostname
+            && let Ok(rewritten) = HeaderValue::from_str(rewritten)
+        {
+            headers.insert(X_FORWARDED_HOST, rewritten);
         }
         if let Some(new_host) = &plan.rewrite_hostname
             && let Ok(v) = HeaderValue::from_str(new_host)
@@ -1458,6 +1487,22 @@ fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
     let mut buf = arrayvec::ArrayString::<45>::new();
     let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{ip}"));
     buf
+}
+
+/// Name the client's host in `X-Forwarded-Host` and, on a TLS connection,
+/// `https` in `X-Forwarded-Proto`, each only if the request does not have the
+/// header: a load balancer in front of the Gateway knows better what the client
+/// used. Without TLS nothing is known about the client's scheme.
+fn set_forwarded_origin(headers: &mut HeaderMap, is_tls: bool, host: &str) {
+    if is_tls && !headers.contains_key(X_FORWARDED_PROTO) {
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+    }
+    if !headers.contains_key(X_FORWARDED_HOST)
+        && !host.is_empty()
+        && let Ok(host) = HeaderValue::from_str(host)
+    {
+        headers.insert(X_FORWARDED_HOST, host);
+    }
 }
 
 fn access_log(
@@ -3786,6 +3831,219 @@ mod tests {
             cookies,
             vec!["a=1; Path=/; HttpOnly", "b=2; Path=/; Secure"]
         );
+    }
+
+    /// A proxy for `broker.example.test` with one route to `addr`, which
+    /// `configure` may change along with the listener. `auth` is the address of
+    /// the authorization server `auth-ns/bridge`.
+    fn proxy_for_origin_tests(
+        addr: SocketAddr,
+        auth: SocketAddr,
+        configure: impl FnOnce(
+            &mut minkgw_dataplane_core::router::PathRoute,
+            &mut minkgw_dataplane_core::router::ListenerBucket,
+        ),
+    ) -> ProxyService {
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket};
+
+        let mut route = simple_route("default", "svc", addr.port());
+        let mut bucket = ListenerBucket {
+            listener_hostname: Arc::from(""),
+            exact: std::iter::empty().collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+        configure(&mut route, &mut bucket);
+        let routes = HostRoutes {
+            exact_map: std::iter::empty().collect(),
+            rules: vec![route],
+            catch_all: None,
+        };
+        bucket.exact = [("broker.example.test".to_string(), routes)]
+            .into_iter()
+            .collect();
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        for (namespace, name, port, addr) in [
+            ("default", "svc", addr.port(), addr),
+            ("auth-ns", "bridge", 9001, auth),
+        ] {
+            snap.namespaced_lbs.insert(
+                (Arc::from(namespace), Arc::from(name), port),
+                Arc::new(Pool::new([addr])),
+            );
+        }
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        ProxyService::new(
+            slot,
+            test_metrics(),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        )
+    }
+
+    /// A request to `broker.example.test:8443`. With `claims` it carries two
+    /// values of its own for both headers.
+    fn origin_request(is_tls: bool, claims: Option<&str>) -> Request {
+        let mut request = Request::builder()
+            .uri("http://broker.example.test:8443/")
+            .header(HOST, "broker.example.test:8443");
+        if let Some(scheme) = claims {
+            for scheme in [scheme, "gopher"] {
+                request = request
+                    .header("x-forwarded-proto", scheme)
+                    .header("x-forwarded-host", "bank.example");
+            }
+        }
+        let request = request.body(Body::empty()).unwrap();
+        if is_tls {
+            request.extensions().insert(SecureTransport::default());
+        }
+        request
+    }
+
+    fn values(headers: &HeaderMap, name: &str) -> Vec<HeaderValue> {
+        headers.get_all(name).iter().cloned().collect()
+    }
+
+    /// Portus#7: a backend behind an HTTPS listener saw no `X-Forwarded-Proto`,
+    /// so it built `http://` links for HTTPS clients. The request's own values
+    /// stay, because a load balancer in front of the Gateway can have set them.
+    /// Over plain HTTP a missing scheme stays missing: an application that
+    /// redirects `http` would no longer answer health checks with 200.
+    #[tokio::test]
+    async fn backend_learns_the_scheme_and_host_and_keeps_those_of_a_load_balancer() {
+        use minkgw_dataplane_core::router::UrlRewriteConfig;
+
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        let proxy = proxy_for_origin_tests(addr, addr, |route, _| {
+            // `X-Forwarded-Host` is what the client asked for, before any rewrite.
+            route.url_rewrite = Some(UrlRewriteConfig {
+                hostname: Some(Arc::from("backend.internal")),
+                path: None,
+                path_type: String::new(),
+            });
+        });
+        let own_host = ["broker.example.test:8443"].as_slice();
+        let sent_host = ["bank.example"; 2].as_slice();
+        for (is_tls, sent, scheme, host) in [
+            (true, None, ["https"].as_slice(), own_host),
+            (true, Some("http"), &["http", "gopher"], sent_host),
+            (false, None, &[], own_host),
+            (false, Some("https"), &["https", "gopher"], sent_host),
+        ] {
+            let resp = proxy.handle(origin_request(is_tls, sent)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let got = captured.lock().await.pop().expect("one backend request");
+            let told = |name| values(&got.headers, name);
+            assert_eq!(told("x-forwarded-proto"), scheme, "{is_tls} {sent:?}");
+            assert_eq!(told("x-forwarded-host"), host, "{is_tls} {sent:?}");
+            assert_eq!(got.host.as_deref(), Some("backend.internal"));
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_host_is_the_http2_authority_and_a_route_can_override_the_headers() {
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        let request = || {
+            let req = Request::builder()
+                .uri("https://broker.example.test/")
+                .version(Version::HTTP_2)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions().insert(SecureTransport::default());
+            req
+        };
+        let proxy = proxy_for_origin_tests(addr, addr, |_, _| {});
+        proxy.handle(request()).await;
+        let got = captured.lock().await.pop().expect("one backend request");
+        assert_eq!(got.headers["x-forwarded-host"], "broker.example.test");
+        assert_eq!(got.headers["x-forwarded-proto"], "https");
+
+        let proxy = proxy_for_origin_tests(addr, addr, |route, _| {
+            route.request_headers_set = Arc::new(vec![(
+                http::HeaderName::from_static("x-forwarded-proto"),
+                http::HeaderValue::from_static("wss"),
+            )]);
+            route.request_headers_remove =
+                Arc::new(vec![http::HeaderName::from_static("x-forwarded-host")]);
+        });
+        proxy.handle(request()).await;
+        let got = captured.lock().await.pop().expect("one backend request");
+        assert_eq!(got.headers["x-forwarded-proto"], "wss");
+        assert!(!got.headers.contains_key("x-forwarded-host"));
+    }
+
+    /// The authorization server decides about the origin that the backend is
+    /// told, and may replace it.
+    #[tokio::test]
+    async fn an_authorization_server_is_told_the_same_origin_as_the_backend_and_can_replace_it() {
+        use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+
+        let filters = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth-ns"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        for at_listener in [true, false] {
+            for replaces in [false, true] {
+                let checks = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let checks_bg = Arc::clone(&checks);
+                let (auth, _) = spawn_proxy_auth_server(Arc::new(move |check| {
+                    let attributes = check.into_inner().attributes.unwrap_or_default();
+                    let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
+                    checks_bg.lock().unwrap().push(http.headers);
+                    let own = [
+                        envoy_hv("x-forwarded-proto", "wss", None),
+                        envoy_hv("x-forwarded-host", "public.example", None),
+                    ];
+                    let headers = own.into_iter().filter(|_| replaces).collect();
+                    Box::pin(async move {
+                        Ok(tonic::Response::new(CheckResponse {
+                            status: Some(Default::default()),
+                            http_response: Some(HttpResponse::OkResponse(OkHttpResponse {
+                                headers,
+                                ..Default::default()
+                            })),
+                        }))
+                    })
+                }))
+                .await;
+                let proxy = proxy_for_origin_tests(addr, auth, |route, bucket| {
+                    if at_listener {
+                        bucket.external_auth_filters = Arc::clone(&filters);
+                    } else {
+                        route.external_auth_filters = Arc::clone(&filters);
+                    }
+                });
+
+                let resp = proxy.handle(origin_request(true, None)).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let check = checks.lock().unwrap().pop().expect("one check");
+                assert_eq!(check["x-forwarded-proto"], "https", "{at_listener}");
+                assert_eq!(check["x-forwarded-host"], "broker.example.test:8443");
+                let got = captured.lock().await.pop().expect("one backend request");
+                let (scheme, host) = match replaces {
+                    true => ("wss", "public.example"),
+                    false => ("https", "broker.example.test:8443"),
+                };
+                assert_eq!(values(&got.headers, "x-forwarded-proto"), [scheme]);
+                assert_eq!(values(&got.headers, "x-forwarded-host"), [host]);
+            }
+        }
     }
 
     #[tokio::test]

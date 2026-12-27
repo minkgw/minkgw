@@ -460,6 +460,8 @@ async fn a_mirror_receives_the_payload_of_the_primary() {
                 assert_eq!(request.target(), "POST /submit?q=1", "{case}");
                 assert_eq!(request.header("host"), Some(HOST), "{case}");
                 assert_eq!(request.header("x-case"), Some("1"), "{case}");
+                assert_eq!(request.header("x-forwarded-proto"), None, "{case}");
+                assert_eq!(request.header("x-forwarded-host"), Some(HOST), "{case}");
                 assert_eq!(
                     request.header("x-auth-user"),
                     auth.map(|_| "alice"),
@@ -729,6 +731,63 @@ async fn unannounced_trailers_survive_a_retry_and_reach_the_mirror() {
         let expected = [("x-a", "1"), ("x-b", "2")].map(|(n, v)| (n.into(), v.into()));
         assert_eq!(request.trailers, expected);
         assert_eq!(request.body, b"hello");
+    }
+}
+
+/// An authorization server replaces the host that the backend is told, and the
+/// route the scheme. The retry repeats both, and nothing of what the client
+/// sent is left.
+#[tokio::test]
+async fn a_retry_repeats_the_origin_that_auth_and_the_route_set() {
+    for at_listener in [true, false] {
+        let answers = vec![Answer::Whole(UNAVAILABLE), Answer::Whole(OK)];
+        let primary = Peer::spawn(answers).await;
+        let (auth_addr, auth_calls) = spawn_auth_grpc(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    headers: vec![envoy_hv("x-forwarded-host", "public.example", None)],
+                    ..Default::default()
+                })))
+            })
+        }))
+        .await;
+        let mut route = primary_route(primary.addr);
+        route.max_retries = 1;
+        route.retry_codes = Arc::new(vec![503]);
+        route.request_headers_set = Arc::new(vec![(
+            http::HeaderName::from_static("x-forwarded-proto"),
+            http::HeaderValue::from_static("wss"),
+        )]);
+        let filters = Arc::new(vec![grpc_filter("auth", "authz", 9001, 0)]);
+        if !at_listener {
+            route.external_auth_filters = Arc::clone(&filters);
+        }
+        let mut bucket = listener(HOST, vec![route]);
+        if at_listener {
+            bucket.external_auth_filters = filters;
+        }
+        let gateway = serve(snapshot(
+            vec![bucket],
+            &[
+                ("default", "primary", primary.addr),
+                ("auth", "authz", auth_addr),
+            ],
+        ))
+        .await;
+
+        let request = format!(
+            "GET / HTTP/1.1\r\nhost: {HOST}\r\nx-forwarded-proto: https\r\n\
+             x-forwarded-host: bank.example\r\n\r\n"
+        );
+        let response = exchange(gateway, &[request.as_bytes()]).await;
+        assert_eq!(response.body, b"primary", "{at_listener}");
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1, "{at_listener}");
+        for attempt in primary.requests(2).await {
+            let told = |name| attempt.header(name);
+            assert_eq!(told("x-forwarded-host"), Some("public.example"));
+            assert_eq!(told("x-forwarded-proto"), Some("wss"));
+            assert_eq!(told("host"), Some(HOST));
+        }
     }
 }
 
