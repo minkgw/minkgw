@@ -747,14 +747,26 @@ pub struct ProxySnapshot {
     /// BackendTLSPolicy: per-backend TLS state keyed by `(namespace, service, port)`.
     /// Absence means no policy targets the backend; `Invalid` fails closed.
     pub backend_tls: HashMap<NamespacedBackendKey, BackendTlsEntry>,
-    /// Prebuilt HTTP/1.1 `rustls::ClientConfig`s for `RequestMirror` targets
+    /// Prebuilt HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s (or cached
+    /// prebuild failure reasons under `enforce`) for `RequestMirror` targets
     /// governed by a valid `BackendTLSPolicy`, built once per snapshot in
-    /// `apply_config` to avoid rebuilding trust roots and client credentials
-    /// on the primary request path.
-    pub mirror_tls_configs: HashMap<NamespacedBackendKey, Arc<rustls::ClientConfig>>,
+    /// `apply_config` to avoid rebuilding trust roots, client credentials, or
+    /// re-parsing blocked bundles on the primary request path.
+    pub mirror_tls_configs:
+        HashMap<NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
+    /// Compiled per-Gateway TLS crypto policy (backend `enforce` / `audit`).
+    pub tls_policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    /// True when `GatewayBackendTls.cert_blocked == true` for this Gateway;
+    /// outbound backend TLS dials fail closed across HTTP, `RequestMirror`,
+    /// and `ext_authz`.
+    pub backend_client_cert_blocked: bool,
+    /// Monotonically increasing snapshot publication counter assigned by
+    /// `publish_config` (`0` for hand-built test snapshots). Used to stop
+    /// stale in-flight snapshots from rolling `active_policy_key` backwards.
+    pub policy_generation: u64,
     /// Fingerprint of the endpoint set each `Pool` was built from.
     /// `apply_config` reuses the existing `Pool` (and its health state) when
     /// the signature is unchanged.
@@ -763,6 +775,21 @@ pub struct ProxySnapshot {
 }
 
 impl ProxySnapshot {
+    /// Precomputed key summarizing the active backend TLS policy enforcement
+    /// state and `backend_client_cert_blocked` flag (`0` when neither applies).
+    #[inline]
+    pub fn backend_tls_policy_key(&self) -> u64 {
+        let pol_key = self
+            .tls_policy
+            .as_deref()
+            .map_or(0, crate::tls_policy::CompiledTlsPolicy::backend_enforce_key);
+        if self.backend_client_cert_blocked {
+            (pol_key ^ 0x517c_c1b7_2722_0a95) | 1
+        } else {
+            pol_key
+        }
+    }
+
     /// Look up the endpoint `Pool` for `(namespace, service, port)`.
     ///
     /// When `namespace` is non-empty, performs an exact namespaced lookup so
@@ -778,14 +805,14 @@ impl ProxySnapshot {
         self.lbs.get(&(Arc::from(service), port)).cloned()
     }
 
-    /// Look up a snapshot-cached HTTP/1.1 `rustls::ClientConfig` for a
-    /// `RequestMirror` target.
+    /// Look up a snapshot-cached HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]
+    /// (or cached prebuild failure reason) for a `RequestMirror` target.
     pub fn lookup_mirror_tls_config(
         &self,
         namespace: &str,
         service: &str,
         port: u16,
-    ) -> Option<Arc<rustls::ClientConfig>> {
+    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, String>> {
         if !namespace.is_empty() {
             return self
                 .mirror_tls_configs
@@ -796,12 +823,12 @@ impl ProxySnapshot {
             .mirror_tls_configs
             .get(&(Arc::from(""), Arc::from(service), port))
         {
-            return Some(Arc::clone(cfg));
+            return Some(cfg.clone());
         }
         self.mirror_tls_configs
             .iter()
             .find(|((_, svc, p), _)| svc.as_ref() == service && *p == port)
-            .map(|(_, cfg)| Arc::clone(cfg))
+            .map(|(_, cfg)| cfg.clone())
     }
 
     /// Look up `BackendTlsEntry` by exact `(namespace, service, port)`.
@@ -862,6 +889,9 @@ impl Default for ProxySnapshot {
             backend_tls: HashMap::new(),
             mirror_tls_configs: HashMap::new(),
             backend_client_cert: None,
+            tls_policy: None,
+            backend_client_cert_blocked: false,
+            policy_generation: 0,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }

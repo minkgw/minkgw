@@ -1066,16 +1066,32 @@ pub fn build_backend_tls_map_from_proto(
     tls_map
 }
 
-/// Prebuild HTTP/1.1 `rustls::ClientConfig`s once per snapshot for every unique
-/// `RequestMirror` target governed by a valid `BackendTLSPolicy`, so mirrored
-/// requests reuse the cached config instead of rebuilding trust roots and client
-/// credentials on the primary request path.
+/// Monotonic snapshot publication counter preventing stale in-flight snapshots
+/// from rolling `active_policy_key` backwards across workers.
+fn next_policy_generation() -> u64 {
+    static NEXT_POLICY_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    NEXT_POLICY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Prebuild HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s (or cache prebuild
+/// errors under `enforce`) once per snapshot for every unique `RequestMirror`
+/// target governed by a valid `BackendTLSPolicy`, so mirrored requests reuse
+/// the cached result instead of rebuilding trust roots, client credentials, or
+/// re-parsing blocked bundles on the primary request path.
 pub fn build_mirror_tls_configs_from_proto(
     routes: &[minkgw_types::RouteConfig],
     backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
     client_identity: Option<&crate::router::ClientIdentity>,
-) -> HashMap<crate::router::NamespacedBackendKey, Arc<rustls::ClientConfig>> {
+    enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+    client_cert_blocked: bool,
+) -> HashMap<crate::router::NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>
+{
     use crate::router::BackendTlsEntry;
+
+    if client_cert_blocked {
+        return HashMap::new();
+    }
 
     let mut configs = HashMap::new();
     for route in routes {
@@ -1104,15 +1120,20 @@ pub fn build_mirror_tls_configs_from_proto(
             let Some(BackendTlsEntry::Valid(info)) = entry else {
                 continue;
             };
-            match crate::tls::build_mirror_tls_client_config(info, client_identity) {
+            match crate::tls::build_mirror_tls_client_config_for_policy(
+                info,
+                client_identity,
+                enforce,
+            ) {
                 Ok(cfg) => {
-                    configs.insert(key, cfg);
+                    configs.insert(key, Ok(cfg));
                 }
                 Err(e) => {
                     warn!(
                         "failed to prebuild TLS config for mirror {}/{}:{}: {}",
                         mb.service_namespace, mb.service_name, port, e
                     );
+                    configs.insert(key, Err(e));
                 }
             }
         }
@@ -1327,7 +1348,7 @@ pub fn build_backend_client_cert_from_proto(
     }
     if entry.cert_blocked {
         warn!(
-            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); omitting client identity (TLSRoute upstream dials will fail closed)",
+            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); outbound TLS dials will fail closed",
             gateway.0, gateway.1
         );
         return None;
@@ -1990,14 +2011,20 @@ fn publish_config(
     let new_backend_tls = new_l4.backend_tls.clone();
     let new_backend_client_cert = build_backend_client_cert_from_proto(config, gateway);
     let new_backend_client_cert_blocked = is_backend_client_cert_blocked(config, gateway);
+    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    let backend_enforce = gateway_tls_policy
+        .as_deref()
+        .and_then(|p| p.enforce_backend.as_ref());
     let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
         &config.routes,
         &new_backend_tls,
         new_backend_client_cert.as_deref(),
+        backend_enforce,
+        new_backend_client_cert_blocked,
     );
     new_l4.client_identity = new_backend_client_cert.clone();
     new_l4.client_cert_blocked = new_backend_client_cert_blocked;
-    new_l4.tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    new_l4.tls_policy = gateway_tls_policy.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::Lbs);
@@ -2010,6 +2037,9 @@ fn publish_config(
         backend_tls: new_backend_tls,
         mirror_tls_configs: new_mirror_tls_configs,
         backend_client_cert: new_backend_client_cert,
+        tls_policy: gateway_tls_policy,
+        backend_client_cert_blocked: new_backend_client_cert_blocked,
+        policy_generation: next_policy_generation(),
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));
@@ -8653,7 +8683,14 @@ mod tests {
         assert_eq!(policy.enforce_digest, "deadbeef12345678");
         assert!(policy.enforce_frontend.is_some());
         assert!(policy.enforce_backend.is_some());
-        assert!(state.snapshot.load().backend_client_cert.is_none());
+        let snap = state.snapshot.load();
+        assert!(snap.backend_client_cert.is_none());
+        assert!(snap.backend_client_cert_blocked);
+        assert!(
+            snap.tls_policy.as_ref().is_some_and(
+                |p| p.enforce_digest == "deadbeef12345678" && p.enforce_backend.is_some()
+            )
+        );
 
         // 2. Follow-up config with P-384 HTTPS listener succeeds over real TLS.
         apply_config_for_gateway(make_config(&p384_cert, &p384_key), &state, ("ns", "gw")).unwrap();
