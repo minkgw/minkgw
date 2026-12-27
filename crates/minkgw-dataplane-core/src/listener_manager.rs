@@ -520,6 +520,9 @@ pub(crate) mod tests {
             routes: HashMap::new(),
             tls_mode: TlsMode::Passthrough,
             cert: None,
+            terminate_server_config: None,
+            cert_blocked: false,
+            terminate_config_key: None,
             listener_port: 0,
         });
         let mut s = Scenario::new(&[]);

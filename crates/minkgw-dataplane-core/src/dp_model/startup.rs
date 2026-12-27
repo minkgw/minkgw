@@ -141,11 +141,20 @@ impl Config {
             ..Default::default()
         };
         let gateway_tls_crypto_policies = match self {
-            Self::Enforce | Self::Audit => vec![GatewayTlsCryptoPolicy {
+            Self::Enforce => vec![GatewayTlsCryptoPolicy {
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
-                enforce: (self == Self::Enforce).then(rules),
-                audit: (self == Self::Audit).then(rules),
+                enforce: Some(rules()),
+                enforce_policy_digest: "deadbeef12345678".into(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+                ..Default::default()
+            }],
+            Self::Audit => vec![GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                audit: Some(rules()),
+                enforce_policy_digest: minkgw_types::DIGEST_DEFAULT.into(),
+                audit_policy_digest: "0123456789abcdef".into(),
                 ..Default::default()
             }],
             _ => Vec::new(),

@@ -559,12 +559,13 @@ async fn terminated() -> Terminated {
     let backend = Peer::open();
     let upstream = backend.proxy_end();
     let ended = Ended::default();
+    let server_config = crate::tls::build_tls_terminate_server_config(cert, None).unwrap();
     let limit = limited({
         let ended = Arc::clone(&ended);
         async move {
             let session = terminate_tls(
                 transport,
-                cert,
+                server_config,
                 BACKEND,
                 unlimited(),
                 async { Ok(upstream) },
@@ -713,11 +714,21 @@ fn terminate<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let server_config = crate::tls::build_tls_terminate_server_config(cert, None).unwrap();
+    let backend_tls = backend_tls.map(|(h, c)| (h, c, None));
     let limit = Arc::new(Semaphore::new(1));
     let permit = Arc::clone(&limit).try_acquire_owned().unwrap();
     let session = tokio::spawn(async move {
         let _permit = permit;
-        let ended = terminate_tls(client, cert, BACKEND, connect_limit, connect, backend_tls).await;
+        let ended = terminate_tls(
+            client,
+            server_config,
+            BACKEND,
+            connect_limit,
+            connect,
+            backend_tls,
+        )
+        .await;
         ended.map(|_| ()).map_err(|e| e.to_string())
     });
     (session, limit)

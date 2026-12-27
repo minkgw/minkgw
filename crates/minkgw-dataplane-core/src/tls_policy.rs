@@ -564,17 +564,28 @@ impl CompiledTlsPolicy {
                     policy.gateway_namespace, policy.gateway_name
                 )
             })?;
-        let canonical_audit = policy
-            .audit
-            .as_ref()
-            .map(validate_and_canonicalize_rule_set)
-            .transpose()
-            .map_err(|e| {
-                format!(
-                    "Gateway {}/{} invalid audit rule set: {e}",
-                    policy.gateway_namespace, policy.gateway_name
-                )
-            })?;
+        let canonical_audit = match policy.audit.as_ref() {
+            None => None,
+            Some(audit) => match validate_and_canonicalize_rule_set(audit) {
+                Ok(canonical) => Some(canonical),
+                Err(e) => {
+                    if minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(audit).is_ok()
+                    {
+                        log::warn!(
+                            "Gateway {}/{} carries a legacy v0.8.0 audit rule set incompatible with strict cross-version validation ({e}); ignoring audit rule set",
+                            policy.gateway_namespace,
+                            policy.gateway_name
+                        );
+                        None
+                    } else {
+                        return Err(format!(
+                            "Gateway {}/{} invalid audit rule set: {e}",
+                            policy.gateway_namespace, policy.gateway_name
+                        ));
+                    }
+                }
+            },
+        };
 
         let enforce_digest = match &canonical_enforce {
             Some(_) => {
@@ -2856,13 +2867,62 @@ mod tests {
         );
         assert_eq!(enforce.protocol_versions, &[&rustls::version::TLS12]);
 
+        #[derive(Debug)]
+        struct RecordingSigningKey {
+            inner: Arc<dyn SigningKey>,
+            chosen: Arc<Mutex<Vec<SignatureScheme>>>,
+        }
+
+        impl SigningKey for RecordingSigningKey {
+            fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+                let signer = self.inner.choose_scheme(offered)?;
+                self.chosen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(signer.scheme());
+                Some(signer)
+            }
+
+            fn algorithm(&self) -> SignatureAlgorithm {
+                self.inner.algorithm()
+            }
+
+            fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+                self.inner.public_key()
+            }
+        }
+
+        #[derive(Debug)]
+        struct FixedCertResolver(Arc<rustls::sign::CertifiedKey>);
+
+        impl rustls::server::ResolvesServerCert for FixedCertResolver {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let base_key = crate::tls::crypto_provider()
+            .key_provider
+            .load_private_key(leaf_key_der)
+            .unwrap();
+        let chosen_schemes = Arc::new(Mutex::new(Vec::new()));
+        let recording_key: Arc<dyn SigningKey> = Arc::new(RecordingSigningKey {
+            inner: base_key,
+            chosen: Arc::clone(&chosen_schemes),
+        });
+        let policy_key: Arc<dyn SigningKey> =
+            Arc::new(PolicySigningKey::new(recording_key, &enforce, None));
+        let certified_key = Arc::new(rustls::sign::CertifiedKey::new(vec![leaf_der], policy_key));
+
         let server_cfg = Arc::new(
             ServerConfig::builder_with_provider(Arc::clone(&enforce.provider))
                 .with_protocol_versions(enforce.protocol_versions)
                 .unwrap()
                 .with_no_client_auth()
-                .with_single_cert(vec![leaf_der], leaf_key_der)
-                .unwrap(),
+                .with_cert_resolver(Arc::new(FixedCertResolver(certified_key))),
         );
         let client_cfg = Arc::new(
             ClientConfig::builder_with_provider(crate::tls::crypto_provider())
@@ -2893,5 +2953,104 @@ mod tests {
 
         assert_eq!(server_proto, Some(rustls::ProtocolVersion::TLSv1_2));
         assert_eq!(client_proto, Some(rustls::ProtocolVersion::TLSv1_2));
+        let recorded = chosen_schemes.lock().unwrap().clone();
+        assert!(
+            !recorded.is_empty(),
+            "PolicySigningKey must record at least one chosen signature scheme"
+        );
+        for scheme in &recorded {
+            assert!(
+                matches!(
+                    *scheme,
+                    SignatureScheme::RSA_PKCS1_SHA256 | SignatureScheme::RSA_PKCS1_SHA384
+                ),
+                "expected PKCS#1-only scheme, got {scheme:?} (all recorded: {recorded:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v080_audit_rules_are_ignored_while_preserving_enforce() {
+        let legacy_audits = [
+            (
+                "tls12_rsa_suite_with_ecdsa_sig",
+                TlsCryptoRuleSet {
+                    cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string()],
+                    signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "tls13_suite_with_pkcs1_sig",
+                TlsCryptoRuleSet {
+                    cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+                    signature_algorithms: vec!["rsa_pkcs1_sha256".to_string()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "hybrid_kx_with_tls12_rsa_suite",
+                TlsCryptoRuleSet {
+                    kx_groups: vec!["X25519MLKEM768".to_string()],
+                    cipher_suites: vec!["TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string()],
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        let valid_enforce = p256_blocked_rule_set();
+
+        for (label, audit_rs) in legacy_audits {
+            // Standalone audit-only policy
+            let standalone = CompiledTlsPolicy::compile_from_proto(&GatewayTlsCryptoPolicy {
+                gateway_namespace: "infra".to_string(),
+                gateway_name: "gw".to_string(),
+                enforce: None,
+                audit: Some(audit_rs.clone()),
+                enforce_policy_digest: DIGEST_DEFAULT.to_string(),
+                audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+            })
+            .unwrap_or_else(|e| panic!("{label} standalone should ignore legacy audit: {e}"));
+            assert!(standalone.enforce_frontend.is_none(), "{label}");
+            assert!(standalone.enforce_backend.is_none(), "{label}");
+            assert!(standalone.audit_frontend.is_none(), "{label}");
+            assert!(standalone.audit_backend.is_none(), "{label}");
+            assert_eq!(standalone.enforce_digest, DIGEST_DEFAULT, "{label}");
+            assert_eq!(standalone.audit_digest, DIGEST_NONE, "{label}");
+
+            // Alongside a valid enforce rule set: enforce stays intact, audit is ignored
+            let with_enforce = CompiledTlsPolicy::compile_from_proto(&GatewayTlsCryptoPolicy {
+                gateway_namespace: "infra".to_string(),
+                gateway_name: "gw".to_string(),
+                enforce: Some(valid_enforce.clone()),
+                audit: Some(audit_rs),
+                enforce_policy_digest: "1111222233334444".to_string(),
+                audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+            })
+            .unwrap_or_else(|e| panic!("{label} with enforce should ignore legacy audit: {e}"));
+            assert!(with_enforce.enforce_frontend.is_some(), "{label}");
+            assert!(with_enforce.enforce_backend.is_some(), "{label}");
+            assert!(with_enforce.audit_frontend.is_none(), "{label}");
+            assert!(with_enforce.audit_backend.is_none(), "{label}");
+            assert_eq!(with_enforce.enforce_digest, "1111222233334444", "{label}");
+            assert_eq!(with_enforce.audit_digest, DIGEST_NONE, "{label}");
+        }
+
+        // Truly invalid audit (min_rsa_bits: 1024) must still fail closed.
+        let invalid = CompiledTlsPolicy::compile_from_proto(&GatewayTlsCryptoPolicy {
+            gateway_namespace: "infra".to_string(),
+            gateway_name: "gw".to_string(),
+            enforce: None,
+            audit: Some(TlsCryptoRuleSet {
+                min_rsa_bits: 1024,
+                ..Default::default()
+            }),
+            enforce_policy_digest: DIGEST_DEFAULT.to_string(),
+            audit_policy_digest: "aaaabbbbccccdddd".to_string(),
+        });
+        assert!(
+            invalid.is_err(),
+            "truly invalid audit rule set (min_rsa_bits: 1024) must return Err"
+        );
     }
 }
