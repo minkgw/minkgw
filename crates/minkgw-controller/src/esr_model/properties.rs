@@ -14,6 +14,10 @@
 //! - The compiled config reaches every Service that a `BackendTLSPolicy` in the
 //!   cluster targets over TLS, as the policy with precedence says, or not at all
 //!   if that one has no valid CA, at a resting place.
+//! - The compiled config dials the endpoints of a Service port that the
+//!   Service's EndpointSlices in the cluster give it, at a resting place.
+//! - A Service or EndpointSlice step that changes the compiled config wakes the
+//!   compiler.
 //! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
 //!   type, status)` conditions and advances appropriately on transitions and
 //!   newly added conditions across every controller `/status` write.
@@ -555,6 +559,109 @@ pub(crate) fn check_backend_tls_applied(
                 backend.port
             ));
         }
+    }
+    Ok(())
+}
+
+/// Property 8: at a resting place, the compiled endpoints of a Service port are
+/// the ready ones of the EndpointSlice ports with its name, each at the number
+/// that its slice says. If there are none and `targetPort` is not a name, they
+/// are those at that number. It is read from the cluster, because a fresh
+/// controller resolves a port in the same wrong way.
+pub(crate) fn check_backend_endpoints(
+    cluster: &Cluster,
+    store: &ConfigStore,
+) -> Result<(), String> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    for backend in &compile_config(store).backends {
+        let (namespace, name) = (&backend.service_namespace, &backend.service_name);
+        let key = ("services".into(), namespace.clone(), name.clone());
+        let Some(service) = cluster.objects.get(&key) else {
+            // Without a Service, no port has a meaning to check.
+            continue;
+        };
+        let ports = service["spec"]["ports"].as_array().into_iter().flatten();
+        let port = ports.clone().find(|p| p["port"] == backend.port);
+        // (name of the slice port, its number, address)
+        let mut ready = BTreeSet::new();
+        for (key, slice) in &cluster.objects {
+            let meta = &slice["metadata"];
+            let owners = meta["ownerReferences"].as_array();
+            let foreign = owners
+                .into_iter()
+                .flatten()
+                .any(|o| o["kind"] == "Service" && o["uid"] != service["metadata"]["uid"]);
+            if key.0 != "endpointslices"
+                || key.1 != *namespace
+                || meta["labels"]["kubernetes.io/service-name"] != name.as_str()
+                || !meta["deletionTimestamp"].is_null()
+                || foreign
+            {
+                continue;
+            }
+            let endpoints = slice["endpoints"].as_array().into_iter().flatten();
+            for endpoint in endpoints.filter(|e| e["conditions"]["ready"] != false) {
+                for address in endpoint["addresses"].as_array().into_iter().flatten() {
+                    for port in slice["ports"].as_array().into_iter().flatten() {
+                        let number = port["port"].as_u64().unwrap_or_default();
+                        ready.insert((text(&port["name"]), number, text(address)));
+                    }
+                }
+            }
+        }
+        let having = |wanted: &dyn Fn(&str, u64) -> bool| -> BTreeSet<String> {
+            let found = ready
+                .iter()
+                .filter(|(name, number, _)| wanted(name, *number));
+            found
+                .map(|(_, number, ip)| format!("{ip}:{number}"))
+                .collect()
+        };
+        let mut expected = BTreeSet::new();
+        if let Some(port) = port {
+            let port_name = text(&port["name"]);
+            expected = having(&|name, _| name == port_name);
+            let target = &port["targetPort"];
+            if expected.is_empty() && !target.is_string() {
+                let target = target.as_u64().unwrap_or(backend.port.into());
+                expected = having(&|_, number| number == target);
+            }
+        }
+        let endpoints = backend.endpoints.iter();
+        let compiled: BTreeSet<String> = endpoints
+            .map(|e| format!("{}:{}", e.address, e.port))
+            .collect();
+        if compiled != expected {
+            return Err(format!(
+                "WRONG ENDPOINTS: Service {namespace}/{name}:{} compiles to {compiled:?}, but its EndpointSlices give {expected:?}",
+                backend.port
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Property 9: a step that changes the compiled config wakes the compiler. The
+/// other properties compile the store themselves, so they cannot tell that
+/// nobody else would.
+pub(crate) fn check_compiler_woken(
+    before: &ConfigStore,
+    after: &ConfigStore,
+) -> Result<(), String> {
+    if after.dirty.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let compiled = |store| {
+        let mut config = compile_config(store);
+        canonicalize_compiled_config(&mut config);
+        config
+    };
+    let (old, new) = (compiled(before), compiled(after));
+    if old != new {
+        return Err(format!(
+            "COMPILER NOT WOKEN: the backends change from {:?} to {:?}",
+            old.backends, new.backends
+        ));
     }
     Ok(())
 }

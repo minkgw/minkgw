@@ -2165,15 +2165,18 @@ mod tests {
             "apps",
             "api-eps",
             "api",
-            Some("uid-api".into()),
             vec![],
-            std::collections::BTreeMap::from([(
-                8080,
-                vec![minkgw_types::BackendEndpoint {
-                    address: "10.0.0.10".into(),
-                    port: 8080,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("uid-api".into()),
+                ports: std::collections::BTreeMap::from([(
+                    8080,
+                    vec![minkgw_types::BackendEndpoint {
+                        address: "10.0.0.10".into(),
+                        port: 8080,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
 
         // 2. Portless Service with no EndpointSlices (only Live(uid) in service_endpoint_state).

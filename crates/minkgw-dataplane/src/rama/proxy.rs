@@ -22,7 +22,7 @@ use rama::http::body::util::{BodyExt, Full};
 use rama::http::body::{Frame, SizeHint};
 use rama::http::header::{
     CONNECTION, CONTENT_LENGTH, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, X_FORWARDED_FOR,
-    X_REAL_IP,
+    X_FORWARDED_HOST, X_FORWARDED_PROTO, X_REAL_IP,
 };
 use rama::http::io::upgrade::handle_upgrade;
 use rama::http::{
@@ -866,6 +866,8 @@ impl ProxyService {
         {
             req.headers_mut().insert(HOST, v);
         }
+        // What the client asked for, before auth or the route rewrites it.
+        let client_host = req.headers().get(HOST).cloned();
 
         // Overall deadline covering post-routing ExternalAuth, body buffering,
         // and all upstream retry attempts (HTTPRoute `timeouts.request`).
@@ -976,7 +978,7 @@ impl ProxyService {
         let h2_upstream = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
         strip_hop_by_hop_headers(&mut headers, is_upgrade && !h2_upstream, h2_upstream);
 
-        // Headers the backend sees: forwarded-for, host rewrite and the
+        // Headers the backend sees: the forwarded set, host rewrite and the
         // route's mutations, applied once; retries reuse the result.
         if let Some(ip) = peer_ip
             && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
@@ -992,6 +994,23 @@ impl ProxyService {
             };
             headers.insert(X_FORWARDED_FOR, xff);
             headers.insert(X_REAL_IP, ip_value);
+        }
+        #[cfg(all(test, not(coverage)))]
+        let client_host = if Mutation::ForwardRewrittenHost.is_active()
+            && let Some(rewritten) = &plan.rewrite_hostname
+        {
+            HeaderValue::from_str(rewritten).ok()
+        } else {
+            client_host
+        };
+        #[cfg(all(test, not(coverage)))]
+        let keep_claims =
+            Mutation::KeepClaimedOrigin.is_active() && headers.contains_key(X_FORWARDED_PROTO);
+        #[cfg(not(all(test, not(coverage))))]
+        let keep_claims = false;
+        if !keep_claims {
+            let is_tls = parts.extensions.contains::<SecureTransport>();
+            set_forwarded_origin(&mut headers, is_tls, client_host);
         }
         if let Some(new_host) = &plan.rewrite_hostname
             && let Ok(v) = HeaderValue::from_str(new_host)
@@ -1458,6 +1477,22 @@ fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
     let mut buf = arrayvec::ArrayString::<45>::new();
     let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("{ip}"));
     buf
+}
+
+/// Tell the backend the scheme and the host that the client used, in
+/// `X-Forwarded-Proto` and `X-Forwarded-Host`. They replace the values that the
+/// client sent, so that it cannot claim HTTPS over plain HTTP, or another host.
+fn set_forwarded_origin(headers: &mut HeaderMap, is_tls: bool, host: Option<HeaderValue>) {
+    let scheme = HeaderValue::from_static(if is_tls { "https" } else { "http" });
+    headers.insert(X_FORWARDED_PROTO, scheme);
+    match host {
+        Some(host) => {
+            headers.insert(X_FORWARDED_HOST, host);
+        }
+        None => {
+            headers.remove(X_FORWARDED_HOST);
+        }
+    }
 }
 
 fn access_log(
@@ -3786,6 +3821,92 @@ mod tests {
             cookies,
             vec!["a=1; Path=/; HttpOnly", "b=2; Path=/; Secure"]
         );
+    }
+
+    /// Portus#7: a backend behind an HTTPS listener saw no `X-Forwarded-Proto`,
+    /// so it built `http://` links for HTTPS clients. A client's own values are
+    /// replaced: over plain HTTP it cannot claim HTTPS, or another host.
+    #[tokio::test]
+    async fn backend_learns_the_scheme_and_host_of_the_connection_not_the_clients_claims() {
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        let (proxy, mut plan) = test_proxy_and_plan(addr, None, None, 0, Vec::new());
+        // `X-Forwarded-Host` is what the client asked for, before any rewrite.
+        plan.rewrite_hostname = Some(Arc::from("backend.internal"));
+
+        for (tls, claimed_proto, expected) in [(true, "http", "https"), (false, "https", "http")] {
+            for spoofed in [false, true] {
+                let mut req = Request::builder()
+                    .uri("http://broker.example.test:8443/")
+                    .header(HOST, "broker.example.test:8443")
+                    .body(Body::empty())
+                    .unwrap();
+                if spoofed {
+                    for value in [claimed_proto, "gopher"] {
+                        let value = HeaderValue::from_str(value).unwrap();
+                        req.headers_mut().append("x-forwarded-proto", value);
+                        req.headers_mut()
+                            .append("x-forwarded-host", HeaderValue::from_static("bank.example"));
+                    }
+                }
+                if tls {
+                    req.extensions().insert(SecureTransport::default());
+                }
+                let resp = proxy.forward(req, &plan, None, None).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let got = captured.lock().await.pop().expect("one backend request");
+                let all = |name: &str| {
+                    got.headers
+                        .get_all(name)
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(all("x-forwarded-proto"), [expected], "{tls} {spoofed}");
+                assert_eq!(
+                    all("x-forwarded-host"),
+                    ["broker.example.test:8443"],
+                    "{tls} {spoofed}"
+                );
+                assert_eq!(got.host.as_deref(), Some("backend.internal"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forwarded_host_is_the_http2_authority_and_a_route_can_override_the_headers() {
+        use minkgw_dataplane_core::plan::HeaderMutations;
+
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        let (proxy, mut plan) = test_proxy_and_plan(addr, None, None, 0, Vec::new());
+        let request = || {
+            let req = Request::builder()
+                .uri("https://app.example.test/")
+                .version(Version::HTTP_2)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions().insert(SecureTransport::default());
+            req
+        };
+        let authority = Some("app.example.test".to_string());
+        proxy
+            .forward(request(), &plan, None, authority.clone())
+            .await;
+        let got = captured.lock().await.pop().expect("one backend request");
+        assert_eq!(got.headers["x-forwarded-host"], "app.example.test");
+        assert_eq!(got.headers["x-forwarded-proto"], "https");
+
+        plan.request_headers = HeaderMutations {
+            set: Arc::new(vec![(
+                http::HeaderName::from_static("x-forwarded-proto"),
+                http::HeaderValue::from_static("wss"),
+            )]),
+            remove: Arc::new(vec![http::HeaderName::from_static("x-forwarded-host")]),
+            ..Default::default()
+        };
+        proxy.forward(request(), &plan, None, authority).await;
+        let got = captured.lock().await.pop().expect("one backend request");
+        assert_eq!(got.headers["x-forwarded-proto"], "wss");
+        assert!(!got.headers.contains_key("x-forwarded-host"));
     }
 
     #[tokio::test]

@@ -1534,7 +1534,7 @@ fn compile_parents(
 
     // Compile BackendGroups from endpoints.
     // Service ports (from HTTPRoute backendRefs) may differ from target ports
-    // (from EndpointSlice). Use service_port_map to translate.
+    // (from EndpointSlice): `backend_endpoints` translates.
     let mut backends = Vec::new();
     // One snapshot, so that all backends are compiled from the same policies.
     let btls_policies: Vec<_> = store
@@ -1543,30 +1543,7 @@ fn compile_parents(
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
     for key in &backend_keys {
-        // Translate service port → target port for endpoint lookup
-        let target_port = store
-            .service_port_map
-            .get(key)
-            .map(|v| *v)
-            .unwrap_or(key.port);
-        let endpoint_key = ServiceKey {
-            namespace: key.namespace.clone(),
-            name: key.name.clone(),
-            port: target_port,
-        };
-        let endpoints = store
-            .endpoints
-            .get(&endpoint_key)
-            .map(|v| {
-                v.value()
-                    .iter()
-                    .map(|ep| BackendEndpoint {
-                        address: ep.address.clone(),
-                        port: ep.port,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let endpoints = store.backend_endpoints(key);
 
         // Look up the BackendTLSPolicy that has this Service: one with a
         // sectionName that is this port's name before one for the whole
