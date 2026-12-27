@@ -7504,6 +7504,12 @@ mod tests {
         let store = empty_store();
         let ns = "gateway-conformance-infra";
         setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": ns, "name": "grpc-infra-backend-v1", "uid": "svc-uid"},
+            "spec": {"ports": [{"port": 8080}]}
+        }))
+        .unwrap();
+        crate::reconcilers::service::reconcile_service_inner(&service, &store).unwrap();
         let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
 
         // Case 1: equal-weight core Service + unsupported API group Service

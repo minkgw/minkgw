@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A deleted Service stays deleted for a controller that starts later, also if an EndpointSlice without an owner outlives it. The new controller took such a slice for the Service: routes went from `BackendNotFound` back to `ResolvedRefs=True`, and requests could go to the slice's endpoints. Endpoints are now used only once their Service has been seen ([#130](https://github.com/minkgw/minkgw/issues/130)).
+- A `GRPCRoute` whose backend Service does not exist reports `ResolvedRefs=False` with reason `BackendNotFound`, like the other route kinds. It reported `ResolvedRefs=True`.
 
 ## [0.8.2] - 2026-12-27
 
