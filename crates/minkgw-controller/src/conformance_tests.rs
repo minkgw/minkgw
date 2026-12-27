@@ -8579,4 +8579,32 @@ mod tests {
             assert_eq!(dialled(&store, 5000), ["10.0.0.1:5000"], "{names:?}");
         }
     }
+
+    /// A manual EndpointSlice outlives its Service (#130). A controller that
+    /// starts then must not take the slice for the Service, as one that saw the
+    /// deletion does not.
+    #[test]
+    fn test_e2e_slice_of_a_deleted_service_is_not_the_service_after_a_restart() {
+        use serde_json::json;
+        let service_ports = json!([{"name": "http", "port": 80}]);
+        let slice_ports = json!([{"name": "http", "port": 80}]);
+
+        let running = store_routing_to_app(&[80]);
+        apply_service(&running, service_ports.clone());
+        apply_slice(&running, "app-1", slice_ports.clone(), "10.0.0.1", true);
+        assert!(running.service_exists("apps", "app"));
+        crate::reconcilers::service::forget(&running, "apps", "app");
+
+        let restarted = store_routing_to_app(&[80]);
+        apply_slice(&restarted, "app-1", slice_ports, "10.0.0.1", true);
+
+        for store in [&running, &restarted] {
+            assert!(!store.service_exists("apps", "app"));
+            assert!(dialled(store, 80).is_empty());
+            // The slice serves as soon as the Service is back.
+            apply_service(store, service_ports.clone());
+            assert!(store.service_exists("apps", "app"));
+            assert_eq!(dialled(store, 80), ["10.0.0.1:80"]);
+        }
+    }
 }

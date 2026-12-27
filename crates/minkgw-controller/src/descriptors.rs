@@ -773,10 +773,8 @@ pub static SERVICE: KindDescriptor<Service> = KindDescriptor {
     gone: |store, ns, name, _| reconcilers::service::forget(store, ns.unwrap_or_default(), name),
     stored_keys: Some(|store| {
         let mut keys = std::collections::HashSet::new();
-        for entry in store.service_endpoint_state.iter() {
-            if matches!(entry.value(), crate::store::ServiceEndpointState::Live(_)) {
-                keys.insert(entry.key().clone());
-            }
+        for entry in store.live_services.iter() {
+            keys.insert(entry.key().clone());
         }
         for key in store
             .service_published_ports

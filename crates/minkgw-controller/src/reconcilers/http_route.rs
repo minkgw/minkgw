@@ -711,13 +711,7 @@ fn resolve_backend_refs(
         // This avoids false BackendNotFound for services that exist but have
         // no ready endpoints yet (e.g., headless services, services with
         // manually-managed EndpointSlices).
-        let svc_exists = store.service_port_map.iter().any(|entry| {
-            let key = entry.key();
-            key.namespace == ns && key.name == bref.name
-        }) || store.endpoints.iter().any(|entry| {
-            let key = entry.key();
-            key.namespace == ns && key.name == bref.name
-        });
+        let svc_exists = store.service_exists(ns, &bref.name);
         if !svc_exists {
             all_resolved = false;
             if reason == "ResolvedRefs" {
@@ -822,13 +816,7 @@ fn resolve_filters_with_accepted(
                 continue;
             }
 
-            let svc_exists = store.service_port_map.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            }) || store.endpoints.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            });
+            let svc_exists = store.service_exists(ns, &bref.name);
             if !svc_exists {
                 all_resolved = false;
                 if reason == "ResolvedRefs" {

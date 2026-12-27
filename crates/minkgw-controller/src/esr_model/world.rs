@@ -987,9 +987,7 @@ impl World {
     /// `targetPort: web` and `admin` (81) with number 80, so that a name taken
     /// for the Service port's number dials the wrong port. Its two slices
     /// disagree on the number of `web`. The slices are manual: no modelled pod
-    /// stands behind the Service. Nobody deletes the Service: its slices have no
-    /// owner and would stay, and a fresh controller takes a Service that has
-    /// endpoints for an existing one, while a running one remembers the deletion.
+    /// stands behind the Service, and they have no owner, so they outlive it.
     pub(crate) fn named_target_port() -> Self {
         let mut route = http_route_object(
             json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
@@ -1045,7 +1043,7 @@ impl World {
             .keys()
             .map(|(key, label)| UserAction::edit(key.clone(), label))
             .collect();
-        for key in [slice_key(OLD_SLICE), slice_key(NEW_SLICE)] {
+        for key in [svc_key(), slice_key(OLD_SLICE), slice_key(NEW_SLICE)] {
             actions.extend([UserAction::create(key.clone()), UserAction::delete(key)]);
         }
         Self {

@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - A Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty 500, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.
+- A deleted Service stays deleted for a controller that starts later, also if an EndpointSlice without an owner outlives it. The new controller took such a slice for the Service: routes went from `BackendNotFound` back to `ResolvedRefs=True`, and requests could go to the slice's endpoints. Endpoints are now used only once their Service has been seen ([#130](https://github.com/minkgw/minkgw/issues/130)).
 - The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless its network namespace sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
 
 ## [0.8.1] - 2026-12-27

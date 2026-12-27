@@ -198,8 +198,7 @@ pub(crate) fn forget_if_absent<F: FnOnce() -> bool>(
                 true
             }
         });
-        let (endpoints_removed, state_changed) =
-            store.forget_service_endpoint_state(namespace, name);
+        let (endpoints_removed, state_changed) = store.forget_live_service(namespace, name);
         store
             .service_replacements
             .retain(|_, st| !st.should_clear_on_service_delete(namespace, name));
@@ -603,6 +602,7 @@ mod tests {
                 ..Default::default()
             }]),
         };
+        store.republish_service_endpoints("default", "backend", None);
         reconcile_endpointslice_inner(&eps, &store).unwrap();
         let key = ServiceKey {
             namespace: "default".into(),

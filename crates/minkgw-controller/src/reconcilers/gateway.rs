@@ -8341,10 +8341,9 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
     fn seed_ready_dp_endpoints(store: &ConfigStore, ns: &str, svc_name: &str, uid: &str) {
         let key = (ns.to_string(), svc_name.to_string());
-        store.service_endpoint_state.insert(
-            key.clone(),
-            crate::store::ServiceEndpointState::Live(Some(uid.to_string())),
-        );
+        store
+            .live_services
+            .insert(key.clone(), Some(uid.to_string()));
         store
             .service_published_ports
             .insert(key.clone(), std::collections::BTreeSet::from([8080u16]));
