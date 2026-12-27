@@ -243,15 +243,7 @@ pub fn reconcile_l4_route_inner<K: L4Route>(
                 continue;
             }
 
-            // The Service must exist: seen by the Service reconciler (ports) or
-            // by the EndpointSlice reconciler (endpoints).
-            let svc_exists = store.service_port_map.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            }) || store.endpoints.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            });
+            let svc_exists = store.service_exists(ns, &bref.name);
             if !svc_exists {
                 all_resolved = false;
                 resolved_refs_reason.get_or_insert_with(|| "BackendNotFound".to_string());

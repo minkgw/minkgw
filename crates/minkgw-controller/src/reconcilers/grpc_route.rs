@@ -214,6 +214,13 @@ fn resolve_grpc_backend_refs(
             continue;
         }
 
+        if !store.service_exists(ns, &bref.name) {
+            all_resolved = false;
+            if reason == "ResolvedRefs" {
+                reason = "BackendNotFound";
+            }
+        }
+
         let (backend_filters, filters_resolved) = convert_grpc_filters(&bref.filters);
         if !filters_resolved {
             all_resolved = false;
@@ -772,9 +779,19 @@ mod tests {
 
     // --- resolve_grpc_backend_refs tests ---
 
+    fn add_service(store: &ConfigStore, namespace: &str, name: &str) {
+        let service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": namespace, "name": name, "uid": "svc-uid"},
+            "spec": {"ports": [{"port": 8080}]}
+        }))
+        .unwrap();
+        crate::reconcilers::service::reconcile_service_inner(&service, store).unwrap();
+    }
+
     #[test]
     fn test_backend_refs_resolve_same_namespace() {
         let store = ConfigStore::new();
+        add_service(&store, "default", "backend-svc");
         let rule = GRPCRouteRuleInput {
             matches: vec![],
             filters: vec![],
@@ -793,6 +810,61 @@ mod tests {
         assert_eq!(refs[0].namespace, "default");
         assert_eq!(refs[0].name, "backend-svc");
         assert_eq!(refs[0].port, 8080);
+    }
+
+    #[test]
+    fn a_backend_service_that_does_not_exist_is_not_found() {
+        use crate::reconcilers::{endpointslice, service};
+        let store = ConfigStore::new();
+        // Without an owner, the slice outlives the Service.
+        let slice = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "namespace": "default", "name": "backend-svc-1",
+                "labels": {"kubernetes.io/service-name": "backend-svc"}
+            },
+            "addressType": "IPv4",
+            "ports": [{"port": 8080}],
+            "endpoints": [{"addresses": ["10.0.0.1"], "conditions": {"ready": true}}]
+        }))
+        .unwrap();
+        endpointslice::reconcile_endpointslice_inner(&slice, &store).unwrap();
+
+        let backend = |name: &str| GRPCBackendRef {
+            name: name.to_string(),
+            port: Some(8080),
+            ..Default::default()
+        };
+        let resolve = |backend_refs| {
+            let rule = GRPCRouteRuleInput {
+                matches: vec![],
+                filters: vec![],
+                backend_refs,
+            };
+            let (refs, resolved, reason) = resolve_grpc_backend_refs(&rule, "default", &store);
+            (refs.len(), resolved, reason)
+        };
+        let not_found = (1, false, "BackendNotFound");
+        let found = (1, true, "ResolvedRefs");
+        assert_eq!(resolve(vec![backend("backend-svc")]), not_found);
+        add_service(&store, "default", "backend-svc");
+        assert_eq!(resolve(vec![backend("backend-svc")]), found);
+        // One missing Service is enough, and the first problem is reported.
+        assert_eq!(
+            resolve(vec![backend("backend-svc"), backend("other")]),
+            (2, false, "BackendNotFound")
+        );
+        let wrong_kind = GRPCBackendRef {
+            kind: Some("ConfigMap".into()),
+            ..backend("x")
+        };
+        assert_eq!(
+            resolve(vec![wrong_kind, backend("other")]),
+            (2, false, "InvalidKind")
+        );
+        service::forget(&store, "default", "backend-svc");
+        assert_eq!(resolve(vec![backend("backend-svc")]), not_found);
+        add_service(&store, "default", "backend-svc");
+        assert_eq!(resolve(vec![backend("backend-svc")]), found);
     }
 
     #[test]
@@ -862,6 +934,7 @@ mod tests {
     #[test]
     fn test_backend_refs_missing_grant_preserves_weight_with_invalid_target() {
         let store = ConfigStore::new();
+        add_service(&store, "default", "same-ns-svc");
         let rule = GRPCRouteRuleInput {
             matches: vec![],
             filters: vec![],
@@ -900,6 +973,7 @@ mod tests {
     #[test]
     fn test_cross_namespace_with_grant_succeeds() {
         let store = ConfigStore::new();
+        add_service(&store, "other-ns", "backend-svc");
         let grant_key = NamespacedName {
             namespace: "other-ns".to_string(),
             name: "allow-grpc".to_string(),
@@ -945,6 +1019,7 @@ mod tests {
     #[test]
     fn test_reconcile_grpc_route_stores_state() {
         let store = make_store();
+        add_service(&store, "default", "backend");
         let gw_key = NamespacedName {
             namespace: "default".to_string(),
             name: "my-gw".to_string(),
@@ -1209,6 +1284,7 @@ mod tests {
         use crate::gateway_types::{GRPCRouteFilterCRD, HTTPHeaderCRD, HTTPHeaderFilterCRD};
 
         let store = make_store();
+        add_service(&store, "default", "backend");
         let gw_key = NamespacedName {
             namespace: "default".to_string(),
             name: "my-gw".to_string(),
@@ -1647,6 +1723,7 @@ mod tests {
         use std::sync::Mutex;
 
         let store = listener_set_store();
+        add_service(&store, "infra", "backend");
         let object = Arc::new(Mutex::new(serde_json::json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "GRPCRoute",
