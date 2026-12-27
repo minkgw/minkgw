@@ -1943,6 +1943,16 @@ fn auth_route_snapshot(
 /// Sends `POST /` with an 11-byte body through an ExternalAuth filter whose
 /// server allows with `ok`, and returns the raw bytes the backend received.
 async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) -> Vec<u8> {
+    raw_upstream_bytes_after_auth_of(pre_routing, ok, &[]).await
+}
+
+/// Like [`raw_upstream_bytes_after_auth`], for a request that also carries
+/// `client_headers`.
+async fn raw_upstream_bytes_after_auth_of(
+    pre_routing: bool,
+    ok: OkHttpResponse,
+    client_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |_| {
         let ok = ok.clone();
         Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
@@ -1956,12 +1966,17 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
         auth_addr,
         backend_addr,
     ));
-    let req = Request::builder()
-        .method("POST")
-        .version(Version::HTTP_11)
-        .uri("http://app.example.com/submit")
-        .header("host", "app.example.com")
-        .header("content-length", "11")
+    let req = client_headers
+        .iter()
+        .fold(
+            Request::builder()
+                .method("POST")
+                .version(Version::HTTP_11)
+                .uri("http://app.example.com/submit")
+                .header("host", "app.example.com")
+                .header("content-length", "11"),
+            |req, (name, value)| req.header(*name, *value),
+        )
         .body(Body::from("hello world"))
         .unwrap();
     let resp = tokio::time::timeout(Duration::from_secs(10), proxy.handle(req))
@@ -1987,6 +2002,124 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
         "expected exactly one backend connection"
     );
     raw
+}
+
+/// `Connection` names the client's own hop-by-hop headers. It must not reach
+/// what the authorization server set afterwards: a client could otherwise have
+/// the identity header or the exchanged credential removed from a request
+/// that was allowed because of it.
+#[tokio::test]
+async fn scenario_16_client_connection_header_cannot_remove_headers_the_auth_server_set() {
+    for pre_routing in [true, false] {
+        let ok = OkHttpResponse {
+            headers: vec![
+                envoy_hv("x-auth-user", "alice", Some(false)),
+                envoy_hv("authorization", "Bearer exchanged", Some(false)),
+            ],
+            ..Default::default()
+        };
+        let raw = raw_upstream_bytes_after_auth_of(
+            pre_routing,
+            ok,
+            &[
+                ("connection", "X-Auth-User, authorization, x-client-hop"),
+                ("x-auth-user", "mallory"),
+                ("x-client-hop", "1"),
+            ],
+        )
+        .await;
+        let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        let head = head.split("\r\n\r\n").next().unwrap_or_default();
+        // Whole lines, wherever in the head they are.
+        let has_line = |line: &str| head.split("\r\n").any(|l| l == line);
+
+        assert!(
+            has_line("x-auth-user: alice"),
+            "pre_routing={pre_routing}: the identity header is missing: {head}"
+        );
+        assert!(
+            has_line("authorization: bearer exchanged"),
+            "pre_routing={pre_routing}: the exchanged credential is missing: {head}"
+        );
+        // The client's own headers that it named are still dropped.
+        assert!(!head.contains("mallory") && !head.contains("x-client-hop"));
+        assert!(!head.split("\r\n").any(|l| l.starts_with("connection:")));
+    }
+}
+
+/// Host names are case-insensitive, and `a.example.com.` is `a.example.com`. A
+/// spelling that missed the exact host route would reach the less specific
+/// route next to it, which does not have its ExternalAuth filter.
+#[tokio::test]
+async fn scenario_17_no_spelling_of_the_host_gets_around_the_auth_of_its_route() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async { Ok(tonic::Response::new(denied_response(7, 403, vec![], ""))) })
+    }))
+    .await;
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+    let mut snap = auth_route_snapshot(80, false, auth_addr, backend_addr);
+    let open = || HostRoutes {
+        exact_map: std::iter::empty().collect(),
+        rules: vec![base_route("default", "web-app", backend_addr.port())],
+        catch_all: None,
+    };
+    let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+    bucket.listener_hostname = Arc::from("");
+    bucket
+        .domain_wildcards
+        .insert(".example.com".to_string(), open());
+    bucket.catch_all = Some(open());
+    let proxy = proxy_with_snapshot(snap);
+    let status_of = async |hosts: &[&str]| {
+        let req = hosts
+            .iter()
+            .fold(
+                Request::builder().version(Version::HTTP_11).uri("/"),
+                |req, host| req.header("host", *host),
+            )
+            .body(Body::empty())
+            .unwrap();
+        proxy.handle(req).await.status()
+    };
+    let status = async |host: &str| status_of(&[host]).await;
+
+    let spellings = [
+        "app.example.com",
+        "APP.example.com",
+        "App.Example.Com",
+        "app.example.com.",
+        "APP.EXAMPLE.COM.:80",
+    ];
+    for host in spellings {
+        assert_eq!(status(host).await, StatusCode::FORBIDDEN, "{host}");
+    }
+    assert_eq!(auth_hits.load(Ordering::SeqCst), spellings.len());
+    // The backend could take the host that routing and auth did not look at.
+    for hosts in [
+        &["other.example.com", "app.example.com"][..],
+        &["app.example.com", "app.example.com"],
+        &["app.example.com/"],
+        // Another name than the route's to a URI parser, but the route's to a
+        // backend that stops at the first colon or strips every trailing dot.
+        &["app.example.com:x@other.example.com"],
+        &["app.example.com.."],
+        &["user@app.example.com"],
+        &["app.example.com:abc"],
+        &["[::1]x"],
+        &["a[b]"],
+        &["[@]"],
+        &["."],
+        &[":80"],
+    ] {
+        assert_eq!(status_of(hosts).await, StatusCode::BAD_REQUEST, "{hosts:?}");
+    }
+    assert_eq!(auth_hits.load(Ordering::SeqCst), spellings.len());
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+
+    // Other names still have the open routes, in any spelling.
+    for host in ["other.example.com", "Other.EXAMPLE.com", "example.org"] {
+        assert_eq!(status(host).await, StatusCode::OK, "{host}");
+    }
 }
 
 #[tokio::test]

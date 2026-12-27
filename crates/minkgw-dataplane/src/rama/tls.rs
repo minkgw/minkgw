@@ -3,7 +3,7 @@
 //! BackendTLSPolicy asks for.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use log::debug;
 use rama::Service;
@@ -26,7 +26,7 @@ use rustls::{RootCertStore, ServerConfig};
 use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
 use minkgw_dataplane_core::tls::{
-    PortServerConfigs, SanCheckingVerifier, crypto_provider, limit_handshake,
+    PortHandshake, PortServerConfigs, SanCheckingVerifier, crypto_provider, limit_handshake,
 };
 
 /// Verified frontend leaf client certificate encoded as Envoy URL-escaped PEM.
@@ -52,8 +52,14 @@ impl<S> PortTlsAcceptor<S> {
     }
 }
 
+/// Passes the client's certificate on to the request path, if the handshake
+/// got one that validates under the policy of `handshake`.
 #[derive(Clone)]
-struct PeerCertExtractor<S>(S);
+struct PeerCertExtractor<S> {
+    inner: S,
+    /// What the handshake ran with; without it no certificate is passed on.
+    handshake: Option<PortHandshake>,
+}
 
 impl<S> Service<TlsStream<TcpStream>> for PeerCertExtractor<S>
 where
@@ -69,6 +75,16 @@ where
             .1
             .peer_certificates()
             .filter(|certs| !certs.is_empty())
+            .filter(|certs| {
+                let valid = self
+                    .handshake
+                    .as_ref()
+                    .is_some_and(|h| h.client_cert_validates(certs));
+                if !valid {
+                    debug!("rama: not passing on a client certificate that did not validate");
+                }
+                valid
+            })
             .map(|certs| {
                 certs
                     .iter()
@@ -90,7 +106,7 @@ where
                 stream.extensions().insert(params);
             }
         }
-        self.0.serve(stream).await.map_err(Into::into)
+        self.inner.serve(stream).await.map_err(Into::into)
     }
 }
 
@@ -120,16 +136,22 @@ where
             .get_ref::<SocketInfo>()
             .and_then(|s| s.local_addr())
             .map(|a| a.port);
+        let selected = Arc::new(OnceLock::new());
         let provider = PortConfig {
             tls: Arc::clone(&self.tls),
             port,
+            selected: Arc::clone(&selected),
         };
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
         let acceptor = TlsAcceptorService::new(tls_config, Handshaken, true);
         let stream = limit_handshake("client", acceptor.serve(stream))
             .await
             .inspect_err(|e| debug!("rama: TLS handshake failed: {e}"))?;
-        PeerCertExtractor(self.inner.clone()).serve(stream).await
+        let extractor = PeerCertExtractor {
+            inner: self.inner.clone(),
+            handshake: selected.get().cloned(),
+        };
+        extractor.serve(stream).await
     }
 }
 
@@ -139,6 +161,8 @@ where
 struct PortConfig {
     tls: Arc<PortServerConfigs>,
     port: Option<u16>,
+    /// What the handshake of this connection runs with, once chosen.
+    selected: Arc<OnceLock<PortHandshake>>,
 }
 
 #[cfg(test)]
@@ -153,7 +177,12 @@ impl DynamicConfigProvider for PortConfig {
         &self,
         _client_hello: rustls::server::ClientHello<'_>,
     ) -> Result<Arc<ServerConfig>, BoxError> {
-        let config = self.port.and_then(|port| self.tls.config_for_port(port));
+        let handshake = self.port.and_then(|port| self.tls.handshake_for_port(port));
+        let config = handshake.as_ref().map(|h| Arc::clone(&h.config));
+        if let Some(handshake) = handshake {
+            // One handshake per connection: a second value would be another's.
+            let _ = self.selected.set(handshake);
+        }
         #[cfg(test)]
         if let Some(config) = &config {
             SELECTED.with_borrow_mut(|selected| selected.push(Arc::clone(config)));

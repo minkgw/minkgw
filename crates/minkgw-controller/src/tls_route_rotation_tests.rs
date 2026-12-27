@@ -193,7 +193,7 @@ impl Controller {
             &serde_json::from_value::<Vec<_>>(listeners.into()).unwrap(),
             &GatewayTlsState::default(),
             Some("All".into()),
-            vec![],
+            None,
             &self.store,
         );
         self.store.gateways.insert(infra("gw"), state);
@@ -225,8 +225,7 @@ impl Controller {
             "spec": { "parentRef": { "name": "gw", "namespace": "infra" }, "listeners": [a] },
         }))
         .unwrap();
-        let (state, _, conditions) =
-            listener_set::evaluate_listener_set(&ls, &self.store, &BTreeMap::new());
+        let (state, _, conditions) = listener_set::evaluate_listener_set(&ls, &self.store, None);
         self.store.listener_sets.insert(key("apps", "ls"), state);
         conditions
     }

@@ -271,7 +271,7 @@ mod tests {
                 &listeners,
                 &self.gateway_tls,
                 Some("All".into()),
-                vec![],
+                None,
                 &self.store,
             );
             self.store.gateways.insert(key("infra", "gw"), gw);
@@ -293,7 +293,7 @@ mod tests {
             }))
             .unwrap();
             let (state, _, conditions) =
-                listener_set::evaluate_listener_set(&ls, &self.store, &Default::default());
+                listener_set::evaluate_listener_set(&ls, &self.store, None);
             self.store.listener_sets.insert(key("apps", "ls"), state);
             conditions
                 .into_iter()

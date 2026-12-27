@@ -12,6 +12,7 @@
 //! parent refs with kind=ListenerSet.
 
 use crate::gateway_types::ListenerSet;
+use crate::reconcilers::http_route::{label_selector_matches, selector_has_constraints};
 use crate::reconcilers::listener_certs::{
     CertificateRefError, ListenerCertificates, resolve_listener_certificates,
 };
@@ -21,7 +22,7 @@ use crate::store::{
     AllowedRoutesState, ConfigStore, Event, ListenerSetState, ListenerState, NamespacedName,
     ParentKind, ParentRefState, RouteKind,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use serde_json::json;
@@ -29,31 +30,35 @@ use std::sync::Arc;
 
 /// Determine whether the Gateway's `allowedListeners.namespaces.from` permits
 /// attachment from `listener_set_namespace`. Default (None) = not allowed.
+///
+/// A selector without constraints admits no namespace: attaching listeners is
+/// opt-in, so an empty selector is not read as "all". `listener_set_labels` is
+/// None if the namespace has not been observed, which a selector never admits:
+/// `NotIn` and `DoesNotExist` must not match labels that are not known yet.
 pub fn is_allowed(
     gateway_allowed_from: Option<&str>,
     gateway_namespace: &str,
     listener_set_namespace: &str,
-    gateway_match_labels: &[(String, String)],
-    listener_set_namespace_labels: &std::collections::BTreeMap<String, String>,
+    gateway_selector: Option<&LabelSelector>,
+    listener_set_labels: Option<&std::collections::BTreeMap<String, String>>,
 ) -> bool {
     match gateway_allowed_from {
-        None => false,
         Some("All") => true,
         Some("Same") => gateway_namespace == listener_set_namespace,
-        Some("Selector") => {
-            if gateway_match_labels.is_empty() {
-                // Empty selector matches nothing per K8s semantics when the
-                // selector is required. Conservative default.
-                return false;
+        Some("Selector") => gateway_selector.is_some_and(|selector| {
+            #[cfg(all(test, not(coverage)))]
+            if crate::esr_model::mutations::listener_selector_ignores_expressions() {
+                let labels_only = LabelSelector {
+                    match_expressions: None,
+                    ..selector.clone()
+                };
+                return selector_has_constraints(&labels_only)
+                    && label_selector_matches(&labels_only, listener_set_labels);
             }
-            gateway_match_labels.iter().all(|(k, v)| {
-                listener_set_namespace_labels
-                    .get(k)
-                    .map(|lv| lv == v)
-                    .unwrap_or(false)
-            })
-        }
-        Some(_) => false,
+            selector_has_constraints(selector)
+                && label_selector_matches(selector, listener_set_labels)
+        }),
+        _ => false,
     }
 }
 
@@ -128,7 +133,7 @@ pub struct ListenerSetAudit {
 pub fn evaluate_listener_set(
     ls: &ListenerSet,
     store: &ConfigStore,
-    ls_namespace_labels: &std::collections::BTreeMap<String, String>,
+    ls_namespace_labels: Option<&std::collections::BTreeMap<String, String>>,
 ) -> (
     ListenerSetState,
     Vec<Condition>,
@@ -142,7 +147,7 @@ pub fn evaluate_listener_set(
 pub fn evaluate_listener_set_with_audit(
     ls: &ListenerSet,
     store: &ConfigStore,
-    ls_namespace_labels: &std::collections::BTreeMap<String, String>,
+    ls_namespace_labels: Option<&std::collections::BTreeMap<String, String>>,
 ) -> (
     ListenerSetState,
     Vec<Condition>,
@@ -193,7 +198,7 @@ pub fn evaluate_listener_set_with_audit(
                 gw.allowed_listener_namespaces_from.as_deref(),
                 &gw.namespace,
                 &namespace,
-                &gw.allowed_listener_match_labels,
+                gw.allowed_listener_selector.as_ref(),
                 ls_namespace_labels,
             ) {
                 (
@@ -696,19 +701,12 @@ pub async fn reconcile_listener_set(
         return Ok(Action::await_change());
     }
 
-    // Read ListenerSet's namespace labels from the store cache (populated by
-    // the Namespace reconciler). Empty when the cache hasn't warmed yet —
-    // the Gateway's Selector-mode allowedListeners then rejects; the next
-    // reconcile fires once the Namespace watcher sees labels.
-    let ns_labels: std::collections::BTreeMap<String, String> = ctx
-        .store
-        .namespace_labels
-        .get(&namespace)
-        .map(|v| v.value().clone())
-        .unwrap_or_default();
+    // From the store cache, which the Namespace reconciler fills; it re-runs
+    // this ListenerSet once it has seen the namespace's labels.
+    let ns_labels = ctx.store.cached_namespace_labels(&namespace);
 
     let (state, top_conditions, per_listener, audit) =
-        evaluate_listener_set_with_audit(&ls, &ctx.store, &ns_labels);
+        evaluate_listener_set_with_audit(&ls, &ctx.store, ns_labels.as_ref());
 
     let mut metric_counts: std::collections::BTreeMap<(String, &'static str), u64> =
         std::collections::BTreeMap::new();
@@ -948,6 +946,7 @@ fn listener_set_listeners_changed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelectorRequirement;
 
     use std::collections::BTreeMap;
 
@@ -957,51 +956,184 @@ mod tests {
 
     #[test]
     fn allowed_same_matches_same_namespace() {
-        assert!(is_allowed(Some("Same"), "ns-a", "ns-a", &[], &empty()));
-        assert!(!is_allowed(Some("Same"), "ns-a", "ns-b", &[], &empty()));
+        assert!(is_allowed(
+            Some("Same"),
+            "ns-a",
+            "ns-a",
+            None,
+            Some(&empty())
+        ));
+        assert!(!is_allowed(
+            Some("Same"),
+            "ns-a",
+            "ns-b",
+            None,
+            Some(&empty())
+        ));
     }
 
     #[test]
     fn allowed_all_matches_any() {
-        assert!(is_allowed(Some("All"), "ns-a", "ns-b", &[], &empty()));
-        assert!(is_allowed(Some("All"), "ns-a", "ns-a", &[], &empty()));
+        assert!(is_allowed(
+            Some("All"),
+            "ns-a",
+            "ns-b",
+            None,
+            Some(&empty())
+        ));
+        assert!(is_allowed(
+            Some("All"),
+            "ns-a",
+            "ns-a",
+            None,
+            Some(&empty())
+        ));
     }
 
     #[test]
     fn allowed_none_rejects() {
-        assert!(!is_allowed(None, "ns-a", "ns-a", &[], &empty()));
+        assert!(!is_allowed(None, "ns-a", "ns-a", None, Some(&empty())));
+    }
+
+    fn requirement(key: &str, operator: &str, values: &[&str]) -> LabelSelectorRequirement {
+        LabelSelectorRequirement {
+            key: key.to_string(),
+            operator: operator.to_string(),
+            values: (!values.is_empty()).then(|| values.iter().map(|v| v.to_string()).collect()),
+        }
+    }
+
+    /// Whether `selector` admits a namespace with `labels`; None if they are
+    /// not known.
+    fn selected(selector: &LabelSelector, labels: Option<&[(&str, &str)]>) -> bool {
+        let labels = labels.map(|labels| {
+            labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        });
+        is_allowed(
+            Some("Selector"),
+            "infra",
+            "apps",
+            Some(selector),
+            labels.as_ref(),
+        )
     }
 
     #[test]
     fn allowed_selector_matches_labels() {
-        let selector = vec![("allowed".to_string(), "ns".to_string())];
-        let mut labels = BTreeMap::new();
-        labels.insert("allowed".to_string(), "ns".to_string());
-        assert!(is_allowed(
-            Some("Selector"),
-            "ns-a",
-            "ns-b",
-            &selector,
-            &labels,
-        ));
-        let wrong = BTreeMap::new();
-        assert!(!is_allowed(
-            Some("Selector"),
-            "ns-a",
-            "ns-b",
-            &selector,
-            &wrong,
-        ));
+        let selector = LabelSelector {
+            match_labels: Some(BTreeMap::from([("allowed".into(), "ns".into())])),
+            match_expressions: None,
+        };
+        assert!(selected(&selector, Some(&[("allowed", "ns")])));
+        assert!(!selected(&selector, Some(&[("allowed", "other")])));
+        assert!(!selected(&selector, Some(&[])));
+        assert!(!selected(&selector, None));
+    }
+
+    /// `matchExpressions` narrows what `matchLabels` admits: a namespace that
+    /// it excludes must not attach listeners to the Gateway.
+    #[test]
+    fn allowed_selector_applies_match_expressions() {
+        let both = LabelSelector {
+            match_labels: Some(BTreeMap::from([("team".into(), "web".into())])),
+            match_expressions: Some(vec![requirement("env", "NotIn", &["dev"])]),
+        };
+        assert!(selected(&both, Some(&[("team", "web"), ("env", "prod")])));
+        assert!(selected(&both, Some(&[("team", "web")])));
+        assert!(!selected(&both, Some(&[("team", "web"), ("env", "dev")])));
+        assert!(!selected(&both, Some(&[("team", "db"), ("env", "prod")])));
+
+        let only = |r| LabelSelector {
+            match_labels: None,
+            match_expressions: Some(vec![r]),
+        };
+        let trusted = only(requirement("tier", "In", &["gold", "silver"]));
+        assert!(selected(&trusted, Some(&[("tier", "gold")])));
+        assert!(!selected(&trusted, Some(&[("tier", "bronze")])));
+
+        // Labels that are not known yet do not count as absent.
+        let not_blocked = only(requirement("blocked", "DoesNotExist", &[]));
+        assert!(selected(&not_blocked, Some(&[])));
+        assert!(!selected(&not_blocked, Some(&[("blocked", "")])));
+        assert!(!selected(&not_blocked, None));
     }
 
     #[test]
     fn allowed_selector_empty_rejects() {
-        assert!(!is_allowed(Some("Selector"), "ns-a", "ns-a", &[], &empty(),));
+        assert!(!selected(&LabelSelector::default(), Some(&[("a", "b")])));
+        let labels = empty();
+        assert!(!is_allowed(
+            Some("Selector"),
+            "ns-a",
+            "ns-a",
+            None,
+            Some(&labels)
+        ));
+    }
+
+    /// From the Gateway's spec to the ListenerSet's status: the excluded
+    /// namespace gets no listener, although `matchLabels` admits it.
+    #[test]
+    fn a_namespace_that_match_expressions_excludes_cannot_attach() {
+        let selector = LabelSelector {
+            match_labels: Some(BTreeMap::from([("team".into(), "web".into())])),
+            match_expressions: Some(vec![requirement("env", "NotIn", &["dev"])]),
+        };
+        let store = ConfigStore::new();
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                ..Default::default()
+            },
+        );
+        let gateway = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
+            "spec": {
+                "gatewayClassName": "minkgw",
+                "listeners": [{"name": "own", "port": 80, "protocol": "HTTP"}],
+                "allowedListeners": {"namespaces": {"from": "Selector", "selector": selector}}
+            }
+        }))
+        .unwrap();
+        crate::reconcilers::gateway::reconcile_gateway_pre(
+            &gateway,
+            &store,
+            crate::reconcilers::gateway::DeploymentLookup::NotNeeded,
+        )
+        .unwrap();
+        let ls = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+            "metadata": {"name": "ls", "namespace": "apps", "generation": 1},
+            "spec": {
+                "parentRef": {"name": "gw", "namespace": "infra"},
+                "listeners": [{"name": "extra", "port": 8080, "protocol": "HTTP"}]
+            }
+        }))
+        .unwrap();
+        for (env, accepted) in [("prod", true), ("dev", false)] {
+            let labels = BTreeMap::from([
+                ("team".to_string(), "web".to_string()),
+                ("env".to_string(), env.to_string()),
+            ]);
+            let (state, top, _) = evaluate_listener_set(&ls, &store, Some(&labels));
+            assert_eq!(state.accepted, accepted, "env={env}: {top:?}");
+        }
     }
 
     #[test]
     fn allowed_unknown_values_reject() {
-        assert!(!is_allowed(Some("Nonsense"), "ns-a", "ns-a", &[], &empty()));
+        assert!(!is_allowed(
+            Some("Nonsense"),
+            "ns-a",
+            "ns-a",
+            None,
+            Some(&empty())
+        ));
     }
 
     // -- gap-fix regression tests --
@@ -1023,7 +1155,7 @@ mod tests {
             listeners: Vec::new(),
             generation: 1,
             allowed_listener_namespaces_from: Some("All".to_string()),
-            allowed_listener_match_labels: Vec::new(),
+            allowed_listener_selector: None,
 
             ..Default::default()
         }
@@ -1092,7 +1224,7 @@ mod tests {
         };
         let ls = ls_with_listener("infra", "ls", &parent, listener);
 
-        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, &empty());
+        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, None);
         assert!(!state.accepted, "LS must be not accepted");
         assert_eq!(
             state.not_accepted_reason.as_deref(),
@@ -1137,7 +1269,7 @@ mod tests {
         };
         let ls = ls_with_listener("cross-ns", "ls-no-grant", &parent, listener);
 
-        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, &empty());
+        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, None);
         assert!(!state.accepted);
         assert_eq!(
             state.not_accepted_reason.as_deref(),
@@ -1181,7 +1313,7 @@ mod tests {
                 ..Default::default()
             };
             let ls = ls_with_listener("apps", "ls", &parent, listener);
-            let (state, _, _) = evaluate_listener_set(&ls, &store, &empty());
+            let (state, _, _) = evaluate_listener_set(&ls, &store, None);
             state.listeners[0].tls_cert_refs.clone()
         };
         let pair = |namespace: &str, name: &str| (namespace.to_string(), name.to_string());
@@ -1275,7 +1407,7 @@ mod tests {
         };
         let ls = ls_with_listener("infra", "ls-grant", &parent, listener);
 
-        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, &empty());
+        let (state, _top, per_listener) = evaluate_listener_set(&ls, &store, None);
         assert!(state.accepted, "LS with matching grant must be accepted");
         let (_, conds, _) = &per_listener[0];
         let resolved = conds.iter().find(|c| c.type_ == "ResolvedRefs").unwrap();
@@ -1694,7 +1826,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1774,7 +1906,7 @@ mod tests {
         };
 
         // Without ListenerSet grant in `apps`, ListenerSet fails closed with RefNotPermitted.
-        let (st_denied, _top_denied, per_denied) = evaluate_listener_set(&ls, &store, &empty());
+        let (st_denied, _top_denied, per_denied) = evaluate_listener_set(&ls, &store, None);
         assert!(!st_denied.accepted);
         assert_eq!(
             st_denied.not_accepted_reason.as_deref(),
@@ -1811,7 +1943,7 @@ mod tests {
                 }],
             },
         );
-        let (st_ok, _top_ok, per_ok) = evaluate_listener_set(&ls, &store, &empty());
+        let (st_ok, _top_ok, per_ok) = evaluate_listener_set(&ls, &store, None);
         assert!(st_ok.accepted);
         assert!(st_ok.listeners[0].accepted);
         assert!(st_ok.listeners[0].resolved_refs);
@@ -1828,7 +1960,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .protocol = "HTTP".into();
-        let (st_http, _top_http, per_http) = evaluate_listener_set(&ls_http, &store, &empty());
+        let (st_http, _top_http, per_http) = evaluate_listener_set(&ls_http, &store, None);
         assert!(!st_http.accepted);
         assert_eq!(
             st_http.not_accepted_reason.as_deref(),

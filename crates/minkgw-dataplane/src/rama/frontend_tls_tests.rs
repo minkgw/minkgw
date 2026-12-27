@@ -15,6 +15,7 @@ use tokio_rustls::client::TlsStream;
 
 use minkgw_dataplane_core::config_receiver::{ProxyState, apply_config, port_tls_from_listeners};
 use minkgw_dataplane_core::drain::Drain;
+use minkgw_dataplane_core::ext_authz::url_encode_cert_der_as_pem;
 use minkgw_dataplane_core::l4_proxy::{Handoffs, run_l4_proxy};
 use minkgw_dataplane_core::outlier::{OutlierConfig, Outliers};
 use minkgw_dataplane_core::tls::{
@@ -96,6 +97,15 @@ fn https(port: u16, hostname: &str, cert: Option<&Issued>, client_ca: Option<&Is
 /// The table for a single HTTPS listener on 443 presenting `cert` (chain and
 /// key PEM), requiring client certificates from `client_ca` if given.
 pub(super) fn tls_table_443(cert: (&str, &str), client_ca: Option<&str>) -> Arc<PortServerConfigs> {
+    tls_table_443_in_mode(cert, client_ca, "AllowValidOnly")
+}
+
+/// Like [`tls_table_443`], with the client validation `mode` given.
+fn tls_table_443_in_mode(
+    cert: (&str, &str),
+    client_ca: Option<&str>,
+    mode: &str,
+) -> Arc<PortServerConfigs> {
     let listener = Listener {
         port: 443,
         protocol: "HTTPS".to_string(),
@@ -105,7 +115,7 @@ pub(super) fn tls_table_443(cert: (&str, &str), client_ca: Option<&str>) -> Arc<
         }),
         client_validation: client_ca.map(|ca| ClientValidation {
             ca_cert_pems: vec![ca.to_string()],
-            mode: "AllowValidOnly".to_string(),
+            mode: mode.to_string(),
         }),
         ..Default::default()
     };
@@ -375,7 +385,7 @@ impl Proxy {
             Arc::new(Outliers::new(OutlierConfig::default())),
             Upstream::new(Executor::default()),
         ));
-        let http_service = HttpServer::auto(Executor::default()).service(proxy);
+        let http_service = super::gateway_http(Executor::default(), proxy);
         let (refused, refusals) = mpsc::unbounded_channel();
         let service = ReportRefusals {
             inner: PortTlsAcceptor::new(tls, http_service.clone()),
@@ -1132,6 +1142,85 @@ async fn port_is_looked_up_when_the_client_hello_arrives() {
     let shared = table();
     let withdraw = || shared.install(Default::default()).unwrap();
     assert!(acceptor_refuses(Arc::clone(&shared), &server.ca, accepted_on_443, withdraw).await);
+}
+
+/// The client certificate that `PortTlsAcceptor` passes on to the request
+/// path, after a handshake on 443 with a client that presents `identity`.
+async fn client_cert_passed_on(
+    table: Arc<PortServerConfigs>,
+    server_ca: &str,
+    identity: Option<&Issued>,
+) -> Option<Arc<str>> {
+    use rama::tls::client::NegotiatedTlsParameters;
+
+    use super::tls::FrontendClientCert;
+
+    let service = PortTlsAcceptor::new(
+        table,
+        rama::service::service_fn(
+            |stream: rama::tls::rustls::server::TlsStream<_>| async move {
+                let extensions = stream.extensions();
+                let cert = extensions
+                    .get_ref::<FrontendClientCert>()
+                    .map(|c| Arc::clone(&c.0));
+                let has_chain = extensions
+                    .get_ref::<NegotiatedTlsParameters>()
+                    .is_some_and(|p| p.peer_certificate_chain.is_some());
+                assert_eq!(cert.is_some(), has_chain);
+                Ok::<_, rama::error::BoxError>(cert)
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let stream = accepted_on_443(listener.accept().await.unwrap().0);
+    let client = client(&[server_ca], identity);
+    let (served, tls) = tokio::join!(
+        rama::Service::serve(&service, stream),
+        handshake(tcp, &client, "localhost")
+    );
+    tls.expect("the handshake completes");
+    served.expect("the connection is served")
+}
+
+/// `AllowInsecureFallback` completes the handshake of a client whose
+/// certificate does not validate. That certificate says nothing about the
+/// client, so the request path, and ExternalAuth after it, must not get it as
+/// the client's.
+#[tokio::test]
+async fn insecure_fallback_passes_on_only_a_client_certificate_that_validates() {
+    let client_auth = rcgen::ExtendedKeyUsagePurpose::ClientAuth;
+    let server = server_cert("localhost");
+    let trusted = issue("admin", client_auth.clone());
+    // The same name, from a CA that the listener does not trust.
+    let forged = issue("admin", client_auth);
+    let table = |mode| tls_table_443_in_mode((&server.cert, &server.key), Some(&trusted.ca), mode);
+    let fallback = || table("AllowInsecureFallback");
+    // The leaf that the trusted client presents, as ExternalAuth receives it.
+    let trusted_leaf: Option<Arc<str>> = certs(&trusted.cert)
+        .first()
+        .map(|leaf| Arc::from(url_encode_cert_der_as_pem(leaf.as_ref())));
+    assert!(trusted_leaf.is_some());
+
+    assert_eq!(
+        client_cert_passed_on(fallback(), &server.ca, Some(&trusted)).await,
+        trusted_leaf
+    );
+    assert_eq!(
+        client_cert_passed_on(fallback(), &server.ca, Some(&forged)).await,
+        None
+    );
+    assert_eq!(
+        client_cert_passed_on(fallback(), &server.ca, None).await,
+        None
+    );
+    // `AllowValidOnly` passes on what its handshake validated.
+    assert_eq!(
+        client_cert_passed_on(table("AllowValidOnly"), &server.ca, Some(&trusted)).await,
+        trusted_leaf
+    );
 }
 
 /// A connection without a known local port has no policy to apply.

@@ -37,10 +37,10 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// so this bounds what they can ask of the API server.
 const MAX_CONCURRENT_REVIEWS: usize = 32;
 /// The part of them that one address can have.
-const MAX_REVIEWS_PER_ADDRESS: usize = 4;
+pub(crate) const MAX_REVIEWS_PER_ADDRESS: usize = 4;
 /// How long a review that accepts nobody counts for its address, so that made-up
 /// tokens cannot keep the reviews busy.
-const FAILURE_PENALTY: Duration = Duration::from_secs(1);
+pub(crate) const FAILURE_PENALTY: Duration = Duration::from_secs(1);
 /// Above this number, addresses without a review are forgotten.
 const MAX_IDLE_ADDRESSES: usize = 1024;
 /// How long a caller waits for its review, including the wait for its turn.
@@ -85,11 +85,9 @@ enum Purpose {
 }
 
 /// A review's place in the limit of its address. It is given back late unless
-/// the review accepts the caller or is for an open stream, also if the caller
-/// hangs up before that.
+/// the review accepts the caller, also if the caller hangs up before that.
 struct Turn {
     permit: Option<OwnedSemaphorePermit>,
-    purpose: Purpose,
 }
 
 impl Turn {
@@ -100,8 +98,7 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if self.purpose != Purpose::OpenStream
-            && let Some(permit) = self.permit.take()
+        if let Some(permit) = self.permit.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move {
@@ -295,13 +292,16 @@ impl DataPlaneAuthenticator {
         Ok(node)
     }
 
-    /// Wait until `address` may cause another review.
+    /// Wait until `address` may cause another review. An open stream does not
+    /// wait: its caller was accepted and it asks once per interval, and the
+    /// holder of a stream could otherwise keep its review from being answered,
+    /// and with it the stream open, by sending tokens that are refused.
     async fn turn(&self, address: Option<IpAddr>, purpose: Purpose) -> Result<Turn, Refusal> {
-        let Some(address) = address else {
-            return Ok(Turn {
-                permit: None,
-                purpose,
-            });
+        let waits = purpose != Purpose::OpenStream;
+        #[cfg(all(test, not(coverage)))]
+        let waits = waits || Mutation::ReviewWaitsForItsAddress.is_active();
+        let Some(address) = address.filter(|_| waits) else {
+            return Ok(Turn { permit: None });
         };
         let limit = {
             let mut addresses = self
@@ -323,7 +323,6 @@ impl DataPlaneAuthenticator {
             .map_err(|e| Refusal::Unavailable(e.to_string()))?;
         Ok(Turn {
             permit: Some(permit),
-            purpose,
         })
     }
 
@@ -763,6 +762,36 @@ mod tests {
         let renewed = from(&token("a", "dp-1", &gateway_audience("a", "gw")));
         auth.authenticate(&renewed, &gw).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// The holder of a stream whose token has stopped being valid can reach
+    /// the port from the stream's address with tokens it makes up. That must
+    /// not keep the stream's own review waiting: an unanswered review keeps
+    /// the stream open.
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_from_its_address_does_not_delay_the_review_of_an_open_stream() {
+        let (auth, _) = answering(|token, audiences| match token {
+            "expired" => (201, json!({"error": "the token has expired"})),
+            token => (201, review(token, audiences)),
+        });
+        let gw = gateway("a", "gw");
+        let from = |token: &str| Caller {
+            address: Some(IpAddr::from([10, 0, 0, 1])),
+            ..caller(token)
+        };
+        let started = Instant::now();
+
+        let made_up = from("made-up");
+        let flood = futures::future::join_all(
+            (0..10 * MAX_REVIEWS_PER_ADDRESS).map(|_| auth.authenticate(&made_up, &gw)),
+        );
+        let stream = from("expired");
+        let reviewed = async {
+            assert_eq!(auth.standing(&stream, &gw).await, Standing::Refused);
+            assert_eq!(started.elapsed(), Duration::ZERO);
+        };
+        let (refused, ()) = tokio::join!(flood, reviewed);
+        assert!(refused.iter().all(Result::is_err));
     }
 
     #[tokio::test(start_paused = true)]

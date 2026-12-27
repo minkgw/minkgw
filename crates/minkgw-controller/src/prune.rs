@@ -739,8 +739,6 @@ mod tests {
             },
         );
         let target = PolicyTargetKey {
-            group: String::new(),
-            kind: "Service".into(),
             namespace: key.namespace.clone(),
             name: "backend".into(),
             section_name: None,
@@ -748,13 +746,13 @@ mod tests {
         store.backend_tls_policies.insert(
             key.clone(),
             BackendTLSPolicyState {
-                target: target.clone(),
+                targets: vec![target.clone()],
+                refs_resolved: true,
                 ca_cert_pem: String::new(),
                 hostname: "backend.example".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 

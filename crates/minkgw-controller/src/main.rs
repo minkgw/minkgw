@@ -18,7 +18,6 @@ use minkgw_controller::shutdown::{
 use minkgw_controller::store::ConfigStore;
 use minkgw_controller::tls::GrpcTlsPaths;
 use minkgw_controller::tls_policy;
-use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistributionServer;
 use minkgw_types::*;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -404,10 +403,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shutdown: grpc_server_shutdown.clone(),
                     auth: Arc::new(DataPlaneAuthenticator::new(review_client)),
                 };
-                let mut builder = tonic::transport::Server::builder()
-                    .http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))
-                    .http2_keepalive_timeout(Some(std::time::Duration::from_secs(60)))
-                    .http2_adaptive_window(Some(true));
+                let mut builder = grpc_server::ConfigServer::transport();
 
                 // SEC-1: Optional pre-validated TLS on gRPC server.
                 if let Some(tls) = grpc_tls {
@@ -430,10 +426,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .with_nodelay(Some(true));
                 let _ = grpc_ready_tx.send(());
                 let res = builder
-                    .add_service(
-                        ConfigDistributionServer::new(server)
-                            .max_encoding_message_size(64 * 1024 * 1024), // 64MB — compiled config can include TLS certs
-                    )
+                    .add_service(server.into_service())
                     .serve_with_incoming_shutdown(incoming, grpc_server_shutdown.cancelled())
                     .await
                     .map_err(|e| format!("gRPC server failed: {e}"));

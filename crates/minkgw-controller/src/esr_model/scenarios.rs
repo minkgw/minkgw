@@ -9,14 +9,14 @@ use super::api_server::{
     eq_without_rv_and_managed, model_uid,
 };
 use super::checker::{
-    Outcome, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
+    Outcome, Report, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
 };
 use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step, finished_rollout};
 use super::world::{
-    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
-    route_key, route_object, service_object, svc_key,
+    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, L4Kind, UserAction, World, gateway_object,
+    gw_key, route_key, route_object, service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
@@ -2222,6 +2222,114 @@ fn converges_listener_set() {
     assert_converges(&check(sim, &h, MAX_STATES));
 }
 
+/// The settled [`World::listener_set_selector`] with Namespace `apps` in `env`.
+fn settled_listener_selector(h: &Harness, env: &str, actions: Vec<UserAction>) -> Sim {
+    use super::world::{apps_ls_key, apps_ns_key, env_namespace_object};
+    let world = World::listener_set_selector();
+    let objects = [
+        (gw_key(), world.templates[&gw_key()].clone()),
+        (apps_ls_key(), world.templates[&apps_ls_key()].clone()),
+        (apps_ns_key(), env_namespace_object(env)),
+    ];
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// Whether ListenerSet `apps/ls` tells its owner that it is accepted.
+fn listener_set_reported_accepted(sim: &Sim) -> bool {
+    let status = &sim.cluster.objects[&super::world::apps_ls_key()]["status"];
+    let conditions = status["conditions"].as_array().expect("conditions");
+    let accepted = conditions.iter().find(|c| c["type"] == "Accepted");
+    accepted.expect("an Accepted condition")["status"] == "True"
+}
+
+/// A ListenerSet is accepted while its namespace meets the whole selector of
+/// the Gateway, `matchExpressions` included, as the namespace's labels and the
+/// selector change.
+#[test]
+fn listener_set_attaches_only_from_a_selected_namespace() {
+    use super::world::{
+        EDIT_GW_EMPTY_SELECTOR, EDIT_GW_EXCLUDE_PROD, EDIT_NS_ENV_DEV, EDIT_NS_ENV_PROD,
+        EDIT_NS_LABEL_BETA, apps_ns_key,
+    };
+    let h = Harness::new();
+    for (env, accepted, actions) in [
+        (
+            "prod",
+            true,
+            vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_DEV),
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR),
+                UserAction::delete(apps_ns_key()),
+            ],
+        ),
+        (
+            "dev",
+            false,
+            vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+            ],
+        ),
+    ] {
+        let settled = settled_listener_selector(&h, env, actions);
+        assert_eq!(listener_set_reported_accepted(&settled), accepted, "{env}");
+        assert_converges(&check(settled, &h, MAX_STATES));
+    }
+}
+
+/// An admitted ListenerSet is refused again once the selector asks for nothing.
+#[test]
+fn listener_set_detaches_when_the_selector_is_emptied() {
+    use super::world::EDIT_GW_EMPTY_SELECTOR;
+    let h = Harness::new();
+    let empty = UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR);
+    let mut sim = settled_listener_selector(&h, "prod", vec![empty.clone()]);
+    assert!(listener_set_reported_accepted(&sim));
+    sim.apply(&Step::User(empty), &h);
+    sim.run_to_rest(&h);
+    let selector = &sim.cluster.objects[&gw_key()]["spec"]["allowedListeners"]["namespaces"];
+    assert_eq!(
+        selector["selector"],
+        json!({"matchLabels": {}, "matchExpressions": []})
+    );
+    assert!(!listener_set_reported_accepted(&sim));
+}
+
+/// Every pair of label and selector changes.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_listener_set_attaches_only_from_a_selected_namespace() {
+    let h = Harness::new();
+    let actions = World::listener_set_selector().actions;
+    let mut initial = settled_listener_selector(&h, "prod", actions);
+    initial.user_budget = budget(2);
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+/// The model finds a controller that reads the selector without its
+/// `matchExpressions` (as up to `0.8.0`), in the settled world already: a fresh
+/// controller accepts the same, so only the property can tell.
+#[test]
+fn mutation_listener_selector_ignores_expressions_fails() {
+    let _guard = mutations::with_listener_selector_ignores_expressions();
+    let h = Harness::new();
+    let initial = settled_listener_selector(&h, "dev", Vec::new());
+    assert!(listener_set_reported_accepted(&initial));
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected LISTENERSET NOT PERMITTED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("LISTENERSET NOT PERMITTED")),
+        "got: {violations:?}"
+    );
+}
+
 /// A `TLSRoute` on a `ListenerSet`: either side, or the Gateway, may come and go.
 #[test]
 fn converges_tls_route_on_a_listener_set() {
@@ -3685,6 +3793,183 @@ fn converges_backend_tls_policy_and_ca_configmap() {
     assert_converges(&check(recover_sim, &h, MAX_STATES));
 }
 
+/// The settled [`World::backend_tls_policy_targets`], without the objects that
+/// `absent` names.
+fn settled_policy_targets(
+    h: &Harness,
+    rival: &str,
+    absent: &[ObjKey],
+    actions: Vec<UserAction>,
+) -> Sim {
+    let world = World::backend_tls_policy_targets(rival);
+    let templates = world.templates.iter();
+    let objects: Vec<_> = templates
+        .filter(|(key, _)| !absent.contains(key))
+        .map(|(key, object)| (key.clone(), object.clone()))
+        .collect();
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// The hostname that the compiled config of `sim` expects from each backend
+/// Service it reaches over TLS, and whether that is marked invalid.
+fn compiled_backend_tls(sim: &Sim) -> BTreeMap<String, (String, bool)> {
+    let backends = crate::compiler::compile_config(&sim.store).backends;
+    backends
+        .into_iter()
+        .filter_map(|b| {
+            let tls = b.backend_tls?;
+            Some((b.service_name, (tls.hostname, tls.invalid)))
+        })
+        .collect()
+}
+
+/// A BackendTLSPolicy applies to all its targets but those that another policy
+/// wins, as targets, the other policy and its CA come and go. No targeted
+/// Service is left in plain text at rest, and one whose policy has no CA fails
+/// closed, also if a policy without precedence has one.
+#[test]
+fn backend_tls_policy_applies_to_each_of_its_targets() {
+    use super::world::{
+        EDIT_BTLS_ONE_TARGET, SECOND_BACKEND, btls_key, rival_btls_key, rival_ca_key,
+    };
+    let h = Harness::new();
+    let expected = |second: &str, invalid: bool| {
+        BTreeMap::from([
+            (
+                "backend".to_string(),
+                ("backend.example.com".to_string(), false),
+            ),
+            (SECOND_BACKEND.to_string(), (second.to_string(), invalid)),
+        ])
+    };
+    // `btls` wins the second Service against `z-btls` and loses it to `a-btls`.
+    for (rival, hostname, rival_wins) in [
+        ("a-btls", "rival.example.com", true),
+        ("z-btls", "backend.example.com", false),
+    ] {
+        let settled = settled_policy_targets(
+            &h,
+            rival,
+            &[],
+            vec![
+                UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+                UserAction::delete(btls_key()),
+                UserAction::delete(rival_btls_key(rival)),
+                UserAction::delete(rival_ca_key()),
+            ],
+        );
+        assert_eq!(compiled_backend_tls(&settled), expected(hostname, false));
+        assert_converges(&check_reduced(settled, &h, MAX_STATES));
+
+        let create = vec![UserAction::create(rival_btls_key(rival))];
+        let alone = settled_policy_targets(&h, rival, &[rival_btls_key(rival)], create);
+        let own = expected("backend.example.com", false);
+        assert_eq!(compiled_backend_tls(&alone), own);
+        assert_converges(&check_reduced(alone, &h, MAX_STATES));
+
+        let recover = vec![
+            UserAction::create(rival_ca_key()),
+            UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+        ];
+        let invalid = settled_policy_targets(&h, rival, &[rival_ca_key()], recover);
+        assert_eq!(
+            compiled_backend_tls(&invalid),
+            expected(hostname, rival_wins)
+        );
+        assert_converges(&check_reduced(invalid, &h, MAX_STATES));
+    }
+}
+
+/// Every pair of changes to the targets and the policies.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_backend_tls_policy_applies_to_each_of_its_targets() {
+    let h = Harness::new();
+    for rival in ["a-btls", "z-btls"] {
+        let actions = World::backend_tls_policy_targets(rival).actions;
+        let mut initial = settled_policy_targets(&h, rival, &[], actions);
+        initial.user_budget = budget(2);
+        assert_converges(&check_reduced(initial, &h, MAX_STATES));
+    }
+}
+
+/// The model finds a controller that keeps only the last target of a policy (as
+/// up to `0.8.0`), in the settled world already: a fresh controller loses the
+/// same target, so only the property can tell.
+#[test]
+fn mutation_policy_keeps_last_target_only_fails() {
+    let _guard = mutations::with_policy_keeps_last_target_only();
+    let h = Harness::new();
+    let rival = "z-btls";
+    let absent = [super::world::rival_btls_key(rival)];
+    let initial = settled_policy_targets(&h, rival, &absent, Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED: Service apps/backend:80")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a compiler that takes a policy with precedence for a valid
+/// one (as up to `0.8.0`, depending on the order).
+#[test]
+fn mutation_policy_with_precedence_counts_as_valid_fails() {
+    let _guard = mutations::with_policy_with_precedence_counts_as_valid();
+    let h = Harness::new();
+    let absent = [super::world::rival_ca_key()];
+    let initial = settled_policy_targets(&h, "a-btls", &absent, Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED: Service apps/backend-2:80")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a controller that takes a target in another API group for
+/// the Service of that name (as up to `0.8.0`).
+#[test]
+fn mutation_policy_target_group_ignored_fails() {
+    let _guard = mutations::with_policy_target_group_ignored();
+    let h = Harness::new();
+    let initial = settled_policy_targets(&h, "z-btls", &[], Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED")
+                && v.contains("another-group.example.com")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a policy that gives up a target without waking the policy
+/// that now wins it.
+#[test]
+fn mutation_policy_event_for_one_target_only_fails() {
+    use super::world::{EDIT_BTLS_ONE_TARGET, btls_key};
+    let _guard = mutations::with_policy_event_for_one_target_only();
+    let h = Harness::new();
+    let give_up = vec![UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET)];
+    let initial = settled_policy_targets(&h, "z-btls", &[], give_up);
+    let outcome = check_reduced(initial, &h, MAX_STATES).outcome;
+    assert!(
+        matches!(outcome, Outcome::Violations(_)),
+        "the fault is not found"
+    );
+}
+
 #[test]
 fn converges_namespace_label_selector() {
     use super::world::{
@@ -3913,6 +4198,158 @@ fn mutation_property_dangling_store_parent() {
             .any(|v| v.contains("DANGLING STORE PARENT")),
         "got: {violations:?}"
     );
+}
+
+/// The settled [`World::l4_admission`]: the listener `open` admits routes from
+/// `open_from`, the ReferenceGrant exists if `granted`, and one of `actions`
+/// may happen.
+fn settled_l4_admission(
+    h: &Harness,
+    kind: L4Kind,
+    open_from: &str,
+    granted: bool,
+    actions: Vec<UserAction>,
+) -> Sim {
+    use super::world::{backend_service_object, backend_svc_key, ref_grant_key};
+    let world = World::l4_admission(kind);
+    let mut objects = vec![
+        (gw_key(), kind.gateway_object(open_from)),
+        (kind.route_key(), kind.route_object()),
+        (backend_svc_key(), backend_service_object()),
+    ];
+    if granted {
+        objects.push((ref_grant_key(), world.templates[&ref_grant_key()].clone()));
+    }
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// Checks `initial` with [`properties::check_l4_backends_permitted`] in every
+/// state, on top of the convergence checks.
+fn check_l4(initial: Sim, h: &Harness) -> Report {
+    let permitted = |sim: &Sim| super::properties::check_l4_backends_permitted(&sim.store);
+    check_sim(initial, h, MAX_STATES, Some(&permitted)).0
+}
+
+/// The listeners that the compiled config of `sim` proxies TCP, UDP or TLS
+/// connections on, with each one's backend Service.
+fn l4_listeners_served(sim: &Sim) -> Vec<(String, String)> {
+    let config = crate::compiler::compile_config(&sim.store);
+    let proxied = config
+        .tcp_proxy_routes
+        .iter()
+        .chain(&config.udp_proxy_routes)
+        .map(|r| (r.listener_name.clone(), r.backend_service.clone()));
+    let tls = config
+        .tls_passthrough_routes
+        .iter()
+        .map(|r| (r.listener_name.clone(), r.backend_service.clone()));
+    let mut served: Vec<_> = proxied.chain(tls).collect();
+    served.sort();
+    served
+}
+
+/// A route that names a Gateway without a section is served by the listener
+/// that admits its namespace and by no other, while its ReferenceGrant comes
+/// or goes and the listener stops or starts admitting it: in every state of
+/// every interleaving, each listener only reaches a Service that a route it
+/// admits may use.
+#[test]
+fn l4_listener_only_reaches_backends_of_routes_it_admits() {
+    use super::world::{CLOSE_LISTENER, OPEN_LISTENER, ref_grant_key};
+    let h = Harness::new();
+    let on_open = [("open".to_string(), "backend".to_string())];
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let settled = settled_l4_admission(&h, kind, "All", true, Vec::new());
+        assert_eq!(
+            l4_listeners_served(&settled),
+            on_open,
+            "the route is served on the listener that admits it, and only there"
+        );
+        for (open_from, granted, action) in [
+            ("All", true, UserAction::delete(ref_grant_key())),
+            ("All", true, UserAction::edit(gw_key(), CLOSE_LISTENER)),
+            ("All", false, UserAction::create(ref_grant_key())),
+            ("Same", true, UserAction::edit(gw_key(), OPEN_LISTENER)),
+        ] {
+            let initial = settled_l4_admission(&h, kind, open_from, granted, vec![action]);
+            let served = l4_listeners_served(&initial);
+            if open_from == "All" && granted {
+                assert_eq!(served, on_open);
+            } else {
+                assert!(
+                    served.iter().all(|(_, backend)| backend.is_empty()),
+                    "no listener reaches the backend: {served:?}"
+                );
+            }
+            assert_converges(&check_l4(initial, &h));
+        }
+    }
+}
+
+/// Both at once, and twice: every pair of the four user actions.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_l4_listener_only_reaches_backends_of_routes_it_admits() {
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let actions = World::l4_admission(kind).actions;
+        let mut initial = settled_l4_admission(&h, kind, "All", true, actions);
+        initial.user_budget = budget(2);
+        assert_converges(&check_l4(initial, &h));
+    }
+}
+
+/// The model finds a TCP/UDP compile that ignores the listener's
+/// `allowedRoutes.namespaces` (as up to `0.8.0`), in the settled world already:
+/// a fresh controller compiles the same, so only the property can tell.
+#[test]
+fn mutation_l4_compile_ignores_listener_namespaces_fails() {
+    let _guard = mutations::with_l4_compile_ignores_listener_namespaces();
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp] {
+        let initial = settled_l4_admission(&h, kind, "All", true, Vec::new());
+        assert_eq!(
+            l4_listeners_served(&initial),
+            [
+                ("open".to_string(), "backend".to_string()),
+                ("own".to_string(), "backend".to_string())
+            ],
+            "the fault serves the route on the listener that does not admit it"
+        );
+        let Outcome::Violations(violations) = check_l4(initial, &h).outcome else {
+            panic!("expected L4 BACKEND NOT PERMITTED for the listener `own`");
+        };
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("L4 BACKEND NOT PERMITTED: listener own")),
+            "got: {violations:?}"
+        );
+    }
+}
+
+/// The model finds a compile that keeps a backend whose ReferenceGrant is gone
+/// until the route reconciles again (as up to `0.8.0`). At rest nothing is
+/// wrong, so the property has to hold in the states in between.
+#[test]
+fn mutation_l4_compile_trusts_reconciled_grants_fails() {
+    use super::world::ref_grant_key;
+    let _guard = mutations::with_l4_compile_trusts_reconciled_grants();
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let delete_grant = vec![UserAction::delete(ref_grant_key())];
+        let initial = settled_l4_admission(&h, kind, "All", true, delete_grant);
+        let Outcome::Violations(violations) = check_l4(initial, &h).outcome else {
+            panic!("expected L4 BACKEND NOT PERMITTED after the grant is deleted");
+        };
+        assert!(
+            violations.iter().any(|v| v.contains("INVARIANT VIOLATED")
+                && v.contains("L4 BACKEND NOT PERMITTED: listener open")),
+            "got: {violations:?}"
+        );
+    }
 }
 
 #[test]
