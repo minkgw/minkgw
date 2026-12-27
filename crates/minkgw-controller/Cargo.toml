@@ -21,6 +21,7 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 dashmap = { workspace = true }
 prost = { workspace = true }
+libc = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 futures = { workspace = true }

@@ -14,6 +14,7 @@ pub mod grant_fixture;
 pub mod grpc_server;
 pub mod health;
 pub mod leader_election;
+pub mod listen;
 pub mod promotion;
 pub mod prune;
 pub mod reconcilers;

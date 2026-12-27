@@ -832,8 +832,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::test_support::{
-        MISMATCHED_KEY_PEM, MockLeaseState, http_get, json_response, make_lease, mock_lease_client,
-        pod_json, status_error, test_leader_config,
+        MISMATCHED_KEY_PEM, MockLeaseState, http_get, json_response, local_listener, make_lease,
+        mock_lease_client, pod_json, status_error, test_leader_config,
     };
 
     #[test]
@@ -1734,7 +1734,7 @@ mod tests {
         let shutdown = CancellationToken::new();
 
         let (health_addr, health_handle) =
-            crate::health::spawn_health_server("127.0.0.1:0", Arc::clone(&health))
+            crate::health::spawn_health_server(local_listener().await, Arc::clone(&health))
                 .await
                 .unwrap();
 
@@ -2087,7 +2087,7 @@ mod tests {
         );
         let shutdown = CancellationToken::new();
         let (health_addr, health_handle) =
-            crate::health::spawn_health_server("127.0.0.1:0", Arc::clone(&health))
+            crate::health::spawn_health_server(local_listener().await, Arc::clone(&health))
                 .await
                 .unwrap();
 
