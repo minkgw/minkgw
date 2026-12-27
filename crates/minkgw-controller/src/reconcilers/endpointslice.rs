@@ -7,7 +7,7 @@
 //! Uses the `kubernetes.io/service-name` label to identify the owning Service.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::ConfigStore;
+use crate::store::{ConfigStore, SliceEndpoints};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::runtime::controller::Action;
 use minkgw_types::BackendEndpoint;
@@ -81,6 +81,7 @@ pub fn reconcile_endpointslice_inner(
     // Process each port in the EndpointSlice
     let ports = eps.ports.as_deref().unwrap_or(&[]);
     let mut port_endpoints = std::collections::BTreeMap::new();
+    let mut port_names = std::collections::BTreeMap::new();
     for ep_port in ports {
         let port_number = match ep_port.port {
             Some(p) => p as u16,
@@ -95,6 +96,7 @@ pub fn reconcile_endpointslice_inner(
             })
             .collect();
         port_endpoints.insert(port_number, endpoints);
+        port_names.insert(ep_port.name.clone().unwrap_or_default(), port_number);
     }
 
     if !slice_name.is_empty() {
@@ -112,9 +114,12 @@ pub fn reconcile_endpointslice_inner(
             namespace,
             slice_name,
             &service_name,
-            owner_service_uid,
             ready_pods,
-            port_endpoints,
+            SliceEndpoints {
+                owner_service_uid,
+                ports: port_endpoints,
+                port_names,
+            },
         );
     } else if store.set_anonymous_service_endpoints(namespace, &service_name, port_endpoints) {
         store.notify_change();

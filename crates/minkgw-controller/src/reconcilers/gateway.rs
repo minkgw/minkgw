@@ -5345,15 +5345,18 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             "default",
             "gw-eps-1",
             &expected_svc_name,
-            Some("svc-uid-1".into()),
             vec![],
-            std::collections::BTreeMap::from([(
-                5353,
-                vec![BackendEndpoint {
-                    address: "10.0.0.5".into(),
-                    port: 5353,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("svc-uid-1".into()),
+                ports: std::collections::BTreeMap::from([(
+                    5353,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.5".into(),
+                        port: 5353,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
         let ctx = Arc::new(ReconcileContext {
             store: Arc::clone(&store),
@@ -5777,15 +5780,18 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             "infra",
             "gw-eps-1",
             &expected_svc_name,
-            Some("svc-uid-1".into()),
             vec![],
-            std::collections::BTreeMap::from([(
-                80,
-                vec![BackendEndpoint {
-                    address: "10.0.0.5".into(),
-                    port: 80,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("svc-uid-1".into()),
+                ports: std::collections::BTreeMap::from([(
+                    80,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.5".into(),
+                        port: 80,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
         let ctx = Arc::new(ReconcileContext {
             store: Arc::clone(&store),
@@ -5990,15 +5996,18 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             "infra",
             "gw-eps-2",
             &expected_svc_name,
-            Some("svc-uid-2".into()),
             vec![],
-            std::collections::BTreeMap::from([(
-                80,
-                vec![BackendEndpoint {
-                    address: "10.0.0.5".into(),
-                    port: 80,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("svc-uid-2".into()),
+                ports: std::collections::BTreeMap::from([(
+                    80,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.5".into(),
+                        port: 80,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
         let act3 = reconcile_gateway_with_template(
             mk_gw(3, "10.96.0.44", &[80, 81], Some(gen2_status)),
@@ -6049,15 +6058,18 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             "infra",
             "gw-eps-3",
             &expected_svc_name,
-            Some("svc-uid-3".into()),
             vec![],
-            std::collections::BTreeMap::from([(
-                80,
-                vec![BackendEndpoint {
-                    address: "10.0.0.6".into(),
-                    port: 80,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("svc-uid-3".into()),
+                ports: std::collections::BTreeMap::from([(
+                    80,
+                    vec![BackendEndpoint {
+                        address: "10.0.0.6".into(),
+                        port: 80,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
         let act3_ready = reconcile_gateway_with_template(
             mk_gw(3, "10.96.0.44", &[80, 81], gen3_status),
@@ -6588,20 +6600,13 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 Some("10.96.0.47")
             );
             crate::reconcilers::service::reconcile_service_inner(&init_svc3, &store).unwrap();
-            store.update_endpointslice(
-                ns,
-                "gw-swap-eps",
-                &svc3_name,
-                init_svc3.metadata.uid.clone(),
-                vec![],
-                std::collections::BTreeMap::from([(
+            store.update_endpointslice(ns, "gw-swap-eps", &svc3_name, vec![], crate::store::SliceEndpoints { owner_service_uid: init_svc3.metadata.uid.clone(), ports: std::collections::BTreeMap::from([(
                     5353,
                     vec![BackendEndpoint {
                         address: "10.0.0.5".into(),
                         port: 5353,
                     }],
-                )]),
-            );
+                )]), port_names: Default::default() });
             let gw3_ready = gws_api.get("gw-swap").await.unwrap();
             let act_init_ready =
                 reconcile_gateway_with_template(Arc::new(gw3_ready), Arc::clone(&ctx), &tpl)
@@ -6684,20 +6689,13 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             );
             assert_ne!(recovered_svc3.metadata.uid, init_svc3.metadata.uid);
             crate::reconcilers::service::reconcile_service_inner(&recovered_svc3, &store).unwrap();
-            store.update_endpointslice(
-                ns,
-                "gw-swap-eps-2",
-                &svc3_name,
-                recovered_svc3.metadata.uid.clone(),
-                vec![],
-                std::collections::BTreeMap::from([(
+            store.update_endpointslice(ns, "gw-swap-eps-2", &svc3_name, vec![], crate::store::SliceEndpoints { owner_service_uid: recovered_svc3.metadata.uid.clone(), ports: std::collections::BTreeMap::from([(
                     5353,
                     vec![BackendEndpoint {
                         address: "10.0.0.6".into(),
                         port: 5353,
                     }],
-                )]),
-            );
+                )]), port_names: Default::default() });
             let gw3_recovered = gws_api.get("gw-swap").await.unwrap();
             let act_recovered_ready =
                 reconcile_gateway_with_template(Arc::new(gw3_recovered), Arc::clone(&ctx), &tpl)

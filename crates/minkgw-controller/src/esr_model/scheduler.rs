@@ -1241,6 +1241,8 @@ impl Sim {
 
     pub(crate) fn apply(&mut self, step: &Step, h: &Harness) {
         self.cluster.last_writes.clear();
+        // The compile loop has seen everything up to this step.
+        self.store.take_dirty();
         match step {
             Step::User(action) => {
                 self.user_budget -= 1;

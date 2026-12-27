@@ -34,7 +34,8 @@ pub struct ConfigStore {
     /// Latest Kubernetes `metadata.resourceVersion` observed per ConfigMap,
     /// included in GatewayClass status messages when citing active/retained inputs.
     pub config_map_rvs: DashMap<NamespacedName, String>,
-    /// Maps (namespace, service_name, service_port) → target_port.
+    /// Maps (namespace, service_name, service_port) → target_port, or
+    /// [`NAMED_TARGET_PORT`] if the Service gives it by name.
     /// Populated by the Service reconciler. Used by the compiler to translate
     /// service ports (referenced in HTTPRoute backendRefs) to endpoint ports
     /// (stored by EndpointSlice reconciler).
@@ -87,6 +88,11 @@ pub struct ConfigStore {
     pub service_endpoint_state: DashMap<(String, String), ServiceEndpointState>,
     /// Ports currently published in `endpoints` per `(svc_namespace, svc_name)` for O(1) presence checks and eviction.
     pub service_published_ports: DashMap<(String, String), BTreeSet<u16>>,
+    /// The endpoints in `endpoints` by the name of their EndpointSlice port
+    /// (`""` if it has none), per `(svc_namespace, svc_name)`. It is the name of
+    /// the Service port they belong to. A name can stand for several port
+    /// numbers, one in each slice.
+    pub service_named_endpoints: DashMap<(String, String), BTreeMap<String, Vec<BackendEndpoint>>>,
     /// Reverse index mapping `(slice_namespace, slice_name)` -> `(svc_namespace, svc_name)`.
     pub endpointslice_service: DashMap<(String, String), (String, String)>,
     /// Provisioned dataplane Service `(svc_namespace, svc_name)` per Gateway.
@@ -336,6 +342,7 @@ impl ConfigStore {
             service_slice_endpoints: DashMap::new(),
             service_endpoint_state: DashMap::new(),
             service_published_ports: DashMap::new(),
+            service_named_endpoints: DashMap::new(),
             endpointslice_service: DashMap::new(),
             gateway_dataplane_service: DashMap::new(),
             provisioned_gateways: DashMap::new(),
@@ -1245,8 +1252,92 @@ impl ConfigStore {
                 changed = true;
             }
         }
+        changed |= self.republish_named_endpoints_locked(svc_key, svc_state.as_ref());
         let has_endpoints = self.has_published_endpoints_locked(svc_key, guard);
         (changed, had_endpoints != has_endpoints)
+    }
+
+    /// Rebuild `service_named_endpoints[svc_key]` from the slices that belong to
+    /// the Service, under `endpoint_lock`. Returns whether it changed, which it
+    /// also does when only the names of the ports do.
+    fn republish_named_endpoints_locked(
+        &self,
+        svc_key: &(String, String),
+        svc_state: Option<&ServiceEndpointState>,
+    ) -> bool {
+        let mut named: BTreeMap<String, Vec<BackendEndpoint>> = BTreeMap::new();
+        if let Some(slices) = self.service_slice_endpoints.get(svc_key) {
+            for slice in slices.values() {
+                if !Self::slice_matches_service(slice.owner_service_uid.as_deref(), svc_state) {
+                    continue;
+                }
+                for (name, port) in &slice.port_names {
+                    if let Some(endpoints) = slice.ports.get(port) {
+                        #[cfg(all(test, not(coverage)))]
+                        if crate::esr_model::mutations::one_slice_per_port_name() {
+                            named.remove(name);
+                        }
+                        named
+                            .entry(name.clone())
+                            .or_default()
+                            .extend(endpoints.iter().cloned());
+                    }
+                }
+            }
+        }
+        for endpoints in named.values_mut() {
+            endpoints.sort_by(|a, b| (&a.address, a.port).cmp(&(&b.address, b.port)));
+            endpoints.dedup();
+        }
+        let changed = if named.is_empty() {
+            self.service_named_endpoints.remove(svc_key).is_some()
+        } else {
+            let previous = self
+                .service_named_endpoints
+                .insert(svc_key.clone(), named.clone());
+            previous.as_ref() != Some(&named)
+        };
+        #[cfg(all(test, not(coverage)))]
+        if crate::esr_model::mutations::port_names_change_silently() {
+            return false;
+        }
+        changed
+    }
+
+    /// The ready endpoints of a Service port: as for kube-proxy, those of the
+    /// EndpointSlice ports that have its name. If there are none, those that
+    /// listen on its numeric `targetPort`, for a manual slice that names its
+    /// ports differently.
+    pub fn backend_endpoints(&self, key: &ServiceKey) -> Vec<BackendEndpoint> {
+        let target_port = self.service_port_map.get(key).map(|port| *port);
+        #[cfg(all(test, not(coverage)))]
+        let named_ports_only_by_number =
+            crate::esr_model::mutations::named_target_port_is_the_service_port();
+        #[cfg(not(all(test, not(coverage))))]
+        let named_ports_only_by_number = false;
+        if target_port.is_some() && !named_ports_only_by_number {
+            let name = self.service_port_names.get(key);
+            let name = name.as_deref().map_or("", String::as_str);
+            let service = (key.namespace.clone(), key.name.clone());
+            if let Some(named) = self.service_named_endpoints.get(&service)
+                && let Some(endpoints) = named.get(name)
+            {
+                return endpoints.clone();
+            }
+        }
+        let target_port = match target_port {
+            Some(NAMED_TARGET_PORT) if named_ports_only_by_number => key.port,
+            Some(port) => port,
+            None => key.port,
+        };
+        let endpoint_key = ServiceKey {
+            port: target_port,
+            ..key.clone()
+        };
+        self.endpoints
+            .get(&endpoint_key)
+            .map(|endpoints| endpoints.clone())
+            .unwrap_or_default()
     }
 
     /// Evict ready pod tracking and endpoint contributions for an EndpointSlice
@@ -1304,10 +1395,14 @@ impl ConfigStore {
         namespace: &str,
         slice_name: &str,
         service_name: &str,
-        owner_service_uid: Option<String>,
         mut ready_pods: Vec<String>,
-        mut port_endpoints: SlicePortEndpoints,
+        slice: SliceEndpoints,
     ) -> bool {
+        let SliceEndpoints {
+            owner_service_uid,
+            ports: mut port_endpoints,
+            port_names,
+        } = slice;
         ready_pods.sort();
         ready_pods.dedup();
         for eps in port_endpoints.values_mut() {
@@ -1356,6 +1451,7 @@ impl ConfigStore {
             let new_slice = SliceEndpoints {
                 owner_service_uid,
                 ports: port_endpoints,
+                port_names,
             };
             let unchanged = self
                 .service_slice_endpoints
@@ -1464,6 +1560,7 @@ impl ConfigStore {
     ) -> (bool, bool) {
         let svc_key = (namespace.to_string(), name.to_string());
         let _guard = self.endpoint_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.service_named_endpoints.remove(&svc_key);
         let mut removed = false;
         if let Some((_, ports)) = self.service_published_ports.remove(&svc_key) {
             for port in ports {
@@ -1898,6 +1995,7 @@ impl ConfigStore {
             service_slice_endpoints: model_map(),
             service_endpoint_state: model_map(),
             service_published_ports: model_map(),
+            service_named_endpoints: model_map(),
             endpointslice_service: model_map(),
             gateway_dataplane_service: model_map(),
             provisioned_gateways: model_map(),
@@ -1956,6 +2054,7 @@ impl ConfigStore {
             service_slice_endpoints,
             service_endpoint_state,
             service_published_ports,
+            service_named_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -2012,6 +2111,7 @@ impl ConfigStore {
             service_slice_endpoints: clone_model_map(service_slice_endpoints),
             service_endpoint_state: clone_model_map(service_endpoint_state),
             service_published_ports: clone_model_map(service_published_ports),
+            service_named_endpoints: clone_model_map(service_named_endpoints),
             endpointslice_service: clone_model_map(endpointslice_service),
             gateway_dataplane_service: clone_model_map(gateway_dataplane_service),
             provisioned_gateways: clone_model_map(provisioned_gateways),
@@ -2127,6 +2227,7 @@ impl ConfigStore {
             service_slice_endpoints,
             service_endpoint_state,
             service_published_ports,
+            service_named_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -2298,7 +2399,10 @@ impl ConfigStore {
                                 }
                                 (Some(_), _) => "owned",
                             };
-                            (slice.clone(), (uid_relation, entry.ports.clone()))
+                            (
+                                slice.clone(),
+                                (uid_relation, entry.ports.clone(), entry.port_names.clone()),
+                            )
                         })
                         .collect();
                     (e.key().clone(), sorted_slices)
@@ -2323,6 +2427,7 @@ impl ConfigStore {
             out.push_str(&format!("service_endpoint_state: {entries:?}\n"));
         }
         dump_ord_map(&mut out, "service_published_ports", service_published_ports);
+        dump_ord_map(&mut out, "service_named_endpoints", service_named_endpoints);
         dump_ord_map(&mut out, "endpointslice_service", endpointslice_service);
         dump_ord_map(
             &mut out,
@@ -2404,6 +2509,7 @@ impl ConfigStore {
             service_slice_endpoints,
             service_endpoint_state,
             service_published_ports,
+            service_named_endpoints,
             endpointslice_service,
             gateway_dataplane_service,
             provisioned_gateways,
@@ -2662,7 +2768,14 @@ impl ConfigStore {
                                     )
                                 })
                                 .collect();
-                            (slice.clone(), (entry.owner_service_uid.clone(), ports))
+                            (
+                                slice.clone(),
+                                (
+                                    entry.owner_service_uid.clone(),
+                                    ports,
+                                    entry.port_names.clone(),
+                                ),
+                            )
                         })
                         .collect();
                     (e.key().clone(), sorted_slices)
@@ -2673,6 +2786,7 @@ impl ConfigStore {
         }
         hash_ord_map("service_endpoint_state", service_endpoint_state, h);
         hash_ord_map("service_published_ports", service_published_ports, h);
+        hash_ord_map("service_named_endpoints", service_named_endpoints, h);
         hash_ord_map("endpointslice_service", endpointslice_service, h);
         hash_ord_map("gateway_dataplane_service", gateway_dataplane_service, h);
         hash_ord_map("provisioned_gateways", provisioned_gateways, h);
@@ -2767,7 +2881,14 @@ pub type SlicePortEndpoints = BTreeMap<u16, Vec<BackendEndpoint>>;
 pub struct SliceEndpoints {
     pub owner_service_uid: Option<String>,
     pub ports: SlicePortEndpoints,
+    /// The number of each port, by its name (`""` if it has none).
+    pub port_names: BTreeMap<String, u16>,
 }
+
+/// The value in [`ConfigStore::service_port_map`] of a Service port whose
+/// `targetPort` is a name. Only the EndpointSlices have the number of such a
+/// port, and no endpoint has this one.
+pub const NAMED_TARGET_PORT: u16 = 0;
 
 /// Lifecycle state for a Service's endpoint aggregation under `endpoint_lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -4124,17 +4245,23 @@ mod tests {
             "apps",
             "slice-a",
             "svc",
-            None,
             vec![],
-            mk_eps("10.0.0.1"),
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: mk_eps("10.0.0.1"),
+                port_names: BTreeMap::new()
+            }
         ));
         assert!(store.update_endpointslice(
             "apps",
             "slice-b",
             "svc",
-            None,
             vec![],
-            mk_eps("10.0.0.2"),
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: mk_eps("10.0.0.2"),
+                port_names: BTreeMap::new()
+            }
         ));
 
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -4161,9 +4288,12 @@ mod tests {
                 "apps",
                 "slice-a",
                 "svc",
-                None,
                 vec![],
-                mk_eps("10.0.0.10"),
+                SliceEndpoints {
+                    owner_service_uid: None,
+                    ports: mk_eps("10.0.0.10"),
+                    port_names: BTreeMap::new(),
+                },
             )
         });
 
@@ -4229,8 +4359,28 @@ mod tests {
             port: 8080,
         };
 
-        store.update_endpointslice("apps", "slice-a", "svc", None, vec![], mk_eps("10.0.0.1"));
-        store.update_endpointslice("apps", "slice-b", "svc", None, vec![], mk_eps("10.0.0.2"));
+        store.update_endpointslice(
+            "apps",
+            "slice-a",
+            "svc",
+            vec![],
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: mk_eps("10.0.0.1"),
+                port_names: BTreeMap::new(),
+            },
+        );
+        store.update_endpointslice(
+            "apps",
+            "slice-b",
+            "svc",
+            vec![],
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: mk_eps("10.0.0.2"),
+                port_names: BTreeMap::new(),
+            },
+        );
         assert!(store.clear_published_service_endpoints("apps", "svc"));
         assert!(!store.endpoints.contains_key(&key));
         assert_eq!(
@@ -4243,9 +4393,12 @@ mod tests {
             "apps",
             "slice-a",
             "svc",
-            None,
             vec![],
-            mk_eps("10.0.0.99"),
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: mk_eps("10.0.0.99"),
+                port_names: BTreeMap::new()
+            }
         ));
         assert!(
             !store.endpoints.contains_key(&key),
@@ -4578,9 +4731,12 @@ mod tests {
             "apps",
             "slice-1",
             "svc",
-            Some("uid-1".into()),
             vec![],
-            mk_eps(8080, "10.0.0.1"),
+            SliceEndpoints {
+                owner_service_uid: Some("uid-1".into()),
+                ports: mk_eps(8080, "10.0.0.1"),
+                port_names: BTreeMap::new()
+            }
         ));
         assert_eq!(
             store.service_published_ports.get(&svc_key).as_deref(),
@@ -4632,9 +4788,12 @@ mod tests {
             "apps",
             "slice-1",
             "svc",
-            None,
             vec!["pod-b".into(), "pod-a".into()],
-            eps_first,
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: eps_first,
+                port_names: BTreeMap::new()
+            }
         ));
         store.dirty.store(false, Ordering::SeqCst);
 
@@ -4665,9 +4824,12 @@ mod tests {
             "apps",
             "slice-1",
             "svc",
-            None,
             vec!["pod-a".into(), "pod-b".into(), "pod-a".into()],
-            eps_dup,
+            SliceEndpoints {
+                owner_service_uid: None,
+                ports: eps_dup,
+                port_names: BTreeMap::new()
+            }
         ));
         assert!(!store.dirty.load(Ordering::SeqCst));
         // Clean up unused hook so it does not leak to another test on this thread.
