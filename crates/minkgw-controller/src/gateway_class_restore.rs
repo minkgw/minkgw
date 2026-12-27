@@ -7,7 +7,8 @@
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ConfigMap;
-use kube::api::{Api, PostParams};
+use kube::ResourceExt;
+use kube::api::{Api, Patch, PatchParams};
 use tokio_util::sync::CancellationToken;
 
 use crate::gateway_types::GatewayClass;
@@ -19,6 +20,7 @@ pub const CONFIG_MAP_ENV: &str = "MINKGW_GATEWAY_CLASS_CONFIG_MAP";
 /// Its keys: the name of the GatewayClass, and all of it as JSON.
 const NAME_KEY: &str = "name";
 const MANIFEST_KEY: &str = "gatewayclass.json";
+const HELM_FIELD_MANAGER: &str = "helm";
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How often in a row the class has to be missing. An uninstall of this install
@@ -41,7 +43,10 @@ pub async fn keep(
                 missing += 1;
                 if missing >= MISSING_POLLS && !shutdown.is_cancelled() {
                     match create(&client, &manifest).await {
-                        Ok(name) => log::warn!("GatewayClass '{name}' was missing; created it"),
+                        Ok(name) => {
+                            missing = 0;
+                            log::warn!("GatewayClass '{name}' was missing; created it");
+                        }
                         Err(e) => log::error!("cannot create the missing GatewayClass: {e}"),
                     }
                 }
@@ -82,15 +87,21 @@ async fn look(
     Ok(class.is_none().then_some(manifest))
 }
 
+/// Helm 4 uses server-side apply, too. With its field manager, the next upgrade
+/// can change every field of this GatewayClass without a conflict.
 async fn create(client: &kube::Client, manifest: &str) -> Result<String, String> {
     let class: GatewayClass =
         serde_json::from_str(manifest).map_err(|e| format!("invalid {MANIFEST_KEY}: {e}"))?;
+    let name = class.name_any();
     let classes: Api<GatewayClass> = Api::all(client.clone());
-    let params = PostParams::default();
-    with_write_timeout("create the GatewayClass", classes.create(&params, &class))
-        .await
-        .map(|created| created.metadata.name.unwrap_or_default())
-        .map_err(|e| e.to_string())
+    let (params, patch) = (PatchParams::apply(HELM_FIELD_MANAGER), Patch::Apply(&class));
+    with_write_timeout(
+        "create the GatewayClass",
+        classes.patch(&name, &params, &patch),
+    )
+    .await
+    .map(|_| name)
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -122,10 +133,13 @@ mod tests {
                     let data = json!({ "name": "minkgw", "gatewayclass.json": CLASS });
                     return json_response(200, &json!({ "metadata": {}, "data": data }));
                 }
-                let post = req.method() == http::Method::POST;
+                let apply = req.method() == http::Method::PATCH;
+                if apply {
+                    assert_eq!(req.uri().query(), Some("&fieldManager=helm"));
+                }
                 let body = req.into_body().collect_bytes().await.unwrap();
                 let mut api = state.lock().unwrap();
-                if post {
+                if apply {
                     api.class = Some(serde_json::from_slice(&body).unwrap());
                     api.created += 1;
                 } else if api.fail_reads {
@@ -160,7 +174,9 @@ mod tests {
             assert_eq!(class["metadata"]["labels"]["helm.sh/chart"], "minkgw-1.0.0");
             assert_eq!(class["spec"]["controllerName"], "github.com/minkgw/minkgw");
         }
-        seconds(45).await;
+        seconds(20).await;
+        assert_eq!(api.lock().unwrap().created, 1, "deleted again, too early");
+        seconds(25).await;
         assert_eq!(api.lock().unwrap().created, 2, "deleted again");
         shutdown.cancel();
     }

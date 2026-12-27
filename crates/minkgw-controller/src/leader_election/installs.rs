@@ -21,6 +21,7 @@ use kube::api::{Api, ListParams};
 use super::{LeaderElector, with_clock_write_timeout};
 use crate::clock::MonotonicInstant;
 use crate::reconcilers::{CONTROLLER_NAME, controller_name};
+use crate::status::api_code;
 
 /// On the Lease of a controller that detects other installs, the
 /// `controllerName` that it serves.
@@ -132,6 +133,8 @@ pub(super) struct Installs<'a> {
     elector: &'a LeaderElector,
     controller_name: &'a str,
     seen: HashMap<String, Seen>,
+    /// The last answer of [`Self::active`].
+    last_active: Option<String>,
 }
 
 impl<'a> Installs<'a> {
@@ -140,6 +143,7 @@ impl<'a> Installs<'a> {
             elector,
             controller_name,
             seen: HashMap::new(),
+            last_active: None,
         }
     }
 
@@ -218,21 +222,34 @@ impl<'a> Installs<'a> {
     }
 
     /// The namespace of another install that is active, or was until just now.
-    /// Failing to look must not keep the only install from working, so an error
-    /// counts as none.
-    pub(super) async fn active(&mut self) -> Option<String> {
-        let rivals = match self.rivals().await {
-            Ok(rivals) => rivals,
-            Err(e) => {
-                log::warn!("cannot look for other minkgw installs: {e}");
-                return None;
+    ///
+    /// While the API server cannot be asked, the last answer stays valid, and
+    /// without one this is an error. Only a refusal, for example for want of
+    /// permissions, counts as no other install: it must not keep the only one
+    /// from working.
+    pub(super) async fn active(&mut self) -> Result<Option<String>, kube::Error> {
+        match self.rivals().await {
+            Ok(rivals) => {
+                self.last_active = rivals
+                    .into_iter()
+                    .filter(|rival| self.recently_active(rival))
+                    .map(|rival| rival.namespace)
+                    .next();
             }
-        };
-        rivals
-            .into_iter()
-            .filter(|rival| self.recently_active(rival))
-            .map(|rival| rival.namespace)
-            .next()
+            Err(e) => {
+                let refused = api_code(&e).is_some_and(|code| code < 500 && code != 429);
+                if self.last_active.is_none() && !refused {
+                    return Err(e);
+                }
+                log::warn!("cannot look for other minkgw installs: {e}");
+                // The other install could not renew its Lease either.
+                let active = self.last_active.as_ref();
+                if let Some(seen) = active.and_then(|namespace| self.seen.get_mut(namespace)) {
+                    seen.active_until = self.elector.clock.now() + ABSENCE_GRACE;
+                }
+            }
+        }
+        Ok(self.last_active.clone())
     }
 
     /// Look for other active leaders until one outranks this one, and return its
@@ -291,6 +308,7 @@ mod tests {
     use crate::clock::{MonotonicClock, TokioClock};
     use crate::health::ControllerHealth;
     use crate::leader_election::{LeaderElectionConfig, LeaderMetrics, LeaseTiming};
+    use crate::shutdown::wait_for_leader_lost;
     use crate::test_support::{json_response, status_error};
     use kube::client::Body;
     use serde_json::{Value, json};
@@ -307,11 +325,15 @@ mod tests {
         leases: BTreeMap<String, Value>,
         installed: BTreeSet<String>,
         forbid_bindings: bool,
+        down: bool,
         version: u64,
     }
 
     impl Cluster {
         fn answer(&mut self, method: &http::Method, path: &str, body: &[u8]) -> (u16, Value) {
+            if self.down {
+                return (503, status_error(503, "ServiceUnavailable", "down"));
+            }
             if path.ends_with("/clusterrolebindings") {
                 if self.forbid_bindings {
                     return (403, status_error(403, "Forbidden", "no"));
@@ -422,7 +444,10 @@ mod tests {
 
         async fn active(&self) -> Option<String> {
             let elector = self.elector("own", "own-0");
-            Installs::new(&elector, CONTROLLER_NAME).active().await
+            Installs::new(&elector, CONTROLLER_NAME)
+                .active()
+                .await
+                .unwrap()
         }
     }
 
@@ -447,16 +472,19 @@ mod tests {
                         .await
                     {
                         let end = CancellationToken::new();
-                        let (_leads, renewal) =
+                        let (mut leads, renewal) =
                             elector.spawn_renewal(won.acquired_at, end.clone(), end.clone());
                         tokio::select! {
                             _ = stop.cancelled() => {}
                             _ = elector.wait_until_outranked() => {}
+                            _ = wait_for_leader_lost(&mut leads) => {}
                         }
                         elector.metrics.set_is_leader(false);
                         end.cancel();
                         renewal.await.unwrap();
                         elector.release().await;
+                        // The container starts again.
+                        tokio::time::sleep(Duration::from_secs(3)).await;
                     }
                 }
             });
@@ -601,11 +629,11 @@ mod tests {
         }
         let elector = world.elector("own", "own-0");
         let mut installs = Installs::new(&elector, CONTROLLER_NAME);
-        assert_eq!(installs.active().await.as_deref(), Some("other"));
+        assert_eq!(installs.active().await.unwrap().as_deref(), Some("other"));
         seconds(50).await;
-        assert_eq!(installs.active().await.as_deref(), Some("other"));
+        assert_eq!(installs.active().await.unwrap().as_deref(), Some("other"));
         seconds(10).await;
-        assert_eq!(installs.active().await, None);
+        assert_eq!(installs.active().await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -626,6 +654,37 @@ mod tests {
         seconds(75).await;
         assert!(b.leads());
         b.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_server_outage_does_not_make_a_waiting_install_lead() {
+        for outage in [1, 5, 8, 9, 12, 20, 45, 120] {
+            for start in [0, 3, 6, 9] {
+                for restart in [false, true] {
+                    let case = format!("{outage}s after {start}s, restart: {restart}");
+                    let world = World::new(&["a", "b"]);
+                    let down = |down| world.cluster.lock().unwrap().down = down;
+                    let a = Pod::start(&world, "a", "a-0");
+                    seconds(5).await;
+                    let mut b = Pod::start(&world, "b", "b-0");
+                    seconds(30 + start).await;
+                    down(true);
+                    if restart {
+                        b.stop().await;
+                        b = Pod::start(&world, "b", "b-1");
+                    }
+                    seconds(outage).await;
+                    down(false);
+                    seconds(60).await;
+                    assert!(a.leads() && !b.led(), "{case}");
+
+                    a.stop().await;
+                    seconds(75).await;
+                    assert!(b.leads(), "{case}");
+                    b.stop().await;
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -670,12 +729,12 @@ mod tests {
             let elector = world.elector("own", "own-0");
             let mut installs = Installs::new(&elector, CONTROLLER_NAME);
             world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
-            assert_eq!(installs.active().await.as_deref(), Some("other"));
+            assert_eq!(installs.active().await.unwrap().as_deref(), Some("other"));
             seconds(POLL_INTERVAL.as_secs()).await;
             if renews {
                 world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
             }
-            assert_eq!(installs.active().await.is_some(), renews);
+            assert_eq!(installs.active().await.unwrap().is_some(), renews);
         }
     }
 

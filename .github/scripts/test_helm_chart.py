@@ -672,6 +672,10 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         )
         rbac = "\n".join(_find_docs_by_source(docs, "controller-rbac.yaml"))
         self.assertRegex(rbac, r'resources: \["gatewayclasses"\]\n\s+verbs: \["create"\]')
+        self.assertRegex(
+            rbac,
+            r'resources: \["gatewayclasses"\]\n\s+resourceNames: \["edge"\]\n\s+verbs: \["patch"\]',
+        )
 
     def test_installs_can_detect_each_other(self) -> None:
         # The labels, the Lease name and the permissions that the controller relies on.

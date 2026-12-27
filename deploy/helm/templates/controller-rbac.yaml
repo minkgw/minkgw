@@ -37,6 +37,10 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gatewayclasses"]
     verbs: ["create"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    resourceNames: [{{ .Values.controller.gatewayClassName | quote }}]
+    verbs: ["patch"]
   # Gateway API resources (status write)
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:

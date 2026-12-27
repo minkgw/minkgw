@@ -667,6 +667,20 @@ impl LeaderElector {
                     _ = shutdown.cancelled() => return None,
                     active = installs.active() => active,
                 };
+                let active = match active {
+                    Ok(active) => active,
+                    Err(e) => {
+                        health.set_standby_ready(false);
+                        log::warn!(
+                            "leader election: cannot look for other minkgw installs: {e}, retrying..."
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return None,
+                            _ = self.clock.sleep(self.timing.retry_period) => continue,
+                        }
+                    }
+                };
                 self.metrics.set_install_conflict(active.is_some());
                 if let Some(namespace) = active {
                     // Ready like any standby: this pod can take over.
