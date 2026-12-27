@@ -12,6 +12,7 @@ mod dp_model;
 mod drain_tests;
 #[cfg(test)]
 mod ext_authz_tests;
+mod first_request;
 #[cfg(test)]
 mod frontend_tls_tests;
 #[cfg(test)]
@@ -38,7 +39,9 @@ use std::time::Duration;
 
 use log::{error, info};
 use rama::graceful::ShutdownGuard;
+use rama::http::core::server::conn::auto::Builder as AutoBuilder;
 use rama::http::server::HttpServer;
+use rama::http::server::service::HttpService;
 use rama::rt::Executor;
 use rama::tcp::server::TcpListener;
 
@@ -49,6 +52,7 @@ use minkgw_dataplane_core::readiness::Readiness;
 use minkgw_dataplane_core::runtime::worker_threads;
 use minkgw_dataplane_core::stop::StopSignal;
 
+use self::first_request::{FirstRequestDeadline, RequestArrivals};
 use self::health::{HealthService, MetricsService};
 use self::proxy::ProxyService;
 use self::tls::PortTlsAcceptor;
@@ -127,6 +131,31 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
     std::process::exit(exit_code)
 }
 
+/// The HTTP server of a Gateway's listeners, over the service that answers
+/// its requests.
+type GatewayHttp<S> = FirstRequestDeadline<HttpService<AutoBuilder, RequestArrivals<S>>>;
+
+/// The server for the connections of HTTP listeners and, after their TLS
+/// handshake, of HTTPS listeners: HTTP/1.1 and HTTP/2 (prior knowledge or
+/// ALPN) with the windows every stack advertises. A connection must send its
+/// first request within [`first_request::FIRST_REQUEST_TIMEOUT`].
+fn gateway_http<S: Clone>(exec: Executor, requests: S) -> GatewayHttp<S> {
+    let mut server = HttpServer::auto(exec);
+    let h2 = server.h2_mut();
+    h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
+    h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
+    h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+    h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
+    h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
+    h2.set_adaptive_window(true);
+    // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
+    // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
+    if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
+        fatal(&format!("rama: http1 max_buf_size: {e}"));
+    }
+    FirstRequestDeadline::new(server.service(RequestArrivals::new(requests)))
+}
+
 /// Serve the connections that the listener manager hands off, until `guard` is
 /// cancelled. Its clones are held by the accept loops, the HTTP connections, the
 /// connections upgraded from them, and [`drain_listeners`] for TCP, TLSRoute and
@@ -134,30 +163,11 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
 /// closed.
 fn serve_gateway(boot: Bootstrap, guard: ShutdownGuard, upgrade_idle: Option<Duration>) {
     let exec = Executor::graceful(guard.clone());
-    // An HTTP/1.1 + HTTP/2 (prior knowledge or ALPN) server with the
-    // windows every stack advertises.
-    let http_server = |exec: Executor| {
-        let mut server = HttpServer::auto(exec);
-        let h2 = server.h2_mut();
-        h2.set_initial_stream_window_size(H2_STREAM_WINDOW);
-        h2.set_initial_connection_window_size(H2_CONNECTION_WINDOW);
-        h2.set_max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
-        h2.set_max_header_list_size(H2_MAX_HEADER_LIST_SIZE);
-        h2.set_max_frame_size(H2_MAX_FRAME_SIZE);
-        h2.set_adaptive_window(true);
-        // hyper grows the HTTP/1 read buffer to 400 KiB per connection under
-        // load; 64 KiB keeps 256 connections at 16 MiB instead of 100.
-        if let Err(e) = server.http1_mut().try_set_max_buf_size(H1_MAX_BUF_SIZE) {
-            fatal(&format!("rama: http1 max_buf_size: {e}"));
-        }
-        server
-    };
-
     let upstream = client::Upstream::new(Executor::default());
     let proxy = ProxyService::new(boot.snapshot, boot.metrics, boot.outliers, upstream);
     let proxy = Arc::new(proxy.with_upgrades(exec.clone(), upgrade_idle));
-    let http = http_server(exec.clone()).service(proxy.clone());
-    let https = PortTlsAcceptor::new(boot.tls, http_server(exec.clone()).service(proxy));
+    let http = gateway_http(exec.clone(), proxy.clone());
+    let https = PortTlsAcceptor::new(boot.tls, gateway_http(exec.clone(), proxy));
     exec.spawn_task(serve::handoff_loop(
         boot.http_handoff,
         http,

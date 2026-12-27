@@ -408,7 +408,8 @@ pub fn build_deny_all_server_config(
 /// `ClientCertVerifier` for `AllowInsecureFallback`: the client is asked for a
 /// certificate (so mTLS-capable clients present one) but the handshake
 /// continues without one, or with one that does not chain to the configured
-/// CAs. Invalid certificates are logged and treated as absent.
+/// CAs. Invalid certificates are logged and treated as absent: the request
+/// path gets a certificate only if [`PortHandshake::client_cert_validates`].
 pub(crate) struct InsecureFallbackVerifier {
     pub(crate) inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
@@ -606,11 +607,13 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
 /// The CA bundles are parsed into a `RootCertStore`; certificates that fail to
 /// parse are skipped. With no usable trust anchor at all, which is also what
 /// the controller sends while every configured CA is missing, no client
-/// certificate validates: `AllowValidOnly` then rejects every handshake.
+/// certificate validates: `AllowValidOnly` then rejects every handshake, while
+/// `AllowInsecureFallback` wraps the strict verifier so the handshake completes
+/// either way.
 pub fn build_client_cert_verifier(
     spec: &PortClientValidation,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
-    build_client_cert_verifier_with_policy(spec, None)
+    build_client_cert_verifiers_with_policy(spec, None).0
 }
 
 /// Build the rustls client certificate verifier for one port's policy,
@@ -629,6 +632,16 @@ pub fn build_client_cert_verifier_with_policy(
     spec: &PortClientValidation,
     enforce: Option<&Arc<CompiledRuleSet>>,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+    build_client_cert_verifiers_with_policy(spec, enforce).0
+}
+
+fn build_client_cert_verifiers_with_policy(
+    spec: &PortClientValidation,
+    enforce: Option<&Arc<CompiledRuleSet>>,
+) -> (
+    Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+) {
     let mut unfiltered_roots = rustls::RootCertStore::empty();
     for pem in &spec.ca_cert_pems {
         for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
@@ -693,7 +706,7 @@ pub fn build_client_cert_verifier_with_policy(
     let mode_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
         if allow_insecure_fallback {
             Arc::new(InsecureFallbackVerifier {
-                inner: strict.clone(),
+                inner: Arc::clone(&strict),
             })
         } else {
             Arc::clone(&strict)
@@ -711,9 +724,45 @@ pub fn build_client_cert_verifier_with_policy(
             if !allow_insecure_fallback {
                 reject_all_observer::wrapped(&strict, &outer);
             }
-            outer
+            let fallback_strict: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>> =
+                allow_insecure_fallback.then(|| {
+                    Arc::new(PolicyClientCertVerifier::from_root_store(
+                        Arc::clone(&strict),
+                        &unfiltered_roots,
+                        Arc::clone(rs),
+                        false,
+                    )) as Arc<dyn rustls::server::danger::ClientCertVerifier>
+                });
+            (outer, fallback_strict)
         }
-        None => mode_verifier,
+        None => (mode_verifier, allow_insecure_fallback.then_some(strict)),
+    }
+}
+
+/// What the handshakes on one HTTPS port use: its `ServerConfig`, and the
+/// means to tell whether a client certificate that a handshake let through
+/// is one that validates.
+#[derive(Clone)]
+pub struct PortHandshake {
+    pub config: Arc<ServerConfig>,
+    /// The policy's verifier under `AllowInsecureFallback`, whose handshake
+    /// also completes with a certificate that this verifier refuses.
+    fallback_strict: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+}
+
+impl PortHandshake {
+    /// Whether `chain`, which a handshake with this config accepted from the
+    /// client, validates against the port's client CAs. Only then does it
+    /// say who the client is.
+    pub fn client_cert_validates(&self, chain: &[CertificateDer<'_>]) -> bool {
+        let Some(strict) = &self.fallback_strict else {
+            return true;
+        };
+        chain.split_first().is_some_and(|(leaf, intermediates)| {
+            strict
+                .verify_client_cert(leaf, intermediates, rustls_pki_types::UnixTime::now())
+                .is_ok()
+        })
     }
 }
 
@@ -752,7 +801,7 @@ fn build_port_config(
     tls: &PortTls,
     bootstrap: &Arc<CertifiedKey>,
     bootstrap_info: Option<&CertKeyInfo>,
-) -> Result<(Arc<ServerConfig>, Option<f64>), String> {
+) -> Result<(PortHandshake, Option<f64>), String> {
     let enforce = tls
         .tls_policy
         .as_deref()
@@ -847,9 +896,9 @@ fn build_port_config(
         },
     };
     let resolver = Arc::new(SniCertResolver::new_with_entries(fallback, listeners));
-    let config = match &tls.client_validation {
+    let handshake = match &tls.client_validation {
         Some(spec) => {
-            let verifier = build_client_cert_verifier_with_policy(spec, enforce);
+            let (verifier, fallback_strict) = build_client_cert_verifiers_with_policy(spec, enforce);
             #[cfg(any(test, feature = "test-support"))]
             let observed = Arc::clone(&verifier);
             let config = Arc::new(build_client_auth_tls_config_with_policy(
@@ -859,14 +908,20 @@ fn build_port_config(
             )?);
             #[cfg(any(test, feature = "test-support"))]
             reject_all_observer::built(port, &observed, &config);
-            config
+            PortHandshake {
+                config,
+                fallback_strict,
+            }
         }
-        None => Arc::new(build_https_tls_config_with_policy(
-            resolver,
-            enforce.map(Arc::as_ref),
-        )?),
+        None => PortHandshake {
+            config: Arc::new(build_https_tls_config_with_policy(
+                resolver,
+                enforce.map(Arc::as_ref),
+            )?),
+            fallback_strict: None,
+        },
     };
-    Ok((config, expiry))
+    Ok((handshake, expiry))
 }
 
 /// The frontend TLS table: one `ServerConfig` for every active HTTPS port, and
@@ -892,7 +947,7 @@ pub struct PortServerConfigs {
 #[derive(Default)]
 struct PortTable {
     inputs: BTreeMap<u16, PortTls>,
-    configs: hashbrown::HashMap<u16, Arc<ServerConfig>>,
+    configs: hashbrown::HashMap<u16, PortHandshake>,
     /// Earliest expiry among the loaded certificates, bootstrap excluded.
     cert_expiry: Option<f64>,
 }
@@ -934,9 +989,9 @@ impl PortServerConfigs {
         let mut configs = hashbrown::HashMap::with_capacity(inputs.len());
         let mut cert_expiry: Option<f64> = None;
         for (port, tls) in &inputs {
-            let (config, expiry) =
+            let (handshake, expiry) =
                 build_port_config(*port, tls, &self.bootstrap, self.bootstrap_info.as_ref())?;
-            configs.insert(*port, config);
+            configs.insert(*port, handshake);
             cert_expiry = cert_expiry.into_iter().chain(expiry).reduce(f64::min);
         }
         info!(
@@ -958,6 +1013,12 @@ impl PortServerConfigs {
     /// The config for connections that arrived on `port`; `None` when it is
     /// not an active HTTPS port.
     pub fn config_for_port(&self, port: u16) -> Option<Arc<ServerConfig>> {
+        self.handshake_for_port(port).map(|h| h.config)
+    }
+
+    /// Like [`Self::config_for_port`], with what tells a valid client
+    /// certificate from one that the handshake only let through.
+    pub fn handshake_for_port(&self, port: u16) -> Option<PortHandshake> {
         self.table.load().configs.get(&port).cloned()
     }
 

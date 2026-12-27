@@ -3,7 +3,7 @@
 //! `minkgw-dataplane` replay them on a data plane (feature `test-support`).
 //! Failures never print key material.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
@@ -288,7 +288,7 @@ impl Fixture {
             &gateway_listeners,
             &GatewayTlsState::default(),
             Some("All".into()),
-            vec![],
+            None,
             &self.store,
         );
         self.store.gateways.insert(key("infra", "gw"), gw);
@@ -304,7 +304,7 @@ impl Fixture {
             }))
             .unwrap();
             let (state, _, per_listener) =
-                listener_set::evaluate_listener_set(&ls, &self.store, &BTreeMap::new());
+                listener_set::evaluate_listener_set(&ls, &self.store, None);
             self.store.listener_sets.insert(key("apps", "ls"), state);
             conditions = per_listener;
         }

@@ -13,15 +13,19 @@
 //! 1. A config reaches only pods whose token was accepted for its Gateway, and
 //!    contains nothing of another Gateway.
 //! 2. No config follows a refused review, nor a due one before its answer.
-//!    Without answers a stream ends once its token must have expired.
+//!    Without answers a stream ends once its token must have expired. A due
+//!    review is asked at once, whatever else the stream's address sends.
 //! 3. A record is of the pod and Gateway of the token, whatever the call
 //!    claims, and lasts only as long as one of the pod's streams.
 //! 4. From every state, once faults stop, each running pod's current config is
 //!    recorded if there is room, and nothing is left of a deleted pod.
 //!
 //! Reviews are decided when they arrive and answered later, so an answer may be
-//! outdated. Left out are the limits on concurrent reviews and the timeout of a
-//! review, which ends like one that the API server fails.
+//! outdated. Each pod calls from an address of its own, and a flood of made-up
+//! tokens from there takes every place that the address has for reviews, for as
+//! long as a refused review counts. Left out are the limit on concurrent reviews
+//! of all addresses and the timeout of a review, which ends like one that the
+//! API server fails.
 //!
 //! [`DataPlaneAuthenticator`]: crate::dataplane_auth::DataPlaneAuthenticator
 
@@ -29,6 +33,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -44,10 +49,13 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tonic::Status;
+use tonic::transport::server::TcpConnectInfo;
+use tonic::{Request, Status};
 
 use crate::compiler::scope_config;
-use crate::dataplane_auth::{DataPlaneAuthenticator, fake, gateway_audience};
+use crate::dataplane_auth::{
+    DataPlaneAuthenticator, FAILURE_PENALTY, MAX_REVIEWS_PER_ADDRESS, fake, gateway_audience,
+};
 use crate::grpc_server::ConfigServer;
 use crate::store::{AppliedState, ConfigStore, NamespacedName, data_plane_node};
 
@@ -57,6 +65,8 @@ const REVIEW_LIMIT: u64 = 60 * MINUTE;
 const GRACE: u64 = 10_000;
 const MEMORY: u64 = MINUTE;
 const RETRY: u64 = 5_000;
+/// How long a flood keeps the places of its address.
+const FLOODED: u64 = FAILURE_PENALTY.as_millis() as u64;
 
 /// A deliberate fault in production code, which the model must detect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +91,8 @@ pub(crate) enum Mutation {
     ForgetOnAnyClose,
     /// Forget it at once when its token has expired.
     ForgetWithoutGrace,
+    /// Make the review of an open stream wait for a place of its address.
+    ReviewWaitsForItsAddress,
 }
 
 thread_local! {
@@ -172,6 +184,9 @@ pub(super) enum Fault {
     /// The pod reports without a reason, and maybe without a stream.
     Report(usize),
     ApiDown,
+    /// Somebody at the pod's address sends more made-up tokens than the
+    /// address has places for.
+    Flood(usize),
     /// Another data plane leaves the full store.
     MakeRoom,
     /// Time passes although somebody still has something to do.
@@ -252,6 +267,8 @@ struct Pod {
     opening: Option<(u8, Verdict)>,
     /// It waits before it connects again.
     backs_off: bool,
+    /// Milliseconds until its address has a place for a new call again.
+    flooded: u64,
     read: Option<Open>,
     lost: Option<Open>,
     /// Milliseconds for which its streams that the server ended still count.
@@ -269,6 +286,7 @@ impl Pod {
             reporting: None,
             opening: None,
             backs_off: false,
+            flooded: 0,
             read: None,
             lost: None,
             retired: Vec::new(),
@@ -375,14 +393,16 @@ impl Key {
     fn immediate(&self) -> Vec<Step> {
         let mut steps = Vec::new();
         for (n, pod) in self.pods.iter().enumerate() {
+            // A new call waits for a place of its address; a due review does not.
+            let calls = pod.alive && pod.flooded == 0;
             if pod.opening.is_some() {
                 steps.push(Step::Answer(Asked::Open(n)));
-            } else if pod.alive && pod.read.is_none() && !pod.backs_off {
+            } else if calls && pod.read.is_none() && !pod.backs_off {
                 steps.push(Step::Open(n));
             }
             if pod.reporting.is_some() {
                 steps.push(Step::Answer(Asked::Report(n)));
-            } else if pod.alive && pod.read.is_some() && pod.owes == Owes::Now {
+            } else if calls && pod.read.is_some() && pod.owes == Owes::Now {
                 steps.push(Step::Report(n));
             }
         }
@@ -400,6 +420,7 @@ impl Key {
     fn next_deadline(&self) -> Option<u64> {
         let deadlines = self.all_streams().map(|(_, open)| open.review_in);
         let deadlines = deadlines.chain(self.pods.iter().flat_map(|p| p.retired.iter().copied()));
+        let deadlines = deadlines.chain(self.pods.iter().map(|p| p.flooded));
         let retries = |pod: &Pod| pod.alive && (pod.backs_off || pod.owes == Owes::Later);
         deadlines
             .filter(|&ms| ms > 0)
@@ -414,6 +435,7 @@ impl Key {
         });
         for n in 0..self.pods.len() {
             let pod = &mut self.pods[n];
+            pod.flooded = pod.flooded.saturating_sub(ms);
             for open in pod.open_mut() {
                 open.accepted += ms;
                 open.review_in = open.review_in.saturating_sub(ms);
@@ -629,6 +651,7 @@ impl Key {
             }
             Fault::Report(n) => return self.report(scenario, n, false),
             Fault::ApiDown => self.api_up = false,
+            Fault::Flood(n) => self.pods[n].flooded = FLOODED,
             Fault::MakeRoom => {
                 self.held.room += 1;
                 self.pods.iter_mut().for_each(Pod::retry);
@@ -642,7 +665,7 @@ impl Key {
     }
 
     fn allows(&self, fault: Fault) -> bool {
-        let can_report = |pod: &Pod| pod.runs != 0 && pod.reporting.is_none();
+        let can_report = |pod: &Pod| pod.runs != 0 && pod.reporting.is_none() && pod.flooded == 0;
         match fault {
             Fault::Publish => true,
             Fault::Delete(n) | Fault::Rotate(n) => self.pods[n].alive,
@@ -652,6 +675,7 @@ impl Key {
             }
             Fault::Report(n) => can_report(&self.pods[n]),
             Fault::ApiDown => self.api_up,
+            Fault::Flood(n) => self.pods[n].flooded == 0,
             Fault::MakeRoom => self.held.room == 0,
             Fault::Stall => {
                 let work = self.immediate();
@@ -788,6 +812,20 @@ fn authenticator(reviews: &Arc<Mutex<Reviews>>) -> Arc<DataPlaneAuthenticator> {
 /// More polls than any chain of tasks between a call and its review needs.
 const POLLS: usize = 8;
 
+/// The request as it arrives from the address of pod `from`, or from an
+/// unknown address, whose calls do not wait for each other.
+fn arriving<T>(mut request: Request<T>, from: Option<usize>) -> Request<T> {
+    if let Some(n) = from {
+        let host = u8::try_from(n + 1).expect("a few pods");
+        let remote_addr = Some(SocketAddr::from(([10, 0, 0, host], 40_000)));
+        request.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr,
+        });
+    }
+    request
+}
+
 impl Harness {
     fn start(scenario: &Scenario) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -863,8 +901,15 @@ impl Harness {
         scope_config(&config(&self.scenario, version), pod.namespace, pod.gateway).fingerprint
     }
 
-    /// Open a stream of `gateway`. The message claims to come from another pod.
-    fn open(&self, gateway: &NamespacedName, runs: u64, token: &str) -> BoxFuture<'static, Reply> {
+    /// Open a stream of `gateway` from the address of pod `from`, if any. The
+    /// message claims to come from another pod.
+    fn open(
+        &self,
+        from: Option<usize>,
+        gateway: &NamespacedName,
+        runs: u64,
+        token: &str,
+    ) -> BoxFuture<'static, Reply> {
         let request = ConfigRequest {
             node_id: "somebody-else".into(),
             schema_version: minkgw_types::SCHEMA_VERSION.into(),
@@ -873,7 +918,8 @@ impl Harness {
             gateway_name: gateway.name.clone(),
             ..Default::default()
         };
-        let (server, request) = (Arc::clone(&self.server), fake::with_token(request, token));
+        let request = arriving(fake::with_token(request, token), from);
+        let server = Arc::clone(&self.server);
         Box::pin(async move {
             let opened = server.stream_config(request).await?;
             Ok(Some(opened.into_inner().boxed()))
@@ -882,6 +928,7 @@ impl Harness {
 
     fn report(
         &self,
+        from: Option<usize>,
         gateway: &NamespacedName,
         runs: u64,
         token: &str,
@@ -893,7 +940,8 @@ impl Harness {
             gateway_name: gateway.name.clone(),
             ..Default::default()
         };
-        let (server, report) = (Arc::clone(&self.server), fake::with_token(report, token));
+        let report = arriving(fake::with_token(report, token), from);
+        let server = Arc::clone(&self.server);
         Box::pin(async move { server.report_applied(report).await.map(|_| None) })
     }
 
@@ -996,8 +1044,32 @@ impl Harness {
         });
     }
 
+    /// Twice as many calls as the address of pod `n` has places for, each with
+    /// a token that the API server refuses at once. A call that finds no place
+    /// waits, and its caller hangs up.
+    fn flood(&mut self, n: usize) {
+        let gateway = self.scenario.pods[n].gateway();
+        for _ in 0..2 * MAX_REVIEWS_PER_ADDRESS {
+            let mut call = self.open(Some(n), &gateway, 1, "made-up");
+            let reply = self.runtime.block_on(async {
+                for _ in 0..POLLS {
+                    if let Poll::Ready(reply) = futures::poll!(&mut call) {
+                        return Some(reply);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                None
+            });
+            if matches!(reply, Some(Ok(_))) {
+                self.violation = Some("a made-up token is accepted".into());
+            }
+        }
+    }
+
     /// Every pod calls for each Gateway that is not its own, with its own token
-    /// and with one that it requested for that Gateway.
+    /// and with one that it requested for that Gateway. The calls come from no
+    /// known address, so that each one is refused for its token and none waits
+    /// for a place.
     fn trespass(&mut self) {
         let pods = self.scenario.pods;
         for (caller, victim) in pods.iter().flat_map(|c| pods.iter().map(move |v| (c, v))) {
@@ -1014,8 +1086,8 @@ impl Harness {
             }
             for token in tokens {
                 for call in [
-                    self.open(&gateway, 1, &token),
-                    self.report(&gateway, 1, &token),
+                    self.open(None, &gateway, 1, &token),
+                    self.report(None, &gateway, 1, &token),
                 ] {
                     let reply = self.runtime.block_on(call);
                     if reply.is_ok() {
@@ -1041,7 +1113,7 @@ impl Harness {
                 let runs = self.fingerprint(n, pod.runs);
                 self.drive(
                     asked,
-                    self.open(&named.gateway(), runs, &named.token(pod.token)),
+                    self.open(Some(n), &named.gateway(), runs, &named.token(pod.token)),
                 )
             }
             Step::Report(n) | Step::Fault(Fault::Report(n)) => {
@@ -1051,7 +1123,7 @@ impl Harness {
                 let runs = self.fingerprint(n, pod.runs);
                 self.drive(
                     asked,
-                    self.report(&named.gateway(), runs, &named.token(pod.token)),
+                    self.report(Some(n), &named.gateway(), runs, &named.token(pod.token)),
                 )
             }
             Step::Poll(stream) => {
@@ -1073,6 +1145,10 @@ impl Harness {
             }
             Step::Trespass => {
                 self.trespass();
+                Seen::Nothing
+            }
+            Step::Fault(Fault::Flood(n)) => {
+                self.flood(n);
                 Seen::Nothing
             }
             Step::Fault(Fault::Disconnect(n)) => {

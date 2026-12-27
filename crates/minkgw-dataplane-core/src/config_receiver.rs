@@ -179,6 +179,42 @@ fn parse_protocol(s: &str) -> BackendProtocol {
     }
 }
 
+/// The name of a header that a route's modifier adds, sets or removes, unless
+/// it is malformed or one that only the proxy sets.
+fn modifier_header_name(raw: &str) -> Option<HeaderName> {
+    match HeaderName::from_bytes(raw.as_bytes()) {
+        Ok(name) if crate::plan::is_proxy_owned_header(name.as_str()) => {
+            warn!(
+                "ignoring header modifier for {name:?}: message framing and connection headers belong to the proxy"
+            );
+            None
+        }
+        Ok(name) => Some(name),
+        Err(e) => {
+            warn!("invalid header name '{}': {}, skipping", raw, e);
+            None
+        }
+    }
+}
+
+fn modifier_headers<'a>(
+    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Vec<(HeaderName, HeaderValue)> {
+    pairs
+        .into_iter()
+        .filter_map(|(raw_name, raw_value)| {
+            let name = modifier_header_name(raw_name)?;
+            match HeaderValue::from_str(raw_value) {
+                Ok(value) => Some((name, value)),
+                Err(e) => {
+                    warn!("invalid header value for '{}': {}, skipping", raw_name, e);
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 fn parse_header_mutations_from_proto(
     mutation: &Option<minkgw_types::HeaderMutation>,
 ) -> SharedHeaderMutations {
@@ -189,39 +225,16 @@ fn parse_header_mutations_from_proto(
             Arc::new(Vec::new()),
         );
     };
-    let mut add = Vec::new();
-    for (name_str, value_str) in &m.add {
-        match (
-            HeaderName::from_bytes(name_str.as_bytes()),
-            HeaderValue::from_str(value_str),
-        ) {
-            (Ok(name), Ok(value)) => add.push((name, value)),
-            (Err(e), _) => warn!("invalid header name '{}': {}, skipping", name_str, e),
-            (_, Err(e)) => warn!("invalid header value for '{}': {}, skipping", name_str, e),
-        }
-    }
-    let mut set = Vec::new();
-    for (name_str, value_str) in &m.set {
-        match (
-            HeaderName::from_bytes(name_str.as_bytes()),
-            HeaderValue::from_str(value_str),
-        ) {
-            (Ok(name), Ok(value)) => set.push((name, value)),
-            (Err(e), _) => warn!("invalid header name '{}': {}, skipping", name_str, e),
-            (_, Err(e)) => warn!("invalid header value for '{}': {}, skipping", name_str, e),
-        }
-    }
-    let mut remove = Vec::new();
-    for name_str in &m.remove {
-        match HeaderName::from_bytes(name_str.as_bytes()) {
-            Ok(name) => remove.push(name),
-            Err(e) => warn!(
-                "invalid header name to remove '{}': {}, skipping",
-                name_str, e
-            ),
-        }
-    }
-    (Arc::new(add), Arc::new(set), Arc::new(remove))
+    let remove = m
+        .remove
+        .iter()
+        .filter_map(|raw| modifier_header_name(raw))
+        .collect();
+    (
+        Arc::new(modifier_headers(&m.add)),
+        Arc::new(modifier_headers(&m.set)),
+        Arc::new(remove),
+    )
 }
 
 fn parse_url_rewrite_from_proto(
@@ -359,6 +372,17 @@ pub fn has_unsupported_tls_crypto_policy(config: &minkgw_types::CompiledConfig) 
         evaluate_tls_crypto_policy_support(config),
         TlsCryptoPolicySupport::Supported
     )
+}
+
+/// The bucket of the listener for `hostname`, before any route is placed in it.
+fn empty_listener_bucket(hostname: &str) -> ListenerBucket {
+    ListenerBucket {
+        listener_hostname: Arc::from(hostname),
+        exact: HashMap::new(),
+        domain_wildcards: HashMap::new(),
+        catch_all: None,
+        external_auth_filters: Arc::new(Vec::new()),
+    }
 }
 
 pub fn build_listener_buckets_from_proto(
@@ -739,13 +763,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
         let bucket_key = (port, lh.clone());
         let bucket = buckets_by_key
             .entry(bucket_key)
-            .or_insert_with(|| ListenerBucket {
-                listener_hostname: Arc::from(lh.as_str()),
-                exact: HashMap::new(),
-                domain_wildcards: HashMap::new(),
-                catch_all: None,
-                external_auth_filters: Arc::new(Vec::new()),
-            });
+            .or_insert_with(|| empty_listener_bucket(&lh));
 
         if host == "*" {
             bucket.catch_all = Some(host_routes);
@@ -758,20 +776,10 @@ pub fn build_listener_buckets_from_proto_with_listeners(
         }
     }
 
-    // Attach pre-routing `external_auth_filters` to HTTP/HTTPS listener buckets
-    // (creating buckets even when a listener has zero attached routes), and on
-    // any non-zero port carrying listener auth ensure sibling HTTP/HTTPS
-    // listeners also have buckets so 421 SNI/Host isolation stays intact.
-    let mut ports_with_listener_auth: std::collections::HashSet<u16> =
-        std::collections::HashSet::new();
-    for l in listeners {
-        let is_http =
-            l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
-        let port = l.port as u16;
-        if is_http && port != 0 && !l.external_auth_filters.is_empty() {
-            ports_with_listener_auth.insert(port);
-        }
-    }
+    // Every HTTP/HTTPS listener gets a bucket, with or without routes: a
+    // listener claims its hostname either way, so a request for it must not
+    // fall through to the routes of a less specific listener on the port. The
+    // bucket also carries the listener's pre-routing `external_auth_filters`.
     for l in listeners {
         let is_http =
             l.protocol.eq_ignore_ascii_case("HTTP") || l.protocol.eq_ignore_ascii_case("HTTPS");
@@ -780,22 +788,14 @@ pub fn build_listener_buckets_from_proto_with_listeners(
         }
         let port = l.port as u16;
         let has_auth = !l.external_auth_filters.is_empty();
-        let sibling_on_auth_port = port != 0 && ports_with_listener_auth.contains(&port);
-        if !has_auth && !sibling_on_auth_port {
-            continue;
-        }
         let existing_key = buckets_by_key
             .keys()
             .find(|(p, lh)| *p == port && lh.eq_ignore_ascii_case(&l.hostname))
             .cloned();
         let key = existing_key.unwrap_or((port, l.hostname.clone()));
-        let bucket = buckets_by_key.entry(key).or_insert_with(|| ListenerBucket {
-            listener_hostname: Arc::from(l.hostname.as_str()),
-            exact: HashMap::new(),
-            domain_wildcards: HashMap::new(),
-            catch_all: None,
-            external_auth_filters: Arc::new(Vec::new()),
-        });
+        let bucket = buckets_by_key
+            .entry(key)
+            .or_insert_with(|| empty_listener_bucket(&l.hostname));
         if has_auth {
             bucket.external_auth_filters = Arc::new(
                 l.external_auth_filters
@@ -8716,6 +8716,102 @@ mod tests {
         )
         .expect_err("build_l4_config_from_proto_with_reuse must propagate policy error");
         assert!(err2.contains("missing enforce_policy_digest"), "{err2}");
+    }
+
+    /// A route's header modifiers reach the same request and response as an
+    /// authorization server's reply, so the same headers are out of their reach.
+    #[test]
+    fn test_header_modifiers_cannot_set_or_remove_framing_and_connection_headers() {
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let mutation = Some(minkgw_types::HeaderMutation {
+            add: pairs(&[
+                ("Transfer-Encoding", "chunked"),
+                ("Trailer", "x-sum"),
+                ("X-Added", "1"),
+            ]),
+            set: pairs(&[
+                ("Content-Length", "4"),
+                ("Connection", "upgrade"),
+                ("Upgrade", "websocket"),
+                ("Keep-Alive", "timeout=5"),
+                ("Proxy-Connection", "close"),
+                ("HTTP2-Settings", "AAMAAABkAAQAAP__"),
+                ("Expect", "100-continue"),
+                ("X-Set", "1"),
+            ]),
+            remove: vec![
+                "content-length".to_string(),
+                "TE".to_string(),
+                "X-Removed".to_string(),
+            ],
+        });
+
+        let (add, set, remove) = parse_header_mutations_from_proto(&mutation);
+
+        let names = |list: &[(HeaderName, HeaderValue)]| -> Vec<String> {
+            list.iter().map(|(name, _)| name.to_string()).collect()
+        };
+        assert_eq!(names(&add), ["x-added"]);
+        assert_eq!(names(&set), ["x-set"]);
+        assert_eq!(
+            remove.iter().map(HeaderName::as_str).collect::<Vec<_>>(),
+            ["x-removed"]
+        );
+    }
+
+    #[test]
+    fn test_build_listener_buckets_gives_every_http_listener_a_bucket_even_without_routes() {
+        let listener = |hostname: &str, protocol: &str, port: u32| minkgw_types::Listener {
+            name: format!("{protocol}-{port}-{hostname}"),
+            hostname: hostname.to_string(),
+            protocol: protocol.to_string(),
+            port,
+            ..Default::default()
+        };
+        let route = RouteConfig {
+            host: "app.example.com".to_string(),
+            listener_port: 80,
+            listener_hostname: "*.example.com".to_string(),
+            paths: vec![PathRule {
+                path: "/".to_string(),
+                match_type: "Prefix".to_string(),
+            }],
+            service_name: "tenant".to_string(),
+            port: 8080,
+            ..Default::default()
+        };
+        let listeners = [
+            listener("*.example.com", "HTTP", 80),
+            listener("app.example.com", "HTTP", 80),
+            listener("", "HTTPS", 443),
+            listener("tls.example.com", "TLS", 8443),
+            listener("", "TCP", 9000),
+        ];
+
+        let (by_port, any_port) =
+            build_listener_buckets_from_proto_with_listeners(&[route], &listeners);
+
+        // The listener without routes comes first on its port, and it is empty.
+        let hostnames = |port: u16| -> Vec<&str> {
+            by_port[&port]
+                .iter()
+                .map(|b| b.listener_hostname.as_ref())
+                .collect()
+        };
+        assert_eq!(hostnames(80), ["app.example.com", "*.example.com"]);
+        let owner = &by_port[&80][0];
+        assert!(owner.exact.is_empty() && owner.domain_wildcards.is_empty());
+        assert!(owner.catch_all.is_none());
+        assert!(by_port[&80][1].exact.contains_key("app.example.com"));
+        // An HTTPS listener without routes has one too.
+        assert_eq!(hostnames(443), [""]);
+        // Listeners that are not HTTP are not the router's.
+        assert!(!by_port.contains_key(&8443) && !by_port.contains_key(&9000));
+        assert!(any_port.is_empty());
     }
 
     #[test]
