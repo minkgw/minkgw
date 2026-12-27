@@ -19,6 +19,7 @@ use crate::drain::Drain;
 use crate::l4_proxy::{
     Handoffs, L4Config, L4ConfigSlot, accept_loop, desired_l4_ports, desired_udp_ports,
 };
+use crate::listen;
 use crate::router::ServiceLbMap;
 use crate::udp_proxy::udp_listener_loop;
 
@@ -78,10 +79,9 @@ impl ListenerBinder for SocketBinder {
     type Task = JoinHandle<()>;
 
     async fn bind(&mut self, transport: Transport, port: u16) -> std::io::Result<Self::Task> {
-        let addr = ("0.0.0.0", port);
         Ok(match transport {
             Transport::Tcp => tokio::spawn(accept_loop(
-                tokio::net::TcpListener::bind(addr).await?,
+                listen::tcp(port)?,
                 port,
                 self.l4_config.clone(),
                 self.lbs.clone(),
@@ -89,7 +89,7 @@ impl ListenerBinder for SocketBinder {
                 self.drain.clone(),
             )),
             Transport::Udp => tokio::spawn(udp_listener_loop(
-                Arc::new(tokio::net::UdpSocket::bind(addr).await?),
+                Arc::new(listen::udp(port)?),
                 port,
                 self.l4_config.clone(),
                 self.lbs.clone(),

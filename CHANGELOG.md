@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The dataplane accepts IPv6 clients. Its listeners and its health and metrics ports listened on `0.0.0.0` only, so it could not work in IPv6-only clusters ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - The controller uses `controller.controllerName`. It ignored the value, so a changed one left the chart's GatewayClass without a controller, and two installs in one cluster kept overwriting each other's dataplanes. With a name each, they now work side by side ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A malformed or cut-off request body is answered with `400` instead of `502`, so it no longer counts as a backend error. A streamed body over the size limit is answered with `413` also if the backend speaks HTTP/2, where it was `502` ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty 500, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.

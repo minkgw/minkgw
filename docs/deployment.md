@@ -265,6 +265,8 @@ The controller hardcodes the gRPC listen address to `[::]:50051`, or `0.0.0.0:50
 | `MINKGW_MAX_REQUEST_BODY_BYTES` | `10485760` | Largest request body that is forwarded (`0` = no limit). Bodies are streamed, so a higher limit does not cost memory, except for those sent to an `ExternalAuth` server, which `forwardBody.maxSize` limits too. Set from `dataplane.maxRequestBodyBytes`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
+The dataplane listens on `[::]`, for IPv4 and IPv6 clients, or on `0.0.0.0` on a node whose kernel has no IPv6. Backends, authorization servers and access logs see IPv4 clients under their IPv4 address.
+
 ## Health Checks
 
 The dataplane exposes health and readiness endpoints on port `8081`:

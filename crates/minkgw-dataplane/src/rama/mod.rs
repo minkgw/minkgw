@@ -101,10 +101,10 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
             readiness,
             metrics,
         };
-        for (addr, what) in [("0.0.0.0:8081", "health"), ("0.0.0.0:9090", "metrics")] {
-            let listener = TcpListener::bind_address(addr, plain.clone())
-                .await
-                .unwrap_or_else(|e| fatal(&format!("rama: bind {what} on {addr}: {e}")));
+        for (port, what) in [(8081, "health"), (9090, "metrics")] {
+            let listener = minkgw_dataplane_core::listen::tcp(port)
+                .unwrap_or_else(|e| fatal(&format!("rama: bind {what} on port {port}: {e}")));
+            let listener = TcpListener::from_tokio_tcp_listener(listener, plain.clone());
             match what {
                 "health" => {
                     let svc = HttpServer::auto(plain.clone()).service(health_svc.clone());
@@ -115,7 +115,7 @@ pub fn run(boot: Bootstrap, stop: StopSignal) -> ! {
                     plain.spawn_task(listener.serve(svc));
                 }
             }
-            info!("rama: {what} on {addr}");
+            info!("rama: {what} on port {port}");
         }
         // The pod's terminationGracePeriodSeconds must exceed this.
         let drain = parse_drain_seconds(std::env::var("MINKGW_DRAIN_SECONDS").ok().as_deref());

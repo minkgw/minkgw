@@ -1065,7 +1065,7 @@ pub(crate) async fn accept_loop(
             accepted = listener.accept() => accepted,
         };
         let (stream, peer) = match accepted {
-            Ok(s) => s,
+            Ok((stream, peer)) => (stream, crate::listen::canonical(peer)),
             Err(e) => {
                 warn!("L4 proxy: accept error on port {}: {}", port, e);
                 continue;
