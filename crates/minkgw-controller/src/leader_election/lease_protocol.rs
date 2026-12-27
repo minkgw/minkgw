@@ -7,8 +7,10 @@ use kube::api::{Api, PostParams};
 use tokio_util::sync::CancellationToken;
 
 use crate::clock::{MonotonicClock, MonotonicInstant, timeout, timeout_at};
+use crate::reconcilers::controller_name;
 use crate::status::api_code;
 
+use super::installs::CONTROLLER_NAME_ANNOTATION;
 use super::{
     FIELD_MANAGER, LEASE_DURATION_SECONDS, LeaderElector, RELEASE_LEASE_TIMEOUT,
     RENEW_DEADLINE_SECS, RETRY_PERIOD_SECS,
@@ -94,6 +96,13 @@ fn lease_holder(lease: &Lease) -> &str {
         .unwrap_or("")
 }
 
+fn controller_name_annotation() -> (String, String) {
+    (
+        CONTROLLER_NAME_ANNOTATION.to_string(),
+        controller_name().to_string(),
+    )
+}
+
 fn stamp_lease<'a>(
     lease: &'a mut Lease,
     lease_name: &str,
@@ -102,6 +111,11 @@ fn stamp_lease<'a>(
     now_ts: MicroTime,
 ) -> &'a mut LeaseSpec {
     lease.metadata.name = Some(lease_name.to_string());
+    lease
+        .metadata
+        .annotations
+        .get_or_insert_default()
+        .extend([controller_name_annotation()]);
     let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
     spec.holder_identity = Some(identity.to_string());
     spec.renew_time = Some(now_ts);
@@ -291,6 +305,7 @@ async fn try_acquire_inner(
             let lease = Lease {
                 metadata: ObjectMeta {
                     name: Some(lease_name.to_string()),
+                    annotations: Some([controller_name_annotation()].into()),
                     ..Default::default()
                 },
                 spec: Some(LeaseSpec {

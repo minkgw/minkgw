@@ -633,6 +633,29 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")
             self.assertIn("controllerName", error)
 
+    def test_installs_can_detect_each_other(self) -> None:
+        # The labels, the Lease name and the permissions that the controller relies on.
+        src = REPO_ROOT / "crates/minkgw-controller/src/leader_election"
+        installs = (src / "installs.rs").read_text(encoding="utf-8")
+        docs = _find_docs_by_source(self._template_full_docs(), "controller-rbac.yaml")
+        by_kind = {re.search(r"(?m)^kind: (\w+)$", doc).group(1): doc for doc in docs}
+        self.assertIn('BINDING_SELECTOR: &str = "app.kubernetes.io/component=controller"', installs)
+        self.assertIn('CHART_PREFIX: &str = "minkgw-"', installs)
+        binding = by_kind["ClusterRoleBinding"]
+        self.assertIn("app.kubernetes.io/component: controller", binding)
+        self.assertIn("helm.sh/chart: minkgw-", binding)
+        self.assertRegex(
+            by_kind["ClusterRole"],
+            r'resources: \["clusterrolebindings"\]\n\s+verbs: \["list"\]',
+        )
+        lease = re.search(
+            r'DEFAULT_LEASE_NAME: &str = "([^"]+)"', (src / "mod.rs").read_text(encoding="utf-8")
+        ).group(1)
+        self.assertRegex(
+            by_kind["ClusterRole"],
+            rf'resources: \["leases"\]\n\s+resourceNames: \["{lease}"\]\n\s+verbs: \["get"\]',
+        )
+
     def test_controller_reads_every_variable_that_the_chart_sets(self) -> None:
         code = "\n".join(
             path.read_text(encoding="utf-8")

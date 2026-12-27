@@ -49,7 +49,16 @@ helm install minkgw-staging deploy/helm -n minkgw-staging --create-namespace \
   --set controller.controllerName=example.com/minkgw-staging
 ```
 
-Two installs in one namespace share the leader election Lease, so only one of them works. Two installs with the same `controllerName` both serve every GatewayClass that has it, and keep overwriting each other's dataplanes. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
+Two installs in one namespace share the leader election Lease, so only one of them works. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
+
+Two installs with the same `controllerName` would both serve every GatewayClass that has it, and overwrite each other's dataplanes. The controllers detect this:
+
+- A controller waits, without serving anything, while another install is active. If two are already active, the one that became leader later steps down. Dataplanes keep serving their last config meanwhile.
+- Releases up to `0.8.2` do not detect other installs, so a newer controller always gives way to one of them.
+- The waiting controller logs an error, and `minkgw_controller_install_conflict` is `1`. Its pods are ready, so `helm install --wait` succeeds.
+- It takes over within about 10 seconds after the other install is uninstalled, or about a minute after the other controller stops for another reason.
+
+A controller finds other installs by the ClusterRoleBinding of the chart. It does not find an install without that binding, or without the binding's `helm.sh/chart` label.
 
 ### Upgrading
 
@@ -343,6 +352,7 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 | `minkgw_controller_lease_transitions_total` | Counter | -- | Local leadership acquisitions and losses |
 | `minkgw_controller_lease_renew_errors_total` | Counter | -- | Failed or timed-out Lease renew / ownership-probe attempts |
 | `minkgw_controller_leader_label_sync_errors_total` | Counter | -- | Failures inspecting, preflight-clearing, syncing, or cleaning up controller Pod leader labels |
+| `minkgw_controller_install_conflict` | Gauge | -- | `1` while another active install in the cluster serves the same `controllerName` ([details](#several-installs-in-one-cluster)) |
 | `minkgw_controller_reconciles_total` | Counter | `kind` | Total reconciliations executed per resource kind |
 | `minkgw_controller_reconcile_errors_total` | Counter | `kind` | Reconciliations returning errors per resource kind |
 | `minkgw_controller_reconcile_duration_seconds_sum` | Counter | `kind` | Cumulative reconciliation latency seconds per resource kind |
@@ -352,6 +362,7 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 
 - **Stale dataplane config (`max(proxy_grpc_disconnected_seconds) > 120`):** Alerts when any dataplane pod stays disconnected from the controller config stream for over 2 minutes (even though `staleConfigGraceSeconds: 0` keeps it serving traffic). Check `grpc_stream_connected` and controller pod health if this fires.
 - **Missing or split-brain controller leader (`(sum(minkgw_controller_is_leader{namespace="<release-ns>"}) or vector(0)) != 1` for `1m`):** Catches zero active leaders, zero scraped controller pods (`or vector(0)` prevents missing-metric alert blindness), and multiple active leaders in a single release namespace (scope the selector by `namespace` / release so separate cluster installs do not sum together).
+- **Two installs with one name (`max(minkgw_controller_install_conflict) == 1` for `5m`):** Only one of them serves the Gateways. Remove one, or give each its own `controller.controllerName`.
 - **TLS expiry (`proxy_tls_cert_expiry_seconds`):** Tracks dataplane certificate validity (controller pushes new certs over `StreamConfig` whenever the underlying Kubernetes `Secret` changes).
 
 ### Tracing

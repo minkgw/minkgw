@@ -93,6 +93,15 @@ rules:
     resources:
       - endpointslices
     verbs: ["get", "list", "watch"]
+  # Other minkgw installs: the ClusterRoleBindings name their namespaces, and the
+  # leader election Lease there says whether they are active.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["list"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["minkgw-controller"]
+    verbs: ["get"]
   # Events (for status reporting)
   - apiGroups: [""]
     resources:
