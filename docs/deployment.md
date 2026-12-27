@@ -54,11 +54,18 @@ Two installs in one namespace share the leader election Lease, so only one of th
 Two installs with the same `controllerName` would both serve every GatewayClass that has it, and overwrite each other's dataplanes. The controllers detect this:
 
 - A controller waits, without serving anything, while another install is active. If two are already active, the one that became leader later steps down. Dataplanes keep serving their last config meanwhile.
-- Releases up to `0.8.2` do not detect other installs, so a newer controller always gives way to one of them.
+- Releases up to `0.8.2` do not detect other installs, so a newer controller always gives way to one of them in another namespace. This does not affect upgrading an install in place.
 - The waiting controller logs an error, and `minkgw_controller_install_conflict` is `1`. Its pods are ready, so `helm install --wait` succeeds.
 - It takes over within about 10 seconds after the other install is uninstalled, or about a minute after the other controller stops for another reason.
 
 A controller finds other installs by the ClusterRoleBinding of the chart. It does not find an install without that binding, or without the binding's `helm.sh/chart` label.
+
+If you already have two installs with the same `controllerName`, and need only one, uninstall the other one and move its Gateways to the remaining GatewayClass. To keep both:
+
+1. Upgrade the install that keeps the name. While the other one still runs `0.8.2` or older, the upgraded controller waits and the other one serves all Gateways.
+2. Upgrade the other install with a new `controller.controllerName` **and** a new `controller.gatewayClassName`, because the name of an existing GatewayClass cannot change. Helm replaces its old GatewayClass with the new one.
+3. Check with `kubectl get gatewayclass` that both classes exist. If the two installs shared one GatewayClass, step 2 may have deleted it: run the upgrade of the first install again to create it.
+4. Set `spec.gatewayClassName` of the second install's Gateways to the new class. Until then no controller serves them, and their dataplanes keep serving their last config.
 
 ### Upgrading
 
@@ -79,6 +86,18 @@ A controller finds other installs by the ClusterRoleBinding of the chart. It doe
     -o 'custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,IMAGE:.spec.containers[*].image'
   kubectl get endpointslices -n <gateway-namespace> -l kubernetes.io/service-name=<gateway-service>
   ```
+
+### Moving to another namespace
+
+A Helm release cannot change its namespace, so uninstall minkgw and install it again. Unlike when you remove minkgw for good, leave the Gateways in place:
+
+1. Create what your values refer to in the new namespace, for example the Secret of `grpcTls.secretName`. Its certificate must be valid for the controller Service in the new namespace.
+2. Uninstall the old release, and wait until it is gone. With Flux, make this a commit of its own.
+3. Install the release in the new namespace with the same values, including `controller.gatewayClassName` and `controller.controllerName`.
+
+The new controller takes over the existing dataplanes and rolls them. Between steps 2 and 3, the dataplanes keep serving their last config, without endpoint, route or certificate updates, and pods that start in that time do not become ready. If `dataplane.staleConfigGraceSeconds` is above `0`, the serving pods stop being ready after that time, so set it to `0` and let the dataplanes roll before you start.
+
+Do not install the new release first: both releases contain the same GatewayClass, and uninstalling the old one can delete it.
 
 ### Uninstalling
 
