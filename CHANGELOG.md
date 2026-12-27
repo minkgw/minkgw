@@ -6,18 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+> **Upgrade notes:** a bug-fix release without security fixes. The config stream schema is unchanged from `0.8.0`. Update both images, because one fix is in the dataplane and the others are in the controller and the chart. If your values set `controller.controllerName` to something other than `github.com/minkgw/minkgw`, remove it: the upgrade now fails, where before no Gateway worked. From `0.8.0` or earlier, also follow the upgrade notes of `0.8.1` and of the releases before it.
+
 ### Removed
 - The chart value `controller.controllerName`. The controller's name is fixed, so with any other value the install succeeded, the GatewayClass stayed `Accepted=Unknown`, and no Gateway got a dataplane. Such a value now fails the install or upgrade; `github.com/minkgw/minkgw` is still accepted. The chart also no longer sets `GATEWAY_CLASS_NAME` and `CONTROLLER_NAME` on the controller, which nothing read.
 
 ### Fixed
 
+- **A named `targetPort` did not work:** a Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty `500`, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.
 - The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless its network namespace sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
+- Backends now receive `X-Forwarded-Proto: https` on an `HTTPS` listener, and `X-Forwarded-Host` with the host that the client asked for, before any rewrite, next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an `HTTPS` listener that builds absolute URLs linked to `http://`. Each is added only if the request does not have the header, so values that a load balancer in front of the Gateway sets are kept, as before. On an `HTTP` listener `X-Forwarded-Proto` is not added. `ExternalAuth` servers, route matches and mirrors see the same values. A client can still send its own values, as before. See [`docs/deployment.md`](docs/deployment.md#client-scheme-and-host-x-forwarded-).
 - `controller.grpcPort` now works with values other than `50051`. The chart also changed the container port, which the controller does not follow, so new dataplanes never became ready. The value now changes only the port of the controller Service.
 
 ### Documentation
 - One install per cluster: the controllers of two releases overwrite each other's dataplanes, also with different `controller.gatewayClassName` values.
 - `SECURITY.md` now says that the controller can read and write every Secret of the cluster, that `GRPC_TLS_INSECURE=true` turns TLS off rather than only the certificate check, and that `proxy_tls_cert_expiry_seconds` is a timestamp and not a remaining time.
 - `docs/deployment.md` lists the metrics of ExternalAuth and of the upstream connection pool, and the dataplane variables that have no chart value.
+- `docs/deployment.md` explains how to uninstall minkgw. After `helm uninstall`, dataplanes keep serving their last config until their Gateway is deleted.
+- `SECURITY.md` no longer calls the TLS library "FIPS-capable": the released images are not FIPS builds.
 
 ## [0.8.1] - 2026-12-27
 

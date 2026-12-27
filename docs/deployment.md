@@ -61,6 +61,18 @@ Install minkgw only once per cluster. The controller serves every GatewayClass w
   kubectl get endpointslices -n <gateway-namespace> -l kubernetes.io/service-name=<gateway-service>
   ```
 
+### Uninstalling
+
+Delete the Gateways first, then the release:
+
+```bash
+kubectl get gateways -A
+kubectl delete gateway <gateway> -n <gateway-namespace>
+helm uninstall minkgw -n minkgw
+```
+
+`helm uninstall` removes the controller, the GatewayClass and the chart's other objects, but not the dataplanes. The Deployment, Service and other objects of a dataplane belong to its Gateway, and Kubernetes deletes them with it. If you uninstall while a Gateway still exists, its dataplane pods keep serving their last config, without endpoint, route or certificate updates, and pods that start later never become ready. To clean up afterwards, delete the Gateway. The Gateway API CRDs stay installed; deleting them deletes every Gateway and route in the cluster, also those of other implementations.
+
 ### Dataplane Autoscaling & External Scalers
 
 By default (`dataplane.manageReplicas: true`), the controller manages `Deployment.spec.replicas` at `dataplane.replicasPerGateway`. Two scaling modes delegate `spec.replicas` safely without resetting existing Gateways to `1`:
@@ -85,6 +97,15 @@ The stream between controller and dataplanes carries the compiled routing config
 ### Cloud LoadBalancers
 
 `dataplane.service.type` defaults to `LoadBalancer`, so every Gateway gets its own external address from the cloud provider. `dataplane.service.annotations` (rendered onto every generated Service) carries provider settings such as the load balancer type or scheme. Node security groups must allow every Gateway listener port from the VPC CIDR: ClusterIP traffic between nodes uses the node network, and a group that only allows the NodePort range shows up as intermittent 502s (same-node requests work, cross-node ones do not). The controller talks only to the Kubernetes API and needs no cloud IAM permissions; `serviceAccount.annotations` is there for clusters that require an identity on every pod.
+
+### Client Scheme and Host (`X-Forwarded-*`)
+
+The dataplane tells backends, `ExternalAuth` servers and mirrors which scheme and host the client used. It adds these headers only if the request does not have them, so that a load balancer in front of the Gateway can set them:
+
+- **`X-Forwarded-Proto`:** `https` on an `HTTPS` listener. On an `HTTP` listener the header is never added.
+- **`X-Forwarded-Host`:** the host that the client asked for, before any rewrite.
+
+So a client that sends these headers itself is believed. If clients can reach the Gateway without a load balancer that sets or removes them, do not base access decisions on them, or set them with a `RequestHeaderModifier` filter on the route. The filter runs after `ExternalAuth` and the route's header matches.
 
 ### Bare-Metal & Static Gateway Addresses
 

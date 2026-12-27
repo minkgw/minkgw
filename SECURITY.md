@@ -55,7 +55,7 @@ minkgw has three trust domains with different threat exposure:
 
 minkgw's dataplane includes the following security controls:
 
-**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs (FIPS-capable). No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references, and TLS private key material zeroized on drop.
+**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs. The released images are not FIPS builds: they do not use the FIPS-validated module of aws-lc-rs. No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references, and TLS private key material zeroized on drop.
 
 **Header injection prevention.** CRLF sequences in header values are rejected to prevent HTTP response splitting and header injection attacks.
 
