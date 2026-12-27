@@ -291,14 +291,104 @@ pub(crate) fn backend_service_object() -> Value {
 }
 
 pub(crate) fn reference_grant_object() -> Value {
+    reference_grant_for("HTTPRoute")
+}
+
+/// A grant in `backend-ns` that lets routes of `route_kind` in `apps` use its
+/// Service `backend`.
+pub(crate) fn reference_grant_for(route_kind: &str) -> Value {
     json!({
         "apiVersion": "gateway.networking.k8s.io/v1beta1", "kind": "ReferenceGrant",
         "metadata": {"name": "allow", "namespace": "backend-ns", "generation": 1},
         "spec": {
-            "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "apps"}],
+            "from": [{"group": "gateway.networking.k8s.io", "kind": route_kind, "namespace": "apps"}],
             "to": [{"group": "", "kind": "Service", "name": "backend"}]
         }
     })
+}
+
+/// Edit label: the `open` listener admits only the Gateway's own namespace.
+pub(crate) const CLOSE_LISTENER: &str = "close-listener";
+/// Edit label: the `open` listener admits every namespace again.
+pub(crate) const OPEN_LISTENER: &str = "open-listener";
+
+/// The route kinds that [`World::l4_admission`] is built for.
+#[derive(Clone, Copy)]
+pub(crate) enum L4Kind {
+    Tcp,
+    Udp,
+    Tls,
+}
+
+impl L4Kind {
+    pub(crate) fn controller(self) -> Kind {
+        match self {
+            Self::Tcp => Kind::TcpRoute,
+            Self::Udp => Kind::UdpRoute,
+            Self::Tls => Kind::TlsRoute,
+        }
+    }
+
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Tls => "TLS",
+        }
+    }
+
+    /// The route `apps/r` of this kind.
+    pub(crate) fn route_key(self) -> ObjKey {
+        (
+            self.controller().resource().into(),
+            "apps".into(),
+            "r".into(),
+        )
+    }
+
+    /// The route names Gateway `infra/gw` without a section, so every listener
+    /// that admits it serves it, and a backend in `backend-ns`.
+    pub(crate) fn route_object(self) -> Value {
+        let mut route = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": self.controller().kind_name(),
+            "metadata": {"name": "r", "namespace": "apps", "generation": 1},
+            "spec": {
+                "parentRefs": [{"name": "gw", "namespace": "infra"}],
+                "rules": [{"backendRefs": [{"name": "backend", "namespace": "backend-ns", "port": 80}]}]
+            }
+        });
+        if matches!(self, Self::Tls) {
+            route["spec"]["hostnames"] = json!(["app.example.com"]);
+        }
+        route
+    }
+
+    /// Gateway `infra/gw` with listener `open`, which admits routes from
+    /// `open_from`, and listener `own` for the Gateway's namespace only.
+    pub(crate) fn gateway_object(self, open_from: &str) -> Value {
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw", "listeners": self.listeners(open_from)}
+        })
+    }
+
+    fn listeners(self, open_from: &str) -> Value {
+        let listener = |name: &str, port: u16, from: &str| {
+            let mut listener = json!({
+                "name": name, "port": port, "protocol": self.protocol(),
+                "allowedRoutes": {"namespaces": {"from": from}}
+            });
+            if matches!(self, Self::Tls) {
+                listener["tls"] = json!({"mode": "Passthrough"});
+            }
+            listener
+        };
+        json!([
+            listener("open", 9000, open_from),
+            listener("own", 9001, "Same")
+        ])
+    }
 }
 
 impl World {
@@ -441,6 +531,42 @@ impl World {
                 UserAction::delete(ref_grant_key()),
                 UserAction::create(backend_svc_key()),
                 UserAction::delete(backend_svc_key()),
+            ],
+        }
+    }
+
+    /// A Gateway with one listener open to every namespace and one for its own
+    /// namespace only, a route of `kind` from another namespace that names the
+    /// Gateway without a section, and the route's backend in a third namespace
+    /// under a ReferenceGrant. The grant comes and goes, and the open listener
+    /// stops and starts admitting other namespaces.
+    pub(crate) fn l4_admission(kind: L4Kind) -> Self {
+        let listeners = |from: &str| json!({"spec": {"listeners": kind.listeners(from)}});
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                kind.controller(),
+                Kind::ReferenceGrant,
+                Kind::Service,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), kind.gateway_object("All")),
+                (kind.route_key(), kind.route_object()),
+                (backend_svc_key(), backend_service_object()),
+                (
+                    ref_grant_key(),
+                    reference_grant_for(kind.controller().kind_name()),
+                ),
+            ]),
+            edits: BTreeMap::from([
+                ((gw_key(), Arc::from(CLOSE_LISTENER)), listeners("Same")),
+                ((gw_key(), Arc::from(OPEN_LISTENER)), listeners("All")),
+            ]),
+            actions: vec![
+                UserAction::create(ref_grant_key()),
+                UserAction::delete(ref_grant_key()),
+                UserAction::edit(gw_key(), CLOSE_LISTENER),
+                UserAction::edit(gw_key(), OPEN_LISTENER),
             ],
         }
     }

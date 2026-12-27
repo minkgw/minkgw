@@ -6,6 +6,9 @@
 //!   a resting place.
 //! - Compiling the resting `ConfigStore` yields the same `CompiledConfig`
 //!   (including `config_fingerprint`) as compiling a fresh controller's store.
+//! - The compiled config sends a listener's TCP, UDP and TLS connections only
+//!   to a Service that a route the listener admits names and may use, judged
+//!   from the store that was compiled.
 //! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
 //!   type, status)` conditions and advances appropriately on transitions and
 //!   newly added conditions across every controller `/status` write.
@@ -16,9 +19,13 @@ use serde_json::Value;
 
 use super::api_server::{Cluster, Kind, ObjKey};
 use super::scheduler::{Sim, Step};
-use crate::compiler::{compile_config_with_withheld, config_fingerprint};
-use crate::reconcilers::CONTROLLER_NAME;
-use crate::store::{ConfigStore, NamespacedName, ParentKind, ParentRefState};
+use crate::compiler::{compile_config, compile_config_with_withheld, config_fingerprint};
+use crate::reconcilers::http_route::namespace_allowed;
+use crate::reconcilers::{CONTROLLER_NAME, is_reference_allowed};
+use crate::store::{
+    BackendRefState, ConfigStore, ListenerState, NamespacedName, ParentKind, ParentRefState,
+    RouteKind,
+};
 
 fn status_list_field(resource: &str) -> Option<&'static str> {
     match resource {
@@ -237,6 +244,174 @@ pub(crate) fn check_compiled_config_matches_fresh(
             "COMPILED CONFIG MISMATCH:\n--- resting store compiled (fp={:#x}, withheld={actual_withheld:?}):\n{actual:?}\n--- fresh store compiled (fp={:#x}, withheld={expected_withheld:?}):\n{expected:?}",
             actual.fingerprint, expected.fingerprint
         ));
+    }
+    Ok(())
+}
+
+/// Where a compiled entry sends the connections of one listener.
+struct L4Target<'a> {
+    kind: RouteKind,
+    gateway: NamespacedName,
+    listener: &'a str,
+    listener_port: u32,
+    backend_namespace: &'a str,
+    backend_name: &'a str,
+    backend_port: u32,
+}
+
+/// What a stored TCPRoute, UDPRoute or TLSRoute contributes to a compile.
+struct L4Source {
+    namespace: String,
+    parent_refs: Vec<ParentRefState>,
+    backend_refs: Vec<BackendRefState>,
+}
+
+fn l4_sources(store: &ConfigStore, kind: RouteKind) -> Vec<L4Source> {
+    let l4 = |routes: &dashmap::DashMap<NamespacedName, crate::store::L4RouteState>| {
+        routes
+            .iter()
+            .map(|r| L4Source {
+                namespace: r.namespace.clone(),
+                parent_refs: r.parent_refs.clone(),
+                backend_refs: r.backend_refs.clone(),
+            })
+            .collect()
+    };
+    match kind {
+        RouteKind::Tcp => l4(&store.tcp_routes),
+        RouteKind::Udp => l4(&store.udp_routes),
+        RouteKind::Tls => store
+            .tls_routes
+            .iter()
+            .map(|r| L4Source {
+                namespace: r.namespace.clone(),
+                parent_refs: r.parent_refs.clone(),
+                backend_refs: r.backend_refs.clone(),
+            })
+            .collect(),
+        RouteKind::Http | RouteKind::Grpc => Vec::new(),
+    }
+}
+
+/// Whether `parent_ref` of a route in `route_namespace` addresses the target's
+/// listener and that listener's `allowedRoutes` admit the namespace. `Same`
+/// means the namespace of the Gateway or ListenerSet that owns the listener.
+fn listener_admits(
+    store: &ConfigStore,
+    target: &L4Target<'_>,
+    parent_ref: &ParentRefState,
+    route_namespace: &str,
+) -> bool {
+    let parent = NamespacedName {
+        namespace: parent_ref.gateway_namespace.clone(),
+        name: parent_ref.gateway_name.clone(),
+    };
+    let listeners: Vec<ListenerState> = match parent_ref.parent_kind {
+        ParentKind::Gateway if parent == target.gateway => store
+            .gateways
+            .get(&parent)
+            .map(|gw| gw.listeners.clone())
+            .unwrap_or_default(),
+        ParentKind::Gateway => Vec::new(),
+        ParentKind::ListenerSet => store
+            .listener_sets
+            .get(&parent)
+            .filter(|ls| ls.parent_gateway == target.gateway)
+            .map(|ls| ls.listeners.clone())
+            .unwrap_or_default(),
+    };
+    let labels = store.cached_namespace_labels(route_namespace);
+    listeners.iter().any(|l| {
+        l.name == target.listener
+            && u32::from(l.port) == target.listener_port
+            && parent_ref
+                .section_name
+                .as_deref()
+                .is_none_or(|section| section == l.name)
+            && parent_ref.port.is_none_or(|port| port == l.port)
+            && namespace_allowed(
+                &l.allowed_routes,
+                route_namespace,
+                &parent.namespace,
+                labels.as_ref(),
+            )
+    })
+}
+
+/// Property 5: the compiled config sends a listener's TCP, UDP and TLS
+/// connections only to a Service that a route the listener admits names and
+/// may use: the route is in the Service's namespace or a ReferenceGrant covers
+/// it. Both are judged from the store that was compiled, so the property holds
+/// in every state, not only at rest: a listener that stops admitting a
+/// namespace and a grant that is deleted take effect with the store, before
+/// the route reconciles again.
+pub(crate) fn check_l4_backends_permitted(store: &ConfigStore) -> Result<(), String> {
+    let config = compile_config(store);
+    let proxied = [
+        (RouteKind::Tcp, &config.tcp_proxy_routes),
+        (RouteKind::Udp, &config.udp_proxy_routes),
+    ]
+    .into_iter()
+    .flat_map(|(kind, routes)| {
+        routes.iter().flat_map(move |route| {
+            route.backends.iter().map(move |backend| L4Target {
+                kind,
+                gateway: NamespacedName {
+                    namespace: route.gateway_namespace.clone(),
+                    name: route.gateway_name.clone(),
+                },
+                listener: &route.listener_name,
+                listener_port: route.listener_port,
+                backend_namespace: &backend.service_namespace,
+                backend_name: &backend.service_name,
+                backend_port: backend.port,
+            })
+        })
+    });
+    let tls = config.tls_passthrough_routes.iter().map(|route| L4Target {
+        kind: RouteKind::Tls,
+        gateway: NamespacedName {
+            namespace: route.gateway_namespace.clone(),
+            name: route.gateway_name.clone(),
+        },
+        listener: &route.listener_name,
+        listener_port: route.listener_port,
+        backend_namespace: &route.backend_namespace,
+        backend_name: &route.backend_service,
+        backend_port: route.backend_port,
+    });
+    for target in proxied.chain(tls).filter(|t| !t.backend_name.is_empty()) {
+        let permitted = l4_sources(store, target.kind).iter().any(|route| {
+            route.backend_refs.iter().any(|b| {
+                b.namespace == target.backend_namespace
+                    && b.name == target.backend_name
+                    && u32::from(b.port) == target.backend_port
+            }) && is_reference_allowed(
+                &store.reference_grants,
+                &route.namespace,
+                target.kind.kind(),
+                target.backend_namespace,
+                "Service",
+                Some(target.backend_name),
+            ) && route
+                .parent_refs
+                .iter()
+                .filter(|parent_ref| parent_ref.accepted)
+                .any(|parent_ref| listener_admits(store, &target, parent_ref, &route.namespace))
+        });
+        if !permitted {
+            return Err(format!(
+                "L4 BACKEND NOT PERMITTED: listener {} (port {}) of Gateway {}/{} sends {} connections to Service {}/{}:{}, which no route that the listener admits names and may use",
+                target.listener,
+                target.listener_port,
+                target.gateway.namespace,
+                target.gateway.name,
+                target.kind.kind(),
+                target.backend_namespace,
+                target.backend_name,
+                target.backend_port,
+            ));
+        }
     }
     Ok(())
 }

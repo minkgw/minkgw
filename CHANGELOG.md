@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+- **A `TCPRoute` or `UDPRoute` could be served on a listener that does not admit its namespace:** a route whose `parentRef` has neither `sectionName` nor `port` is accepted when one listener of the Gateway admits it. The controller then programmed it on every TCP or UDP listener of that Gateway, also on listeners whose `allowedRoutes.namespaces` shut its namespace out. Where it was the oldest route, connections or datagrams to that listener's port went to its backends, and a younger route of an admitted namespace was not served. Listener status did not show it: `attachedRoutes` did not count the route. The controller now checks `allowedRoutes.namespaces` for each listener, as it does for the other route kinds. `HTTPRoute`, `GRPCRoute` and `TLSRoute` are not affected, nor is a `parentRef` with a `sectionName`. All releases from `0.4.1` to `0.8.0` are affected.
+- **A revoked `ReferenceGrant` now stops `TCPRoute`, `UDPRoute` and `TLSRoute` traffic on the next compile:** the compiler checks the grant again for a `backendRef` in another namespace, as it already did for `HTTPRoute` and `GRPCRoute`. Previously the other namespace's Service still received the traffic, and its endpoints were still sent to the Gateway's dataplane, until the route was reconciled. A `TCPRoute` or `UDPRoute` backend without a grant keeps its share, which is closed or dropped. A `TLSRoute` uses its next permitted backend, and refuses the connection if it has none.
+
 ## [0.8.0] - 2026-12-25
 
 > **Security release:** upgrade every installation of `0.7.1` or earlier. Most urgent are clusters where users you do not fully trust have access to a Gateway's namespace, Gateways shared between namespaces that use `TCPRoute` or `UDPRoute`, listeners that require client certificates, and `TLSRoute` listeners in `Terminate` mode. See the Security section below and [GHSA-8269-2f3j-c7wg](https://github.com/minkgw/minkgw/security/advisories/GHSA-8269-2f3j-c7wg). Read the config stream notes first: this upgrade replaces controller and dataplanes together.

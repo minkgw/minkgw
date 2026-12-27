@@ -38,6 +38,8 @@ pub(crate) mod mutations {
         static SKIP_PRESERVE_LAST_TRANSITION_TIMES: Cell<bool> = const { Cell::new(false) };
         static SKIP_GATEWAY_STATUS_RV: Cell<bool> = const { Cell::new(false) };
         static WITHDRAW_KEY_BEFORE_ROLLOUT: Cell<bool> = const { Cell::new(false) };
+        static L4_COMPILE_IGNORES_LISTENER_NAMESPACES: Cell<bool> = const { Cell::new(false) };
+        static L4_COMPILE_TRUSTS_RECONCILED_GRANTS: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -126,6 +128,27 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_corrupt_compiled_config_on_non_fresh() -> MutationGuard {
         set(&CORRUPT_COMPILED_CONFIG_ON_NON_FRESH)
+    }
+
+    /// The TCP/UDP compile attaches a route to every listener that its
+    /// parentRef addresses, whatever the listener's `allowedRoutes.namespaces`
+    /// (as up to `0.8.0`).
+    pub(crate) fn l4_compile_ignores_listener_namespaces() -> bool {
+        L4_COMPILE_IGNORES_LISTENER_NAMESPACES.with(Cell::get)
+    }
+
+    pub(crate) fn with_l4_compile_ignores_listener_namespaces() -> MutationGuard {
+        set(&L4_COMPILE_IGNORES_LISTENER_NAMESPACES)
+    }
+
+    /// The TCP/UDP/TLS compile uses every backend that the route's reconciler
+    /// kept, without reading the ReferenceGrants again (as up to `0.8.0`).
+    pub(crate) fn l4_compile_trusts_reconciled_grants() -> bool {
+        L4_COMPILE_TRUSTS_RECONCILED_GRANTS.with(Cell::get)
+    }
+
+    pub(crate) fn with_l4_compile_trusts_reconciled_grants() -> MutationGuard {
+        set(&L4_COMPILE_TRUSTS_RECONCILED_GRANTS)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

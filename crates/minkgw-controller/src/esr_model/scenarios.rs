@@ -9,14 +9,14 @@ use super::api_server::{
     eq_without_rv_and_managed, model_uid,
 };
 use super::checker::{
-    Outcome, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
+    Outcome, Report, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
 };
 use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step, finished_rollout};
 use super::world::{
-    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, UserAction, World, gateway_object, gw_key,
-    route_key, route_object, service_object, svc_key,
+    ATTACH_ROUTE, BUMP_ROUTE_WEIGHT, DETACH_ROUTE, L4Kind, UserAction, World, gateway_object,
+    gw_key, route_key, route_object, service_object, svc_key,
 };
 use crate::reconcilers::provisioner::ServiceReplacementState;
 use crate::store::{AppliedState, NamespacedName, PendingLkgCleanup};
@@ -3913,6 +3913,158 @@ fn mutation_property_dangling_store_parent() {
             .any(|v| v.contains("DANGLING STORE PARENT")),
         "got: {violations:?}"
     );
+}
+
+/// The settled [`World::l4_admission`]: the listener `open` admits routes from
+/// `open_from`, the ReferenceGrant exists if `granted`, and one of `actions`
+/// may happen.
+fn settled_l4_admission(
+    h: &Harness,
+    kind: L4Kind,
+    open_from: &str,
+    granted: bool,
+    actions: Vec<UserAction>,
+) -> Sim {
+    use super::world::{backend_service_object, backend_svc_key, ref_grant_key};
+    let world = World::l4_admission(kind);
+    let mut objects = vec![
+        (gw_key(), kind.gateway_object(open_from)),
+        (kind.route_key(), kind.route_object()),
+        (backend_svc_key(), backend_service_object()),
+    ];
+    if granted {
+        objects.push((ref_grant_key(), world.templates[&ref_grant_key()].clone()));
+    }
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// Checks `initial` with [`properties::check_l4_backends_permitted`] in every
+/// state, on top of the convergence checks.
+fn check_l4(initial: Sim, h: &Harness) -> Report {
+    let permitted = |sim: &Sim| super::properties::check_l4_backends_permitted(&sim.store);
+    check_sim(initial, h, MAX_STATES, Some(&permitted)).0
+}
+
+/// The listeners that the compiled config of `sim` proxies TCP, UDP or TLS
+/// connections on, with each one's backend Service.
+fn l4_listeners_served(sim: &Sim) -> Vec<(String, String)> {
+    let config = crate::compiler::compile_config(&sim.store);
+    let proxied = config
+        .tcp_proxy_routes
+        .iter()
+        .chain(&config.udp_proxy_routes)
+        .map(|r| (r.listener_name.clone(), r.backend_service.clone()));
+    let tls = config
+        .tls_passthrough_routes
+        .iter()
+        .map(|r| (r.listener_name.clone(), r.backend_service.clone()));
+    let mut served: Vec<_> = proxied.chain(tls).collect();
+    served.sort();
+    served
+}
+
+/// A route that names a Gateway without a section is served by the listener
+/// that admits its namespace and by no other, while its ReferenceGrant comes
+/// or goes and the listener stops or starts admitting it: in every state of
+/// every interleaving, each listener only reaches a Service that a route it
+/// admits may use.
+#[test]
+fn l4_listener_only_reaches_backends_of_routes_it_admits() {
+    use super::world::{CLOSE_LISTENER, OPEN_LISTENER, ref_grant_key};
+    let h = Harness::new();
+    let on_open = [("open".to_string(), "backend".to_string())];
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let settled = settled_l4_admission(&h, kind, "All", true, Vec::new());
+        assert_eq!(
+            l4_listeners_served(&settled),
+            on_open,
+            "the route is served on the listener that admits it, and only there"
+        );
+        for (open_from, granted, action) in [
+            ("All", true, UserAction::delete(ref_grant_key())),
+            ("All", true, UserAction::edit(gw_key(), CLOSE_LISTENER)),
+            ("All", false, UserAction::create(ref_grant_key())),
+            ("Same", true, UserAction::edit(gw_key(), OPEN_LISTENER)),
+        ] {
+            let initial = settled_l4_admission(&h, kind, open_from, granted, vec![action]);
+            let served = l4_listeners_served(&initial);
+            if open_from == "All" && granted {
+                assert_eq!(served, on_open);
+            } else {
+                assert!(
+                    served.iter().all(|(_, backend)| backend.is_empty()),
+                    "no listener reaches the backend: {served:?}"
+                );
+            }
+            assert_converges(&check_l4(initial, &h));
+        }
+    }
+}
+
+/// Both at once, and twice: every pair of the four user actions.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_l4_listener_only_reaches_backends_of_routes_it_admits() {
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let actions = World::l4_admission(kind).actions;
+        let mut initial = settled_l4_admission(&h, kind, "All", true, actions);
+        initial.user_budget = budget(2);
+        assert_converges(&check_l4(initial, &h));
+    }
+}
+
+/// The model finds a TCP/UDP compile that ignores the listener's
+/// `allowedRoutes.namespaces` (as up to `0.8.0`), in the settled world already:
+/// a fresh controller compiles the same, so only the property can tell.
+#[test]
+fn mutation_l4_compile_ignores_listener_namespaces_fails() {
+    let _guard = mutations::with_l4_compile_ignores_listener_namespaces();
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp] {
+        let initial = settled_l4_admission(&h, kind, "All", true, Vec::new());
+        assert_eq!(
+            l4_listeners_served(&initial),
+            [
+                ("open".to_string(), "backend".to_string()),
+                ("own".to_string(), "backend".to_string())
+            ],
+            "the fault serves the route on the listener that does not admit it"
+        );
+        let Outcome::Violations(violations) = check_l4(initial, &h).outcome else {
+            panic!("expected L4 BACKEND NOT PERMITTED for the listener `own`");
+        };
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("L4 BACKEND NOT PERMITTED: listener own")),
+            "got: {violations:?}"
+        );
+    }
+}
+
+/// The model finds a compile that keeps a backend whose ReferenceGrant is gone
+/// until the route reconciles again (as up to `0.8.0`). At rest nothing is
+/// wrong, so the property has to hold in the states in between.
+#[test]
+fn mutation_l4_compile_trusts_reconciled_grants_fails() {
+    use super::world::ref_grant_key;
+    let _guard = mutations::with_l4_compile_trusts_reconciled_grants();
+    let h = Harness::new();
+    for kind in [L4Kind::Tcp, L4Kind::Udp, L4Kind::Tls] {
+        let delete_grant = vec![UserAction::delete(ref_grant_key())];
+        let initial = settled_l4_admission(&h, kind, "All", true, delete_grant);
+        let Outcome::Violations(violations) = check_l4(initial, &h).outcome else {
+            panic!("expected L4 BACKEND NOT PERMITTED after the grant is deleted");
+        };
+        assert!(
+            violations.iter().any(|v| v.contains("INVARIANT VIOLATED")
+                && v.contains("L4 BACKEND NOT PERMITTED: listener open")),
+            "got: {violations:?}"
+        );
+    }
 }
 
 #[test]

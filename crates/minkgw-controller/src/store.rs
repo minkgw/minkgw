@@ -230,13 +230,19 @@ impl RouteKind {
         if group.is_some_and(|g| g != "gateway.networking.k8s.io") {
             return None;
         }
-        match entry.kind.as_str() {
-            "HTTPRoute" => Some(Self::Http),
-            "GRPCRoute" => Some(Self::Grpc),
-            "TLSRoute" => Some(Self::Tls),
-            "TCPRoute" => Some(Self::Tcp),
-            "UDPRoute" => Some(Self::Udp),
-            _ => None,
+        [Self::Http, Self::Grpc, Self::Tls, Self::Tcp, Self::Udp]
+            .into_iter()
+            .find(|kind| kind.kind() == entry.kind)
+    }
+
+    /// The kind as ReferenceGrants and `allowedRoutes.kinds` name it.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Http => "HTTPRoute",
+            Self::Grpc => "GRPCRoute",
+            Self::Tls => "TLSRoute",
+            Self::Tcp => "TCPRoute",
+            Self::Udp => "UDPRoute",
         }
     }
 

@@ -365,10 +365,34 @@ impl<'a> ListenerCerts<'a> {
     }
 }
 
+/// Whether a route of `kind` in `route_namespace` may use `backend` now. The
+/// route's reconciler decides this too, but its outcome in the store lags
+/// behind a revoked ReferenceGrant until the route reconciles.
+fn backend_permitted(
+    store: &ConfigStore,
+    kind: RouteKind,
+    route_namespace: &str,
+    backend: &crate::store::BackendRefState,
+) -> bool {
+    let granted = crate::reconcilers::is_reference_allowed(
+        &store.reference_grants,
+        route_namespace,
+        kind.kind(),
+        &backend.namespace,
+        "Service",
+        Some(&backend.name),
+    );
+    #[cfg(all(test, not(coverage)))]
+    let granted = granted || crate::esr_model::mutations::l4_compile_trusts_reconciled_grants();
+    !backend.name.is_empty() && granted
+}
+
 /// The entry of `route` on `listener`, which belongs to the `owner` kind and
-/// namespace and is served by `gateway`. None if they have no hostname in common.
+/// namespace and is served by `gateway`; `backend` is the one that the route
+/// may use. None if route and listener have no hostname in common.
 fn compile_tls_route_entry(
     route: &TLSRouteState,
+    backend: Option<&crate::store::BackendRefState>,
     listener: &crate::store::ListenerState,
     (owner_kind, owner_namespace): (&'static str, &str),
     gateway: &NamespacedName,
@@ -399,9 +423,7 @@ fn compile_tls_route_entry(
     };
     // Without a backend the SNI is still registered, so the mux rejects instead
     // of forwarding to the HTTPS service.
-    let (backend_namespace, backend_service, backend_port) = route
-        .backend_refs
-        .first()
+    let (backend_namespace, backend_service, backend_port) = backend
         .map(|b| (b.namespace.clone(), b.name.clone(), b.port.into()))
         .unwrap_or_default();
 
@@ -1432,6 +1454,11 @@ fn compile_parents(
         let mut seen_listeners: std::collections::HashSet<(ParentKind, NamespacedName, &str)> =
             std::collections::HashSet::new();
         let route_ns_labels = store.cached_namespace_labels(&tr.namespace);
+        // The first backend that the route may use, as its reconciler keeps it.
+        let backend = tr
+            .backend_refs
+            .iter()
+            .find(|b| backend_permitted(store, RouteKind::Tls, &tr.namespace, b));
 
         for parent_ref in tr.parent_refs.iter().filter(|pr| pr.accepted) {
             let parent_kind = parent_ref.parent_kind;
@@ -1465,6 +1492,7 @@ fn compile_parents(
             }) {
                 let Some(entry) = compile_tls_route_entry(
                     tr,
+                    backend,
                     listener,
                     (owner_kind, &parent_key.namespace),
                     gateway,
@@ -1476,7 +1504,7 @@ fn compile_parents(
                 if !seen_listeners.insert((parent_kind, parent_key.clone(), &listener.name)) {
                     continue;
                 }
-                if let Some(backend) = tr.backend_refs.first() {
+                if let Some(backend) = backend {
                     backend_keys.insert(ServiceKey {
                         namespace: backend.namespace.clone(),
                         name: backend.name.clone(),
@@ -1488,10 +1516,20 @@ fn compile_parents(
         }
     }
 
-    let tcp_proxy_routes =
-        compile_l4_routes(RouteKind::Tcp, &tcp_routes, &gw_map, &mut backend_keys);
-    let udp_proxy_routes =
-        compile_l4_routes(RouteKind::Udp, &udp_routes, &gw_map, &mut backend_keys);
+    let tcp_proxy_routes = compile_l4_routes(
+        RouteKind::Tcp,
+        &tcp_routes,
+        &gw_map,
+        store,
+        &mut backend_keys,
+    );
+    let udp_proxy_routes = compile_l4_routes(
+        RouteKind::Udp,
+        &udp_routes,
+        &gw_map,
+        store,
+        &mut backend_keys,
+    );
 
     // Compile BackendGroups from endpoints.
     // Service ports (from HTTPRoute backendRefs) may differ from target ports
@@ -1646,16 +1684,20 @@ fn compile_parents(
 }
 
 /// TCPRoutes or UDPRoutes (`route_kind`) into L4 proxy routes: one entry per
-/// (accepted parentRef × matching listener that permits the kind). A
-/// parentRef with neither sectionName nor port attaches to every such listener
-/// on the Gateway. When several routes bind the same listener only the oldest
-/// (creationTimestamp, then name) is programmed — the Gateway API conflict
-/// rule — but every backend of every route is still resolved so the winner
-/// switches cleanly if the older route disappears.
+/// (accepted parentRef × matching listener that permits the kind and the
+/// route's namespace). A parentRef with neither sectionName nor port attaches
+/// to every such listener on the Gateway: the reconciler accepts it if one
+/// listener admits the route, so each listener is asked here. When several
+/// routes bind the same listener only the oldest (creationTimestamp, then
+/// name) is programmed — the Gateway API conflict rule — but every backend of
+/// every route is still resolved so the winner switches cleanly if the older
+/// route disappears. A backend that the route may not use now has no target
+/// and keeps its weight.
 fn compile_l4_routes(
     route_kind: RouteKind,
     routes: &[(NamespacedName, L4RouteState)],
     gw_map: &HashMap<NamespacedName, GatewayState>,
+    store: &ConfigStore,
     backend_keys: &mut std::collections::HashSet<ServiceKey>,
 ) -> Vec<L4ProxyRoute> {
     struct Candidate<'a> {
@@ -1664,16 +1706,31 @@ fn compile_l4_routes(
         created: Option<Time>,
         route_name: String,
         route: &'a L4RouteState,
+        /// Whether the route may use each of its backends, in their order.
+        permitted: &'a [bool],
     }
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (key, tr) in routes {
-        for backend in tr.backend_refs.iter().filter(|b| !b.name.is_empty()) {
+    // The grants are read once for each backend of each route, so that the
+    // keys and the targets of one compile agree.
+    let permissions: Vec<Vec<bool>> = routes
+        .iter()
+        .map(|(_, tr)| {
+            tr.backend_refs
+                .iter()
+                .map(|b| backend_permitted(store, route_kind, &tr.namespace, b))
+                .collect()
+        })
+        .collect();
+    for ((key, tr), permitted) in routes.iter().zip(&permissions) {
+        let usable = tr.backend_refs.iter().zip(permitted).filter(|(_, ok)| **ok);
+        for (backend, _) in usable {
             backend_keys.insert(ServiceKey {
                 namespace: backend.namespace.clone(),
                 name: backend.name.clone(),
                 port: backend.port,
             });
         }
+        let route_ns_labels = store.cached_namespace_labels(&tr.namespace);
         for pr in tr.parent_refs.iter().filter(|pr| pr.accepted) {
             let gw_key = NamespacedName {
                 namespace: pr.gateway_namespace.clone(),
@@ -1683,10 +1740,23 @@ fn compile_l4_routes(
                 continue;
             };
             for l in gw.listeners.iter().filter(|l| {
-                l.admits_kind(route_kind)
+                let named = l.admits_kind(route_kind)
                     && l.accepted
                     && pr.section_name.as_deref().is_none_or(|sn| sn == l.name)
-                    && pr.port.is_none_or(|p| p == l.port)
+                    && pr.port.is_none_or(|p| p == l.port);
+                if !named {
+                    return false;
+                }
+                #[cfg(all(test, not(coverage)))]
+                if crate::esr_model::mutations::l4_compile_ignores_listener_namespaces() {
+                    return true;
+                }
+                crate::reconcilers::http_route::namespace_allowed(
+                    &l.allowed_routes,
+                    &tr.namespace,
+                    &gw.namespace,
+                    route_ns_labels.as_ref(),
+                )
             }) {
                 candidates.push(Candidate {
                     listener_key: (gw.namespace.clone(), gw.name.clone(), l.name.clone()),
@@ -1694,6 +1764,7 @@ fn compile_l4_routes(
                     created: tr.creation_timestamp.clone(),
                     route_name: key.name.clone(),
                     route: tr,
+                    permitted,
                 });
             }
         }
@@ -1713,32 +1784,43 @@ fn compile_l4_routes(
     candidates.dedup_by(|later, earlier| later.listener_key == earlier.listener_key);
     candidates
         .into_iter()
-        .filter(|c| c.route.backend_refs.iter().any(|b| !b.name.is_empty()))
-        .map(|c| {
-            let first = &c.route.backend_refs[0];
-            L4ProxyRoute {
-                backend_service: first.name.clone(),
-                backend_port: first.port as u32,
-                listener_name: c.listener_key.2.clone(),
-                listener_port: c.listener_port,
-                backends: c
-                    .route
-                    .backend_refs
-                    .iter()
-                    .map(|b| WeightedBackend {
-                        service_name: b.name.clone(),
-                        service_namespace: b.namespace.clone(),
-                        port: b.port as u32,
-                        weight: b.weight,
-                        request_headers: None,
-                        response_headers: None,
-                        unresolved_filter: false,
-                        url_rewrite: None,
-                    })
-                    .collect(),
-                gateway_namespace: c.listener_key.0.clone(),
-                gateway_name: c.listener_key.1.clone(),
-            }
+        .filter_map(|c| {
+            let backends: Vec<WeightedBackend> = c
+                .route
+                .backend_refs
+                .iter()
+                .zip(c.permitted)
+                .map(|(b, permitted)| {
+                    if *permitted {
+                        WeightedBackend {
+                            service_name: b.name.clone(),
+                            service_namespace: b.namespace.clone(),
+                            port: b.port as u32,
+                            weight: b.weight,
+                            ..Default::default()
+                        }
+                    } else {
+                        WeightedBackend {
+                            weight: b.weight,
+                            ..Default::default()
+                        }
+                    }
+                })
+                .collect();
+            let first = backends.first()?;
+            let (backend_service, backend_port) = (first.service_name.clone(), first.port);
+            backends
+                .iter()
+                .any(|b| !b.service_name.is_empty())
+                .then(|| L4ProxyRoute {
+                    backend_service,
+                    backend_port,
+                    listener_name: c.listener_key.2.clone(),
+                    listener_port: c.listener_port,
+                    gateway_namespace: c.listener_key.0.clone(),
+                    gateway_name: c.listener_key.1.clone(),
+                    backends,
+                })
         })
         .collect()
 }
@@ -10242,6 +10324,282 @@ mod tests {
 
         reconcile();
         assert_absent();
+    }
+
+    /// Lets routes of `kind` in namespace `from` use every Service in `other`.
+    fn insert_backend_grant(store: &ConfigStore, kind: &str, from: &str) -> NamespacedName {
+        let key = tls_key("other", &format!("allow-{}", kind.to_lowercase()));
+        store.reference_grants.insert(
+            key.clone(),
+            ReferenceGrantState {
+                namespace: "other".to_string(),
+                from: vec![ReferenceGrantFrom {
+                    group: "gateway.networking.k8s.io".to_string(),
+                    kind: kind.to_string(),
+                    namespace: from.to_string(),
+                }],
+                to: vec![ReferenceGrantTo {
+                    group: String::new(),
+                    kind: "Service".to_string(),
+                    name: None,
+                }],
+            },
+        );
+        key
+    }
+
+    fn insert_endpoint(store: &ConfigStore, namespace: &str, name: &str, port: u16) {
+        store.endpoints.insert(
+            ServiceKey {
+                namespace: namespace.to_string(),
+                name: name.to_string(),
+                port,
+            },
+            vec![minkgw_types::BackendEndpoint {
+                address: "10.0.0.1".to_string(),
+                port: port.into(),
+            }],
+        );
+    }
+
+    /// The compiler can run after a ReferenceGrant is revoked but before the
+    /// route reconciles, while its state still names the Service.
+    #[test]
+    fn test_compile_l4_routes_recheck_the_grant_for_a_cross_namespace_backend() {
+        for (kind, protocol) in [("TCPRoute", "TCP"), ("UDPRoute", "UDP")] {
+            let store = empty_store();
+            l4_gateway(&store, "gw", protocol, &[("l4", 9000)]);
+            let routes = match kind {
+                "TCPRoute" => &store.tcp_routes,
+                _ => &store.udp_routes,
+            };
+            let backends = [("theirs", 5432, 3), ("ours", 5432, 1)];
+            l4_route(routes, "route", "gw", Some("l4"), None, &backends, Some(1));
+            let route_key = tls_key("default", "route");
+            routes.get_mut(&route_key).expect("route").backend_refs[0].namespace = "other".into();
+            insert_endpoint(&store, "other", "theirs", 5432);
+            insert_endpoint(&store, "default", "ours", 5432);
+            let grant = insert_backend_grant(&store, kind, "default");
+
+            // `(namespace, service, port, weight)` of the route's backends, the
+            // first backend's name, and the Services whose endpoints are sent.
+            let compiled = || {
+                let config = scope_config(&compile_config(&store), "default", "gw");
+                let l4 = match kind {
+                    "TCPRoute" => &config.tcp_proxy_routes,
+                    _ => &config.udp_proxy_routes,
+                };
+                let [route] = l4.as_slice() else {
+                    panic!("{kind}: one route, got {}", l4.len());
+                };
+                let targets: Vec<_> = route
+                    .backends
+                    .iter()
+                    .map(|b| {
+                        let service = (b.service_namespace.clone(), b.service_name.clone());
+                        (service, b.port, b.weight)
+                    })
+                    .collect();
+                let mut groups: Vec<_> = config
+                    .backends
+                    .iter()
+                    .map(|b| (b.service_namespace.clone(), b.service_name.clone()))
+                    .collect();
+                groups.sort();
+                (targets, route.backend_service.clone(), groups)
+            };
+            let service = |namespace: &str, name: &str| (namespace.to_string(), name.to_string());
+            let theirs = service("other", "theirs");
+            let ours = service("default", "ours");
+
+            let (targets, first, groups) = compiled();
+            assert_eq!(
+                targets,
+                [(theirs.clone(), 5432, 3), (ours.clone(), 5432, 1)],
+                "{kind}: with the grant"
+            );
+            assert_eq!(first, "theirs", "{kind}");
+            assert_eq!(groups, [ours.clone(), theirs.clone()], "{kind}");
+
+            assert!(store.evict_reference_grant(&grant));
+            // A grant for another kind of route does not count.
+            insert_backend_grant(&store, "HTTPRoute", "default");
+            assert_eq!(
+                routes.get(&route_key).expect("route").backend_refs[0].name,
+                "theirs",
+                "{kind}: the route has not reconciled"
+            );
+            let (targets, first, groups) = compiled();
+            // The forbidden backend has no target but keeps its share.
+            assert_eq!(
+                targets,
+                [(service("", ""), 0, 3), (ours.clone(), 5432, 1)],
+                "{kind}: without the grant"
+            );
+            assert_eq!(first, "", "{kind}");
+            assert_eq!(
+                groups,
+                [ours],
+                "{kind}: no endpoints of the other namespace"
+            );
+        }
+    }
+
+    /// A parentRef without sectionName and port is accepted if one listener
+    /// admits the route's namespace. The other listeners of the Gateway must
+    /// still not serve the route.
+    #[test]
+    fn test_compile_l4_bare_parentref_binds_only_listeners_that_admit_the_route_namespace() {
+        for protocol in ["TCP", "UDP"] {
+            let store = empty_store();
+            l4_gateway(&store, "gw", protocol, &[("open", 9310), ("private", 9311)]);
+            let gateway_key = tls_key("default", "gw");
+            let allow = |listener: usize, from: &str, selector: Option<(&str, &str)>| {
+                let mut gateway = store.gateways.get_mut(&gateway_key).expect("gateway");
+                gateway.listeners[listener].allowed_routes = AllowedRoutesState {
+                    namespaces_from: from.to_string(),
+                    namespace_selector: selector.map(|(key, value)| {
+                        k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector {
+                            match_labels: Some([(key.to_string(), value.to_string())].into()),
+                            match_expressions: None,
+                        }
+                    }),
+                    kinds: None,
+                };
+            };
+            allow(0, "All", None);
+            let routes = match protocol {
+                "TCP" => &store.tcp_routes,
+                _ => &store.udp_routes,
+            };
+            // The same route in the Gateway's namespace and in a tenant's.
+            for namespace in ["default", "tenant"] {
+                l4_route(
+                    routes,
+                    "route",
+                    "gw",
+                    None,
+                    None,
+                    &[("svc", 3000, 1)],
+                    Some(1),
+                );
+                let (_, mut route) = routes.remove(&tls_key("default", "route")).expect("route");
+                route.namespace = namespace.to_string();
+                route.backend_refs[0].namespace = namespace.to_string();
+                routes.insert(tls_key(namespace, "route"), route);
+
+                let ports = || {
+                    let config = compile_config(&store);
+                    let l4 = match protocol {
+                        "TCP" => config.tcp_proxy_routes,
+                        _ => config.udp_proxy_routes,
+                    };
+                    let mut ports: Vec<_> = l4
+                        .iter()
+                        .map(|r| (r.listener_port, r.backends[0].service_namespace.clone()))
+                        .collect();
+                    ports.sort();
+                    ports
+                };
+                let on = |port: u32| (port, namespace.to_string());
+                if namespace == "default" {
+                    assert_eq!(ports(), [on(9310), on(9311)], "{protocol}: same namespace");
+                } else {
+                    assert_eq!(
+                        ports(),
+                        [on(9310)],
+                        "{protocol}: `private` admits Same only"
+                    );
+
+                    // A selector counts with the labels the namespace has now.
+                    allow(1, "Selector", Some(("team", "a")));
+                    assert_eq!(ports(), [on(9310)], "{protocol}: labels unknown");
+                    let label = |team: &str| {
+                        let labels = [("team".to_string(), team.to_string())].into();
+                        store.namespace_labels.insert("tenant".to_string(), labels);
+                    };
+                    label("b");
+                    assert_eq!(ports(), [on(9310)], "{protocol}: other label");
+                    label("a");
+                    assert_eq!(ports(), [on(9310), on(9311)], "{protocol}: label matches");
+                }
+                routes.remove(&tls_key(namespace, "route"));
+            }
+        }
+    }
+
+    /// As above for a TLSRoute, whose reconciler leaves a forbidden backend out.
+    #[test]
+    fn test_compile_tls_route_rechecks_the_grant_for_a_cross_namespace_backend() {
+        let store = empty_store();
+        insert_tls_gateway(&store, "gw", vec![tls_listener("a.test", 8443)]);
+        let parents = [(ParentKind::Gateway, "infra", "gw")];
+        insert_tls_route(&store, ("infra", "route"), &parents, &[]);
+        let route_key = tls_key("infra", "route");
+        store
+            .tls_routes
+            .get_mut(&route_key)
+            .expect("route")
+            .backend_refs[0]
+            .namespace = "other".into();
+        insert_endpoint(&store, "other", "route", 9443);
+        let grant = insert_backend_grant(&store, "TLSRoute", "infra");
+
+        // `(SNI, backend namespace, backend, port)` and the number of Services
+        // whose endpoints are sent.
+        let compiled = || {
+            let config = scope_config(&compile_config(&store), "infra", "gw");
+            let [entry] = config.tls_passthrough_routes.as_slice() else {
+                panic!("one entry, got {}", config.tls_passthrough_routes.len());
+            };
+            let backend = (
+                entry.sni_hostnames.join(","),
+                entry.backend_namespace.clone(),
+                entry.backend_service.clone(),
+                entry.backend_port,
+            );
+            (backend, config.backends.len())
+        };
+        let entry = |namespace: &str, name: &str, port: u32| {
+            (
+                "a.test".to_string(),
+                namespace.to_string(),
+                name.to_string(),
+                port,
+            )
+        };
+
+        assert_eq!(compiled(), (entry("other", "route", 9443), 1));
+
+        assert!(store.evict_reference_grant(&grant));
+        insert_backend_grant(&store, "TCPRoute", "infra");
+        assert_eq!(
+            store
+                .tls_routes
+                .get(&route_key)
+                .expect("route")
+                .backend_refs[0]
+                .namespace,
+            "other",
+            "the route has not reconciled"
+        );
+        // The hostname stays registered, so its connections are refused.
+        assert_eq!(compiled(), (entry("", "", 0), 0));
+
+        // A backend that the route may still use takes over, as after a reconcile.
+        store
+            .tls_routes
+            .get_mut(&route_key)
+            .expect("route")
+            .backend_refs
+            .push(BackendRefState {
+                namespace: "infra".to_string(),
+                name: "local".to_string(),
+                port: 9443,
+                weight: 1,
+                filters: vec![],
+            });
+        assert_eq!(compiled(), (entry("infra", "local", 9443), 1));
     }
 
     #[test]
