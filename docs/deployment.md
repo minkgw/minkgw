@@ -406,7 +406,7 @@ kubectl get gateways -A
 
 **What to check**:
 - Is the controller pod running? `kubectl get pods -n minkgw`
-- Can the dataplane resolve the controller Service? The default address is `<release>-controller:50051`.
+- Can the dataplane resolve the controller Service? The default address is `<release>-minkgw-controller.<namespace>:50051`, without `-minkgw` if the release name contains `minkgw`, and with the port from `controller.grpcPort`.
 - Is there a NetworkPolicy blocking port 50051 between the components?
 
 ## Running Conformance Tests
