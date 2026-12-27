@@ -1,0 +1,13 @@
+# The controller creates the GatewayClass again from this if it is deleted
+# together with an older release in another namespace.
+{{- $class := include "minkgw.gatewayClass" . | fromYaml }}
+{{- $_ := set $class.metadata "annotations" (dict "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "minkgw.fullname" . }}-gateway-class
+  labels:
+    {{- include "minkgw.labels" . | nindent 4 }}
+data:
+  name: {{ $class.metadata.name | quote }}
+  gatewayclass.json: {{ $class | toJson | quote }}

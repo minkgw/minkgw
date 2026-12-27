@@ -54,6 +54,8 @@ spec:
               value: {{ .Values.controller.logLevel }}
             - name: CONTROLLER_NAME
               value: {{ .Values.controller.controllerName | default "github.com/minkgw/minkgw" | quote }}
+            - name: MINKGW_GATEWAY_CLASS_CONFIG_MAP
+              value: {{ include "minkgw.fullname" . }}-gateway-class
             - name: POD_NAME
               valueFrom:
                 fieldRef:

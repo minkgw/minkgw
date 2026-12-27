@@ -8,6 +8,7 @@ pub mod descriptors;
 pub(crate) mod esr_model;
 #[cfg(all(test, not(coverage)))]
 pub(crate) mod esr_replay;
+pub mod gateway_class_restore;
 pub mod gateway_types;
 #[cfg(any(test, feature = "test-support"))]
 pub mod grant_fixture;

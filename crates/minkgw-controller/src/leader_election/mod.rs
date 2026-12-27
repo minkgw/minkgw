@@ -14,6 +14,7 @@ use crate::health::ControllerHealth;
 use crate::status::{API_WRITE_TIMEOUT, api_code, api_write_timeout_error};
 use crate::tls::{GrpcTlsPaths, preflight_grpc_tls};
 
+mod installs;
 mod lease_protocol;
 pub use lease_protocol::{LeaseObservation, LeaseTiming};
 
@@ -57,6 +58,7 @@ pub struct LeaderMetrics {
     lease_transitions_total: AtomicU64,
     lease_renew_errors_total: AtomicU64,
     leader_label_sync_errors_total: AtomicU64,
+    install_conflict: AtomicBool,
 }
 
 pub static LEADER_METRICS: LazyLock<Arc<LeaderMetrics>> =
@@ -80,6 +82,14 @@ impl LeaderMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn set_install_conflict(&self, conflict: bool) {
+        self.install_conflict.store(conflict, Ordering::Release);
+    }
+
+    pub fn install_conflict(&self) -> bool {
+        self.install_conflict.load(Ordering::Acquire)
+    }
+
     pub fn is_leader(&self) -> bool {
         self.is_leader.load(Ordering::Acquire)
     }
@@ -101,6 +111,7 @@ impl LeaderMetrics {
         let transitions = self.lease_transitions();
         let renew_errors = self.renew_errors();
         let label_errors = self.label_sync_errors();
+        let install_conflict = u8::from(self.install_conflict());
         format!(
             "# TYPE minkgw_controller_is_leader gauge\n\
              minkgw_controller_is_leader {is_leader}\n\
@@ -109,7 +120,9 @@ impl LeaderMetrics {
              # TYPE minkgw_controller_lease_renew_errors_total counter\n\
              minkgw_controller_lease_renew_errors_total {renew_errors}\n\
              # TYPE minkgw_controller_leader_label_sync_errors_total counter\n\
-             minkgw_controller_leader_label_sync_errors_total {label_errors}\n"
+             minkgw_controller_leader_label_sync_errors_total {label_errors}\n\
+             # TYPE minkgw_controller_install_conflict gauge\n\
+             minkgw_controller_install_conflict {install_conflict}\n"
         )
     }
 }
@@ -449,6 +462,10 @@ pub struct LeaderElector {
     pub(super) metrics: Arc<LeaderMetrics>,
     pub(super) clock: Arc<dyn MonotonicClock>,
     pub(super) wall_origin: Option<Timestamp>,
+    /// Set if this controller gives way to other installs with this name.
+    controller_name: Option<Arc<str>>,
+    /// Whether this leader steps down for another install.
+    outranked: Arc<AtomicBool>,
     #[cfg(all(test, not(coverage)))]
     pub(super) last_observation: Arc<std::sync::Mutex<Option<LeaseObservation>>>,
 }
@@ -494,6 +511,8 @@ impl LeaderElector {
             metrics,
             clock,
             wall_origin,
+            controller_name: None,
+            outranked: Arc::default(),
             #[cfg(all(test, not(coverage)))]
             last_observation: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -513,6 +532,28 @@ impl LeaderElector {
             .last_observation
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = obs;
+    }
+
+    /// Give way to other installs in the cluster that serve `controller_name`.
+    pub fn detect_other_installs(mut self, controller_name: &str) -> Self {
+        self.controller_name = Some(controller_name.into());
+        self
+    }
+
+    /// Completes once this leader has to step down for another install.
+    pub async fn wait_until_outranked(&self) {
+        let Some(controller_name) = self.controller_name.as_deref() else {
+            return std::future::pending().await;
+        };
+        let namespace = installs::Installs::new(self, controller_name)
+            .outranked()
+            .await;
+        self.outranked.store(true, Ordering::Relaxed);
+        log::error!(
+            "another minkgw install in namespace {namespace} also serves controllerName \
+             {controller_name}; stepping down. {}",
+            installs::ADVICE
+        );
     }
 
     pub fn client(&self) -> &kube::Client {
@@ -554,6 +595,12 @@ impl LeaderElector {
             label_target.map(|_| Api::namespaced(self.client.clone(), &self.config.namespace));
         let mut self_label_clean = label_target.is_none();
         let mut observation: Option<LeaseObservation> = None;
+        let mut installs = self
+            .controller_name
+            .as_deref()
+            .map(|name| installs::Installs::new(self, name));
+        self.outranked.store(false, Ordering::Relaxed);
+        let mut next_look = self.clock.now();
         #[cfg(all(test, not(coverage)))]
         {
             *self
@@ -611,6 +658,46 @@ impl LeaderElector {
                     }
                 }
             };
+
+            if let Some(installs) = installs.as_mut()
+                && self.clock.now() >= next_look
+            {
+                let active = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => return None,
+                    active = installs.active() => active,
+                };
+                let active = match active {
+                    Ok(active) => active,
+                    Err(e) => {
+                        health.set_standby_ready(false);
+                        log::warn!(
+                            "leader election: cannot look for other minkgw installs: {e}, retrying..."
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return None,
+                            _ = self.clock.sleep(self.timing.retry_period) => continue,
+                        }
+                    }
+                };
+                self.metrics.set_install_conflict(active.is_some());
+                if let Some(namespace) = active {
+                    // Ready like any standby: this pod can take over.
+                    health.set_standby_ready(self_label_clean);
+                    log::error!(
+                        "another minkgw install in namespace {namespace} already serves this \
+                         controllerName; waiting until it is gone. {}",
+                        installs::ADVICE
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return None,
+                        _ = self.clock.sleep(installs::POLL_INTERVAL) => continue,
+                    }
+                }
+                next_look = self.clock.now() + installs::POLL_INTERVAL;
+            }
 
             match lease_protocol::try_acquire_attempt(self, &leases, &mut observation, &shutdown)
                 .await
@@ -986,6 +1073,7 @@ mod tests {
         assert!(text.contains("minkgw_controller_is_leader 0\n"));
         assert!(text.contains("minkgw_controller_lease_transitions_total 2\n"));
         assert!(text.contains("minkgw_controller_lease_renew_errors_total 1\n"));
+        assert!(text.contains("minkgw_controller_install_conflict 0\n"));
         assert!(text.contains("minkgw_controller_leader_label_sync_errors_total 1\n"));
     }
 

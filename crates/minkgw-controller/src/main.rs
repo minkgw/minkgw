@@ -3,6 +3,7 @@ use std::sync::Arc;
 use minkgw_controller::compiler;
 use minkgw_controller::dataplane_auth::DataPlaneAuthenticator;
 use minkgw_controller::descriptors;
+use minkgw_controller::gateway_class_restore;
 use minkgw_controller::grpc_server;
 use minkgw_controller::health;
 use minkgw_controller::leader_election::{LeaderElectionConfig, LeaderElector};
@@ -77,7 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let leader_config = LeaderElectionConfig::from_env()?;
     let tls_paths =
         GrpcTlsPaths::from_env().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-    let elector = LeaderElector::new(client.clone(), leader_config);
+    let elector = LeaderElector::new(client.clone(), leader_config)
+        .detect_other_installs(minkgw_controller::reconcilers::controller_name());
     let Some(acquisition) = elector
         .acquire(Arc::clone(&health), process_shutdown.clone(), tls_paths)
         .await
@@ -294,6 +296,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     leader_tasks.push(secret_handle);
 
+    if let Ok(config_map) = std::env::var(gateway_class_restore::CONFIG_MAP_ENV) {
+        leader_tasks.push(tokio::spawn(gateway_class_restore::keep(
+            client.clone(),
+            lkg_ns.clone(),
+            config_map,
+            leader_shutdown.graceful_token(),
+        )));
+    }
+
     let promo_syncs = PromotionSyncs {
         gateway_class: gc_sync,
         gateway: gw_sync,
@@ -474,10 +485,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         leader_tasks.push(promo_task);
 
         // Wait for shutdown signal, terminal promotion failure, early gRPC/compile
-        // thread exit, OR leadership loss.
+        // thread exit, another install that this one gives way to, OR leadership
+        // loss. The process restarts after each of them.
+        let installs_elector = elector.clone();
         tokio::select! {
             _ = process_shutdown.cancelled() => {
                 log::info!("received shutdown signal, initiating ordered shutdown");
+            }
+            _ = installs_elector.wait_until_outranked() => {
+                log::info!("releasing the Lease; dataplanes keep their last config meanwhile");
             }
             reason = wait_for_promo_failure(&mut promo_failed_rx) => {
                 log::error!("leader promotion failed ({reason}); shutting down to release Lease");
