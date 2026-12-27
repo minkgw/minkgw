@@ -565,3 +565,214 @@ async fn this_receiver_pairs_with_this_controller_only() {
         }
     }
 }
+
+/// Start the pinned `v0.8.0` (`b15b5f1`, schema `5.0.0`) data plane pointed at
+/// `controller`. `v0.8.0` requires `GRPC_TOKEN_PATH` even over plaintext gRPC.
+fn v080_dataplane(controller: SocketAddr, token: &TokenFile) -> Child {
+    let node = node();
+    previous("MINKGW_V080_DATAPLANE", |command| {
+        command
+            .env("CONTROLLER_ADDR", controller.to_string())
+            .env("GRPC_TLS_INSECURE", "true")
+            .env("GRPC_TOKEN_PATH", &token.0)
+            .env("HOSTNAME", node.node_id)
+            .env("GATEWAY_NAMESPACE", node.gateway_namespace)
+            .env("GATEWAY_NAME", node.gateway_name);
+    })
+}
+
+/// Build a valid Phase-2 `enforce` policy entry for `infra/gw` matching the
+/// controller's canonical digest format.
+fn phase2_enforce_policy() -> minkgw_types::GatewayTlsCryptoPolicy {
+    let yaml = "enforce:\n  minTlsVersion: \"1.3\"\n  blockedKeyAlgorithms: [RSA]\n";
+    let minkgw_controller::tls_policy::ValidatedTlsPolicy::Active(policy) =
+        minkgw_controller::tls_policy::validate_tls_policy_yaml(yaml)
+            .expect("valid Phase-2 enforce policy")
+    else {
+        panic!("expected Active TLS policy");
+    };
+    policy.to_proto("infra", "gw")
+}
+
+/// Build a baseline (no enforce) and an enforce-bearing `CompiledConfig` pair
+/// from `trace` with distinct fingerprints.
+async fn v080_skew_configs(trace: &Trace) -> (CompiledConfig, CompiledConfig) {
+    let c = Pair {
+        cert: trace.c.cert.clone(),
+        key: trace.c.key.clone(),
+    };
+    let d = server_cert(HOST);
+    let d = Pair {
+        cert: d.cert,
+        key: d.key,
+    };
+    let fixture = Fixture::new(Owner::Gateway, trace.port, c, d);
+    fixture.route_to(trace.app);
+    fixture.add_auth_service(allow_all().await.0);
+    fixture.grant_c_to("Gateway", "infra");
+    fixture.reconcile(false);
+    fixture.validate_clients(&trace.clients.ca);
+    let baseline = fixture.outputs().into_iter().next().unwrap();
+    let baseline = minkgw_controller::compiler::scope_config(&baseline, "infra", "gw");
+    let baseline_fp = baseline.fingerprint;
+    assert_ne!(baseline_fp, 0);
+
+    let mut enforce = baseline.clone();
+    enforce.gateway_tls_crypto_policies = vec![phase2_enforce_policy()];
+    enforce = minkgw_controller::compiler::scope_config(&enforce, "infra", "gw");
+    assert_ne!(enforce.fingerprint, 0);
+    assert_ne!(enforce.fingerprint, baseline_fp);
+
+    (
+        CompiledConfig {
+            version: 1,
+            ..baseline
+        },
+        CompiledConfig {
+            version: 2,
+            ..enforce
+        },
+    )
+}
+
+async fn start_v080_controller(initial: CompiledConfig) -> Controller {
+    let dummy_c = server_cert(HOST);
+    let dummy_d = server_cert(HOST);
+    let fixture = Fixture::new(
+        Owner::Gateway,
+        0,
+        Pair {
+            cert: dummy_c.cert,
+            key: dummy_c.key,
+        },
+        Pair {
+            cert: dummy_d.cert,
+            key: dummy_d.key,
+        },
+    );
+    let (configs, _) = watch::channel(initial);
+    let store = Arc::new(ConfigStore::new());
+    let server = ConfigServer {
+        tx: configs.clone(),
+        store: Arc::clone(&store),
+        shutdown: Default::default(),
+        auth: minkgw_controller::dataplane_auth::fake::authenticator(),
+    };
+    Controller {
+        addr: serve(server).await,
+        configs,
+        store,
+        fixture,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the binaries of scripts/ci/mixed-versions.sh"]
+async fn v080_warm_dataplane_refuses_phase2_enforce_and_keeps_baseline() {
+    let trace = Trace::new().await;
+    let (baseline, enforce) = v080_skew_configs(&trace).await;
+    let (baseline_fp, enforce_fp) = (baseline.fingerprint, enforce.fingerprint);
+
+    let controller = start_v080_controller(baseline).await;
+    let tap = Tap::to(controller.addr).await;
+    let token = TokenFile::new();
+    let mut pod = v080_dataplane(tap.addr, &token);
+
+    eventually("v0.8.0 pod becomes ready on baseline", async || {
+        is_ready().await
+    })
+    .await;
+    eventually("baseline ACK recorded by Tap", async || {
+        tap.see(|log| log.reports.contains(&baseline_fp))
+    })
+    .await;
+    tap.see(|log| {
+        assert_eq!(
+            log.streams,
+            [(minkgw_types::SCHEMA_VERSION.to_string(), 0, Code::Ok)]
+        );
+        assert_eq!(log.deliveries, [baseline_fp]);
+        assert_eq!(log.reports, [baseline_fp]);
+    });
+    trace.assert_only_authenticated_client_succeeds().await;
+
+    // Push Phase-2 enforce payload; v0.8.0 must receive it, NOT ACK it, reset
+    // AppliedConfig::default() (reconnect fingerprint == 0), and keep serving
+    // the prior working baseline policy.
+    controller.configs.send_replace(enforce);
+    eventually("v0.8.0 receives enforce payload", async || {
+        tap.see(|log| log.deliveries.contains(&enforce_fp))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tap.see(|log| {
+        assert!(
+            !log.reports.contains(&enforce_fp),
+            "v0.8.0 must not ACK Phase-2 enforce payload: {:?}",
+            log.reports
+        );
+    });
+    assert!(
+        controller
+            .store
+            .data_plane_applied
+            .get(NODE_KEY)
+            .is_none_or(|a| a.fingerprint != enforce_fp),
+        "controller must never record enforce fingerprint from v0.8.0"
+    );
+
+    // Force reconnect and assert last_applied_fingerprint == 0.
+    tap.switch_to(controller.addr);
+    eventually("v0.8.0 reconnects after enforce refusal", async || {
+        tap.see(|log| !log.streams.is_empty())
+    })
+    .await;
+    tap.see(|log| {
+        assert_eq!(
+            log.streams[0],
+            (minkgw_types::SCHEMA_VERSION.to_string(), 0, Code::Ok),
+            "v0.8.0 must reset AppliedConfig::default() on refusal"
+        );
+    });
+    trace.assert_only_authenticated_client_succeeds().await;
+    assert!(pod.try_wait().unwrap().is_none(), "v0.8.0 pod must stay up");
+}
+
+#[tokio::test]
+#[ignore = "needs the binaries of scripts/ci/mixed-versions.sh"]
+async fn v080_cold_dataplane_stays_unready_on_phase2_enforce() {
+    let trace = Trace::new().await;
+    let (_, enforce) = v080_skew_configs(&trace).await;
+    let enforce_fp = enforce.fingerprint;
+    let enforce_v1 = CompiledConfig {
+        version: 1,
+        ..enforce
+    };
+
+    let controller = start_v080_controller(enforce_v1).await;
+    let tap = Tap::to(controller.addr).await;
+    let token = TokenFile::new();
+    let mut pod = v080_dataplane(tap.addr, &token);
+
+    eventually("cold v0.8.0 connects and receives enforce", async || {
+        tap.see(|log| !log.streams.is_empty() && log.deliveries.contains(&enforce_fp))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tap.see(|log| {
+        assert_eq!(
+            log.streams[0],
+            (minkgw_types::SCHEMA_VERSION.to_string(), 0, Code::Ok)
+        );
+        assert!(
+            log.reports.is_empty(),
+            "cold v0.8.0 must send no ReportApplied: {:?}",
+            log.reports
+        );
+    });
+    assert!(controller.store.data_plane_applied.is_empty());
+    assert!(!is_ready().await, "cold v0.8.0 must stay unready");
+    let listener = TcpStream::connect((Ipv4Addr::LOCALHOST, trace.port)).await;
+    assert!(listener.is_err(), "cold v0.8.0 must not open the listener");
+    assert!(pod.try_wait().unwrap().is_none(), "v0.8.0 pod has exited");
+}

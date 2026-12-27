@@ -30,8 +30,8 @@ Modeled after the [MIP-0004 Phase 1](./mip-0004-phase1-notes.md) and
 | `4a-helm` | `agy/mip-0002-p4a-helm-parameters-ref` | **Merged ([PR #124](https://github.com/minkgw/minkgw/pull/124), `d7d329bcc11ef926d4e6356f9194929df1ac9012`):** Opt-in Helm `controller.parametersRef` and starter `tlsPolicy` `ConfigMap` |
 | `2a` | `agy/mip-0002-p2a-spki-policy-core` | **Merged ([PR #123](https://github.com/minkgw/minkgw/pull/123), `96623d282810276355497c21afead2e5d750deff`):** Shared `minkgw_types::spki`, `CompiledTlsPolicy`, `PolicySigningKey`, `PolicyClientCertVerifier`, `PolicyServerCertVerifier`, `NoChainCheckVerifier` |
 | `2b` | `agy/mip-0002-p2b-frontend-https-l4-enforce` | **Merged ([PR #125](https://github.com/minkgw/minkgw/pull/125), `a6f1c9eb6665aea529d6d603d4e87e496a7b9a62`):** Frontend HTTPS `PortServerConfigs`, `SniCertResolver` multi-cert-ready map + tombstones, `P-384` bootstrap cert, fresh resumption keys, prebuilt `TLSRoute` Terminate `ServerConfig` + upstream leg, legacy `v0.8.0` `audit` ignore-with-warning in `CompiledTlsPolicy::compile_from_proto`, `PortHandshake::client_cert_validates` policy enforcement, and `PolicySigningKey` scheme-recording assertion in the PKCS#1 TLS 1.2 cap test |
-| `2c` | `agy/mip-0002-p2c-unified-backend-tls` | Unified `tokio_rustls::TlsConnector`, `PolicyServerCertVerifier::with_no_chain_check` for unverified backends, `RequestMirror`/`ext_authz`, `Tls12Resumption::Disabled` + `Resumption::disabled()` with `client_identity_withheld`, carrying `cert_blocked` (`backend_client_cert_blocked`) and `tls_policy` in `ProxySnapshot` so HTTP, gRPC, `RequestMirror`, and `ext_authz` upstream dials fail closed before dialing, prompt `Upstream::h2` policy-key retirement |
-| `2d` | `agy/mip-0002-p2d-enable-enforce-and-verification` | Flip `CONTROLLER_SUPPORTS_ENFORCE = true`, enable dataplane `enforce` gate, `esr_model`/`esr_replay`/`dp_model`/real `v0.8.0` skew tests, `perf-gate` |
+| `2c` | `agy/mip-0002-p2c-unified-backend-tls` | **Merged ([PR #134](https://github.com/minkgw/minkgw/pull/134), `f65abddcb2d120bc5ae5af1cdc8d5334fb0ea607`):** Unified `tokio_rustls::TlsConnector`, `PolicyServerCertVerifier::with_no_chain_check` for unverified backends, `RequestMirror`/`ext_authz`, `Tls12Resumption::Disabled` + `Resumption::disabled()` with `client_identity_withheld`, carrying `cert_blocked` (`backend_client_cert_blocked`) and `tls_policy` in `ProxySnapshot` so HTTP, gRPC, `RequestMirror`, and `ext_authz` upstream dials fail closed before dialing, prompt `Upstream::h2` policy-key retirement |
+| `2d` | `agy/mip-0002-p2d-enable-enforce-and-verification` | Flip `CONTROLLER_SUPPORTS_ENFORCE = true`, enable dataplane `enforce` gate (preserving `v0.8.0` legacy `audit` fallback and reporting `enforce_digest` from installed snapshot policy), `esr_model`/`esr_replay`/`dp_model`/real `v0.8.0` skew tests, Helm comment update, `ext_authz` TTL-only prune assertion, `perf-gate` |
 
 ## Baseline & rollout notes
 
@@ -64,10 +64,10 @@ Modeled after the [MIP-0004 Phase 1](./mip-0004-phase1-notes.md) and
     over server-authenticated `grpcTls` (only `ca.crt`, never private keys, is
     copied into Gateway namespaces; see
     [`grpc-tls-secret.yaml`](../deploy/helm/templates/grpc-tls-secret.yaml)).
-- **Keep `CONTROLLER_SUPPORTS_ENFORCE = false` until PR `2d`:**
+- **`CONTROLLER_SUPPORTS_ENFORCE` gate (flipped in PR `2d`):**
   - [`CONTROLLER_SUPPORTS_ENFORCE`](../crates/minkgw-controller/src/tls_policy.rs)
-    must remain `false` across PRs `2.0`–`2c` so the controller rejects
+    remained `false` across PRs `2.0`–`2c` so the controller rejected
     non-empty `enforce:` rules with `InvalidParameters` until dataplane
     enforcement (`2a`–`2c`), the dataplane `enforce` gate, and the full
     verification suite (`esr_model`, `esr_replay`, `dp_model`, real `v0.8.0`
-    skew tests, and `make perf-gate`) all land together in PR `2d`.
+    skew tests, and `make perf-gate`) all landed together in PR `2d`.

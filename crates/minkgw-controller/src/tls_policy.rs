@@ -25,10 +25,9 @@ pub const TLS_POLICY_DATA_KEY: &str = "tlsPolicy.yaml";
 /// policies across controller restarts and cold-standby failovers.
 pub const LKG_SECRET_NAME: &str = "minkgw-tls-policy-lkg";
 
-/// Phase-1 capability guard: until Phase 2 lands dataplane enforcement, the
-/// controller rejects non-empty `enforce:` rules with `InvalidParameters` so
-/// no class adopts an enforce rule set that running dataplanes cannot apply.
-pub const CONTROLLER_SUPPORTS_ENFORCE: bool = false;
+/// Phase-2 capability flag: dataplane enforcement is active, so the controller
+/// accepts valid `enforce:` rule sets and publishes them to dataplanes.
+pub const CONTROLLER_SUPPORTS_ENFORCE: bool = true;
 
 pub(crate) fn parse_controller_namespace(raw: Option<&str>) -> String {
     raw.map(str::trim)
@@ -1240,7 +1239,8 @@ audit:
             Err(TlsPolicyError::ParseError(_))
         ));
 
-        // Phase-1 live controller guard blocks `enforce` until Phase 2 lands.
+        // Explicit false support flag still rejects `enforce` (Phase-1 compatibility),
+        // while the live controller flag accepts valid `enforce` rule sets.
         let enforce_yaml = "enforce:\n  blockedKeyAlgorithms: [P-256]\n";
         assert!(matches!(
             validate_tls_policy_yaml_with_support(enforce_yaml, false),
@@ -1250,6 +1250,15 @@ audit:
             validate_tls_policy_yaml_with_support(enforce_yaml, true),
             Ok(ValidatedTlsPolicy::Active(_))
         ));
+        let ValidatedTlsPolicy::Active(enforce_policy) =
+            validate_tls_policy_yaml(enforce_yaml).unwrap()
+        else {
+            panic!("expected Active for enforce YAML when CONTROLLER_SUPPORTS_ENFORCE=true");
+        };
+        assert!(enforce_policy.enforce.is_some());
+        assert_eq!(enforce_policy.enforce_digest.len(), 16);
+        assert_ne!(enforce_policy.enforce_digest, "default");
+        assert_eq!(enforce_policy.audit_digest, "none");
     }
 
     #[test]

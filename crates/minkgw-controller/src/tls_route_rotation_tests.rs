@@ -628,3 +628,197 @@ async fn a_tls_route_listener_loses_its_certificate_while_another_listener_rotat
         }
     }
 }
+
+#[tokio::test]
+async fn enforce_policy_active_and_blocking_on_gateway_and_listener_set() {
+    let parse_policy = |yaml: &str| {
+        let crate::tls_policy::ValidatedTlsPolicy::Active(policy) =
+            crate::tls_policy::validate_tls_policy_yaml(yaml).expect("valid enforce policy")
+        else {
+            panic!("expected Active policy");
+        };
+        policy
+    };
+    let allow_p256_tls13 =
+        parse_policy("enforce:\n  minTlsVersion: \"1.3\"\n  blockedKeyAlgorithms: [P-521]\n");
+    let block_p256 = parse_policy("enforce:\n  blockedKeyAlgorithms: [RSA, P-256]\n");
+
+    let healthy = || status("True", "True", "ResolvedRefs", "True");
+    let pending = || status("True", "True", "ResolvedRefs", "False");
+    let blocked = || status("True", "False", "InvalidCertificateRef", "False");
+
+    for (owner, a_first) in [
+        (Owner::Gateway, true),
+        (Owner::Gateway, false),
+        (Owner::ListenerSet, false),
+    ] {
+        let (original, _) = (b_pair(), b_pair());
+        let mut controller = Controller::new(owner, a_first, &original);
+
+        // 1. Default -> Active(enforce allowing RSA + P-256, requiring TLS 1.3).
+        //    Listeners stay Programmed=False until the pod ACKs the enforce digest.
+        controller.store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Active {
+                    policy: (*allow_p256_tls13).clone(),
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "tls-policy".into(),
+                    cm_rv: "1".into(),
+                },
+                ..Default::default()
+            },
+        );
+        let statuses = controller.reconcile();
+        let a_pre_ack = match owner {
+            Owner::Gateway => pending(),
+            Owner::ListenerSet => healthy(),
+        };
+        for (name, expected) in [("a", a_pre_ack), ("b", pending()), ("plain", pending())] {
+            let (accepted, resolved, reason, programmed) = statuses[name].clone();
+            assert_eq!(
+                [accepted, resolved, reason, programmed],
+                expected,
+                "{owner:?} active allow before ACK: listener {name}"
+            );
+        }
+        let slice = controller.publish();
+        assert_eq!(slice.gateway_tls_crypto_policies.len(), 1);
+        assert_eq!(
+            slice.gateway_tls_crypto_policies[0].enforce_policy_digest,
+            allow_p256_tls13.enforce_digest
+        );
+        let mut pod = Pod::start(&format!("enforce-{owner:?}-{a_first}")).await;
+        let applied = pod
+            .receive(&slice, &format!("{owner:?} active allow"))
+            .await;
+        assert_eq!(
+            applied.report.applied_enforce_digest,
+            allow_p256_tls13.enforce_digest
+        );
+        assert_eq!(
+            applied.report.applied_audit_digest,
+            minkgw_types::DIGEST_NONE
+        );
+        assert_installed(
+            &applied,
+            owner,
+            true,
+            &original.0,
+            "10.0.0.1",
+            "active allow",
+        );
+        assert!(controller.store.record_applied_with_digests(
+            &applied.report.node_id,
+            infra("gw"),
+            applied.report.fingerprint,
+            applied.report.applied_enforce_digest.clone(),
+            applied.report.applied_audit_digest.clone(),
+        ));
+        assert!(controller.store.is_programmed_for(&infra("gw")));
+        assert_statuses(
+            &controller.reconcile(),
+            healthy(),
+            &format!("{owner:?} active allow after ACK"),
+        );
+
+        // 2. Active(enforce blocking RSA + P-256): both A (TLS Terminate) and B (HTTPS)
+        //    become ResolvedRefs=False and carry blocked-certificate tombstones.
+        controller.store.gateway_classes.insert(
+            "minkgw".into(),
+            GatewayClassState {
+                accepted: true,
+                policy_state: crate::store::GatewayClassPolicyState::Active {
+                    policy: (*block_p256).clone(),
+                    cm_namespace: "minkgw".into(),
+                    cm_name: "tls-policy".into(),
+                    cm_rv: "2".into(),
+                },
+                ..Default::default()
+            },
+        );
+        let statuses = controller.reconcile();
+        for (name, expected) in [("a", blocked()), ("b", blocked()), ("plain", healthy())] {
+            let (accepted, resolved, reason, programmed) = statuses[name].clone();
+            assert_eq!(
+                [accepted, resolved, reason, programmed],
+                expected,
+                "{owner:?} active block before publish: listener {name}"
+            );
+        }
+        let blocked_slice = controller.publish();
+        let after_publish = controller.reconcile();
+        for (name, expected) in [("a", blocked()), ("b", blocked()), ("plain", healthy())] {
+            let (accepted, resolved, reason, programmed) = after_publish[name].clone();
+            assert_eq!(
+                [accepted, resolved, reason, programmed],
+                expected,
+                "{owner:?} active block before ACK (grace window): listener {name}"
+            );
+        }
+        let on_a = blocked_slice
+            .listeners
+            .iter()
+            .find(|l| l.port == u32::from(A_PORT))
+            .expect("listener A");
+        let on_b = blocked_slice
+            .listeners
+            .iter()
+            .find(|l| l.port == u32::from(B_PORT))
+            .expect("listener B");
+        assert!(on_a.tls_cert_blocked, "{owner:?}: TLS listener A blocked");
+        assert!(on_b.tls_cert_blocked, "{owner:?}: HTTPS listener B blocked");
+        assert!(
+            blocked_slice.tls_passthrough_routes[0].tls_cert_blocked,
+            "{owner:?}: TLSRoute Terminate blocked"
+        );
+        let applied_blocked = pod
+            .receive(&blocked_slice, &format!("{owner:?} active block"))
+            .await;
+        assert_eq!(
+            applied_blocked.report.applied_enforce_digest,
+            block_p256.enforce_digest
+        );
+        assert_eq!(
+            applied_blocked.report.applied_audit_digest,
+            minkgw_types::DIGEST_NONE
+        );
+        assert!(
+            matches!(
+                sni_mux_decision_for_port(&applied_blocked.l4, Some(A_HOST), A_PORT),
+                MuxDecision::Reject
+            ),
+            "{owner:?}: listener A must fail closed on blocked cert"
+        );
+        assert!(controller.store.record_applied_with_digests(
+            &applied_blocked.report.node_id,
+            infra("gw"),
+            applied_blocked.report.fingerprint,
+            applied_blocked.report.applied_enforce_digest.clone(),
+            applied_blocked.report.applied_audit_digest.clone(),
+        ));
+        let recorded = controller
+            .store
+            .data_plane_applied
+            .get(&format!("infra/{}", applied_blocked.report.node_id))
+            .or_else(|| {
+                controller
+                    .store
+                    .data_plane_applied
+                    .get(&applied_blocked.report.node_id)
+            })
+            .expect("recorded applied state for blocking slice");
+        assert_eq!(recorded.fingerprint, blocked_slice.fingerprint);
+        assert_eq!(recorded.enforce_digest, block_p256.enforce_digest);
+        let after_block_ack = controller.reconcile();
+        for (name, expected) in [("a", blocked()), ("b", blocked()), ("plain", healthy())] {
+            let (accepted, resolved, reason, programmed) = after_block_ack[name].clone();
+            assert_eq!(
+                [accepted, resolved, reason, programmed],
+                expected,
+                "{owner:?} active block after ACK: listener {name}"
+            );
+        }
+    }
+}

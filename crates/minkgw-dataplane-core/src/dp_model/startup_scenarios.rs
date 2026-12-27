@@ -12,12 +12,16 @@ use super::startup::{
 use super::verdict::Failure;
 use super::world::Effects;
 
-use Config::{Audit, Enforce, Http, Https, Legacy, OtherMajor, Sentinel, UnsupportedAuth};
+use Config::{
+    Audit, Enforce, Http, Https, InvalidPolicy, Legacy, OtherMajor, Sentinel, UnsupportedAuth,
+};
 use ReceiverEvent::{Exited, Installed, Reported, Requested, Started};
 use StartupStep::{Accept, Advance, Answer, Poll, Receive, ReceiverDies, Refuse, Timer};
 
 const HTTP: u64 = 0xf0;
 const HTTPS: u64 = 0xf1;
+const ENFORCE: u64 = 0xf3;
+const AUDIT: u64 = 0xf4;
 
 const REPLY: StartupStep = Answer { ok: true };
 
@@ -58,7 +62,7 @@ fn cold_start() -> Startup {
 fn rollback() -> Startup {
     Startup {
         name: "rollback",
-        configs: vec![Http, UnsupportedAuth, Enforce],
+        configs: vec![Http, UnsupportedAuth, InvalidPolicy],
         setup: warm(Http),
         budget: StartupBudget {
             deliver: 3,
@@ -264,7 +268,7 @@ fn rollback_after_a_withheld_report_applies_the_old_config_again() {
         },
         ..rollback()
     };
-    for (config, meanwhile) in [(UnsupportedAuth, UnsupportedAuth), (Enforce, Http)] {
+    for (config, meanwhile) in [(UnsupportedAuth, UnsupportedAuth), (InvalidPolicy, Http)] {
         // The second delivery of B installs nothing.
         let away = [deliver(config), deliver(config)];
         let round = [&away[..], &[end(End::Clean), Accept, deliver(Http), REPLY]].concat();
@@ -405,7 +409,7 @@ fn deliberate_faults_are_reported_with_their_trace() {
             Mutation::KeepIdentityOnRefusal,
             rollback(),
             Failure::UnsafeStep,
-            vec![deliver(Enforce)],
+            vec![deliver(InvalidPolicy)],
             "live identity: expected (0, 0), observed (240, 2)",
         ),
         (
@@ -548,6 +552,63 @@ fn equal_startup_keys_have_equal_futures() {
     assert_equal_futures(&lost_controller(), 5);
 }
 
+/// Exercise all three Phase-2 TLS crypto policy outcomes (supported Enforce,
+/// UnsupportedAuditOnly Audit carrying Enforce+Audit, and refused
+/// InvalidPolicy) on cold and warm pods, including reconnect digest claims.
+#[test]
+fn policy_outcomes_match_model_and_report_digests() {
+    let scenario = Startup {
+        name: "policy outcomes",
+        configs: vec![Http, Enforce, Audit, InvalidPolicy],
+        setup: warm(Http),
+        budget: StartupBudget {
+            deliver: 2,
+            disconnect: 1,
+            ..Default::default()
+        },
+        polls: vec![1_000, 60_100],
+        ..cold_start()
+    };
+    assert_recovers(&scenario);
+
+    let (observed, key) = run(
+        &Startup {
+            budget: StartupBudget {
+                deliver: 3,
+                disconnect: 3,
+                ..Default::default()
+            },
+            ..scenario
+        },
+        &[
+            deliver(Enforce),
+            REPLY,
+            end(End::Clean),
+            Accept,
+            deliver(InvalidPolicy),
+            end(End::Clean),
+            Accept,
+            deliver(Audit),
+            REPLY,
+            end(End::Clean),
+            Accept,
+        ],
+    );
+    assert!(key.ready);
+    assert_eq!(
+        observed,
+        vec![
+            Installed(Enforce),
+            Reported(ENFORCE),
+            Requested(ENFORCE),
+            Requested(0),
+            Installed(Audit),
+            Reported(AUDIT),
+            Requested(AUDIT),
+        ]
+    );
+}
+
 /// Every config, with more deliveries than the fast tier.
 #[test]
 #[ignore = "deep tier: run with cargo test --release -- --ignored"]
@@ -564,6 +625,7 @@ fn deep_every_config_on_cold_and_warm_pods() {
                 Legacy,
                 Sentinel,
                 OtherMajor,
+                InvalidPolicy,
             ],
             setup,
             budget: StartupBudget {

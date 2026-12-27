@@ -1476,6 +1476,66 @@ mod tests {
             "{errs:?}"
         );
 
+        // Enforce policy rules: matching passes, differing enforce fails naming
+        // policy.enforce and policy.enforce_digest without leaking secret JSON.
+        let make_enforce_lkg = |blocked: &[&str]| -> Value {
+            let enforce = CanonicalRuleSet {
+                min_tls_version: minkgw_types::TLS1_3.to_string(),
+                blocked_key_algorithms: blocked.iter().map(|s| (*s).to_string()).collect(),
+                min_rsa_bits: 0,
+                kx_groups: Vec::new(),
+                signature_algorithms: Vec::new(),
+                cipher_suites: Vec::new(),
+                exempt_frontend: false,
+                exempt_backend: false,
+            };
+            let policy = CanonicalTlsPolicy::from_rule_sets(Some(enforce), None).expect("policy");
+            let rec = LkgPolicyRecord {
+                version: LkgPolicyRecord::CURRENT_VERSION,
+                gateway_class: "minkgw".into(),
+                cm_namespace: "minkgw".into(),
+                cm_name: "policy-a".into(),
+                cm_rv: "12".into(),
+                policy,
+            };
+            let raw_json = serde_json::to_vec(&rec).expect("serialize lkg");
+            let b64 = serde_json::to_value(k8s_openapi::ByteString(raw_json)).expect("b64");
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": LKG_SECRET_NAME, "namespace": "minkgw"},
+                "data": {"minkgw": b64}
+            })
+        };
+        let enf_p256 = BTreeMap::from([(
+            ("secrets".into(), "minkgw".into(), LKG_SECRET_NAME.into()),
+            make_enforce_lkg(&["P-256"]),
+        )]);
+        let enf_rsa = BTreeMap::from([(
+            ("secrets".into(), "minkgw".into(), LKG_SECRET_NAME.into()),
+            make_enforce_lkg(&["RSA"]),
+        )]);
+        let obs_enf_p256 = extract_observable_scoped(&store, &enf_p256, &tracked, "minkgw", &[]);
+        let obs_enf_rsa = extract_observable_scoped(&store, &enf_rsa, &tracked, "minkgw", &[]);
+        assert!(compare_observables(&obs_enf_p256, &obs_enf_p256).is_ok());
+        let enf_errs = compare_observables(&obs_enf_p256, &obs_enf_rsa).unwrap_err();
+        assert!(
+            enf_errs
+                .iter()
+                .any(|e| e.contains("lkg_secret[minkgw].policy.enforce_digest")),
+            "{enf_errs:?}"
+        );
+        assert!(
+            enf_errs
+                .iter()
+                .any(|e| e.contains("lkg_secret[minkgw].policy.enforce")),
+            "{enf_errs:?}"
+        );
+        assert!(
+            enf_errs.iter().all(|e| !e.contains("P-256")),
+            "must not leak secret payload values: {enf_errs:?}"
+        );
+
         // Missing persisted Secret fails on presence mismatch.
         let errs = compare_observables(&obs_m, &obs_missing).unwrap_err();
         assert!(

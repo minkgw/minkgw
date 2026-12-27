@@ -2956,6 +2956,19 @@ mod tests {
                 },
             );
         }
+        // Also add one fresh TLS channel tagged with a third policy key to prove
+        // pruning is strictly TTL-only (reintroducing a policy predicate would drop it).
+        let key_c = 333u64;
+        let fresh_other_policy_key = ("10.0.3.1:50051".parse().unwrap(), key_c);
+        client.channels.insert(
+            fresh_other_policy_key,
+            CachedChannel {
+                channel: Endpoint::from_static("http://auth").connect_lazy(),
+                last_used: now,
+                is_tls: true,
+                policy_key: key_c,
+            },
+        );
         // Add one expired channel to prove pruning actually runs.
         let expired_key = ("10.0.2.1:50051".parse().unwrap(), key_b);
         client.channels.insert(
@@ -2967,7 +2980,7 @@ mod tests {
                 policy_key: key_b,
             },
         );
-        assert_eq!(client.channels.len(), count + 1);
+        assert_eq!(client.channels.len(), count + 2);
 
         // Bind and immediately drop a local listener so the miss fails fast
         // without blocking after running the prune.
@@ -2983,10 +2996,14 @@ mod tests {
             !client.channels.contains_key(&expired_key),
             "expired channel must be pruned"
         );
+        assert!(
+            client.channels.contains_key(&fresh_other_policy_key),
+            "fresh policy-C TLS channel must survive a TTL-only prune"
+        );
         assert_eq!(
             client.channels.len(),
-            count,
-            "all {count} fresh policy-B channels must survive a stale policy-A cache miss"
+            count + 1,
+            "all {count} fresh policy-B channels plus the fresh policy-C channel must survive a stale policy-A cache miss"
         );
     }
 }

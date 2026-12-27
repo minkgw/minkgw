@@ -65,9 +65,10 @@ pub(super) enum Config {
     Https,
     /// External auth this build does not support, on TCP 8001.
     UnsupportedAuth,
-    /// A policy this build cannot enforce, on TCP 8002.
+    /// A valid enforce policy this build applies, on TCP 8002.
     Enforce,
-    /// A policy this build cannot audit, on UDP 8003.
+    /// A valid enforce + audit policy whose audit rules this build cannot
+    /// inspect yet, on UDP 8003.
     Audit,
     /// From a controller without fingerprints, on TCP 8004.
     Legacy,
@@ -75,6 +76,8 @@ pub(super) enum Config {
     Sentinel,
     /// Another schema major, on TCP 8006.
     OtherMajor,
+    /// An invalid TLS crypto policy this build refuses, on TCP 8007.
+    InvalidPolicy,
 }
 
 impl Config {
@@ -84,7 +87,7 @@ impl Config {
             Self::Https => 1,
             Self::Http | Self::UnsupportedAuth => 2,
             Self::Legacy => 3,
-            Self::Enforce | Self::Audit | Self::OtherMajor => 4,
+            Self::Enforce | Self::Audit | Self::OtherMajor | Self::InvalidPolicy => 4,
         }
     }
 
@@ -105,6 +108,7 @@ impl Config {
             Self::Legacy => (Tcp, 8004),
             Self::Sentinel => (Tcp, 8005),
             Self::OtherMajor => (Tcp, 8006),
+            Self::InvalidPolicy => (Tcp, 8007),
         }]
         .into()
     }
@@ -119,6 +123,13 @@ impl Config {
     /// The host of the config's only route, by which a snapshot is recognized.
     fn host(self) -> String {
         format!("{self:?}.test").to_lowercase()
+    }
+
+    fn enforce_digest(self) -> &'static str {
+        match self {
+            Self::Enforce | Self::Audit => "deadbeef12345678",
+            _ => DIGEST_DEFAULT,
+        }
     }
 
     fn audit_digest(self) -> &'static str {
@@ -152,9 +163,23 @@ impl Config {
             Self::Audit => vec![GatewayTlsCryptoPolicy {
                 gateway_namespace: "ns".into(),
                 gateway_name: "gw".into(),
-                audit: Some(rules()),
-                enforce_policy_digest: minkgw_types::DIGEST_DEFAULT.into(),
+                enforce: Some(rules()),
+                audit: Some(TlsCryptoRuleSet {
+                    min_tls_version: minkgw_types::TLS1_3.into(),
+                    ..Default::default()
+                }),
+                enforce_policy_digest: "deadbeef12345678".into(),
                 audit_policy_digest: "0123456789abcdef".into(),
+            }],
+            Self::InvalidPolicy => vec![GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce: Some(TlsCryptoRuleSet {
+                    min_tls_version: "TLS0_9".into(),
+                    ..Default::default()
+                }),
+                enforce_policy_digest: "bad0000000000000".into(),
+                audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
                 ..Default::default()
             }],
             _ => Vec::new(),
@@ -454,7 +479,7 @@ impl ConfigStream for Link {
 
 /// The fixture's HTTPS ports that have a TLS configuration.
 fn https_ports(state: &ProxyState) -> BTreeSet<u16> {
-    let ports = [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8443].into_iter();
+    let ports = [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007, 8443].into_iter();
     ports
         .filter(|&port| state.frontend_tls.config_for_port(port).is_some())
         .collect()
@@ -468,7 +493,7 @@ fn claim(config: Config) -> Claim {
     (
         config.fingerprint(),
         config.version(),
-        DIGEST_DEFAULT.into(),
+        config.enforce_digest().into(),
         config.audit_digest().into(),
     )
 }
@@ -631,10 +656,10 @@ impl Spec {
             return;
         }
         let tls_changes = config.https_ports() != self.https_ports();
-        if config == Config::Enforce || (install_fails && tls_changes) {
+        if config == Config::InvalidPolicy || (install_fails && tls_changes) {
             self.live = (0, 0);
             self.withdraw();
-            if self.configured && config == Config::Enforce {
+            if self.configured && config == Config::InvalidPolicy {
                 self.last_config_time = unix;
             }
             return;
@@ -1089,6 +1114,7 @@ impl StartupHarness {
             Config::Legacy,
             Config::Sentinel,
             Config::OtherMajor,
+            Config::InvalidPolicy,
         ]
         .into_iter()
         .find(|config| {

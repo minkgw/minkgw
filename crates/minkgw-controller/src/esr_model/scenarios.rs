@@ -5242,3 +5242,198 @@ fn split_gateway_transition_time_check_tracks_stage_timestamps_across_unrelated_
     .expect_err("expected listener timestamp older than prepared_ts to fail Property 4");
     assert!(err.contains("Listener"), "unexpected error: {err}");
 }
+
+#[test]
+fn converges_policy_gateway_class_enforce_transitions_and_lkg_cas() {
+    use super::world::{gc_key, lkg_secret_key, policy_cm_key, policy_gateway_class_object};
+    use crate::reconcilers::gateway_class::release_foreign;
+    use crate::tls_policy::{LKG_SECRET_NAME, LkgPolicyRecord, TLS_POLICY_DATA_KEY};
+    use std::collections::HashSet;
+
+    let h = Harness::new();
+    let lkg_ns = crate::tls_policy::controller_namespace();
+    let gc_short = (String::new(), "minkgw".to_string());
+    let gw_short = ("infra".to_string(), "gw".to_string());
+    let cm_key = policy_cm_key(&lkg_ns);
+    let cm_short = (cm_key.1.clone(), cm_key.2.clone());
+    let lkg_key = lkg_secret_key(&lkg_ns);
+    let gw_store_key = NamespacedName {
+        namespace: "infra".into(),
+        name: "gw".into(),
+    };
+    let secret_key = ("secrets".into(), "infra".into(), "gw-tls".into());
+
+    // Self-signed ECDSA P-256 cert on an HTTPS listener.
+    let pair = rcgen::generate_simple_self_signed(vec!["enforce.example.com".into()]).unwrap();
+    let cert_pem = pair.cert.pem();
+    let key_pem = pair.signing_key.serialize_pem();
+    let https_gw = json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "Gateway",
+        "metadata": { "name": "gw", "namespace": "infra", "generation": 1 },
+        "spec": {
+            "gatewayClassName": "minkgw",
+            "listeners": [{
+                "name": "https",
+                "port": 443,
+                "protocol": "HTTPS",
+                "hostname": "enforce.example.com",
+                "tls": { "mode": "Terminate", "certificateRefs": [{ "name": "gw-tls" }] }
+            }]
+        }
+    });
+    let tls_secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": { "name": "gw-tls", "namespace": "infra" },
+        "stringData": { "tls.crt": cert_pem, "tls.key": key_pem }
+    });
+    let make_cm = |yaml: &str, rv: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "tls-policy", "namespace": lkg_ns, "resourceVersion": rv },
+            "data": { TLS_POLICY_DATA_KEY: yaml }
+        })
+    };
+    let read_lkg = |sim: &Sim| -> Option<LkgPolicyRecord> {
+        let obj = sim.cluster.objects.get(&lkg_key)?;
+        let b64 = obj.get("data")?.get("minkgw")?.as_str()?;
+        let bytes: k8s_openapi::ByteString =
+            serde_json::from_value(json!(b64)).expect("decode LKG ByteString");
+        let raw = String::from_utf8(bytes.0).expect("utf8 LKG json");
+        Some(crate::tls_policy::parse_lkg_record(&raw, "minkgw").expect("parse LKG record"))
+    };
+    let drain_and_reconcile = |sim: &mut Sim| {
+        while sim.enabled().contains(&Step::Bus(Kind::GatewayClass)) {
+            sim.apply(&Step::Bus(Kind::GatewayClass), &h);
+        }
+        sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+        while sim.enabled().contains(&Step::Bus(Kind::Gateway)) {
+            sim.apply(&Step::Bus(Kind::Gateway), &h);
+        }
+        sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    };
+    let gw_resolved_refs = |sim: &Sim| -> (String, String, String) {
+        let conds = sim.cluster.objects[&gw_key()]["status"]["listeners"][0]["conditions"]
+            .as_array()
+            .expect("listener conditions");
+        let c = conds
+            .iter()
+            .find(|c| c["type"] == "ResolvedRefs")
+            .expect("ResolvedRefs");
+        (
+            c["status"].as_str().unwrap().to_string(),
+            c["reason"].as_str().unwrap().to_string(),
+            c["lastTransitionTime"].as_str().unwrap().to_string(),
+        )
+    };
+
+    // 1. Default (empty policy YAML): Accepted=True, no LKG entry, ResolvedRefs=True.
+    let mut cluster = Cluster::default();
+    cluster.put(gc_key(), policy_gateway_class_object(&lkg_ns));
+    cluster.put(gw_key(), https_gw);
+    cluster.put(secret_key, tls_secret);
+    cluster.put(cm_key.clone(), make_cm("", "1"));
+    let mut sim = Sim::starting_in(
+        Arc::new(World::policy_gateway_class()),
+        &cluster.objects,
+        0,
+        true,
+    );
+    sim.apply(&Step::Watch(Kind::Secret), &h);
+    sim.apply(&Step::Watch(Kind::GatewayClass), &h);
+    sim.apply(&Step::Watch(Kind::Gateway), &h);
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(
+        &Step::Reconcile(Kind::Secret, ("infra".into(), "gw-tls".into())),
+        &h,
+    );
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short.clone()), &h);
+    drain_and_reconcile(&mut sim);
+    assert!(matches!(
+        sim.store
+            .gateway_classes
+            .get("minkgw")
+            .unwrap()
+            .policy_state,
+        crate::store::GatewayClassPolicyState::Default
+    ));
+    assert!(read_lkg(&sim).is_none());
+    let (s, r, _) = gw_resolved_refs(&sim);
+    assert_eq!((s.as_str(), r.as_str()), ("True", "ResolvedRefs"));
+
+    // 2. Default -> Active(enforce blocking P-256): LKG persisted, ResolvedRefs=False.
+    sim.cluster.put(
+        cm_key.clone(),
+        make_cm("enforce:\n  blockedKeyAlgorithms: [P-256]\n", "2"),
+    );
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short.clone()), &h);
+    drain_and_reconcile(&mut sim);
+    let rec_active = read_lkg(&sim).expect("LKG Secret persisted for Active(enforce)");
+    assert!(rec_active.policy.enforce.is_some());
+    let enforce_digest = rec_active.policy.enforce_digest.clone();
+    assert_eq!(enforce_digest.len(), 16);
+    assert_eq!(
+        sim.cluster.objects[&lkg_key]["metadata"]["name"],
+        json!(LKG_SECRET_NAME)
+    );
+    let (s, r, blocked_ts) = gw_resolved_refs(&sim);
+    assert_eq!((s.as_str(), r.as_str()), ("False", "InvalidCertificateRef"));
+
+    // Re-reconciling unchanged enforce policy keeps lastTransitionTime quiet.
+    sim.apply(&Step::Reconcile(Kind::GatewayClass, gc_short.clone()), &h);
+    sim.apply(&Step::Reconcile(Kind::Gateway, gw_short.clone()), &h);
+    let (_, _, blocked_ts_after) = gw_resolved_refs(&sim);
+    assert_eq!(blocked_ts, blocked_ts_after);
+
+    // commit_compiled_withheld + release_foreign invariants on the active enforce store.
+    sim.store
+        .commit_compiled_withheld(&HashSet::from([gw_store_key.clone()]));
+    assert!(sim.store.withheld_gateways.contains_key(&gw_store_key));
+    sim.store.commit_compiled_withheld(&HashSet::new());
+    assert!(!sim.store.withheld_gateways.contains_key(&gw_store_key));
+    let foreign_fork = sim.fork();
+    assert!(release_foreign(&foreign_fork.store, "minkgw"));
+    assert!(foreign_fork.store.gateway_classes.get("minkgw").is_none());
+    assert!(!release_foreign(&foreign_fork.store, "minkgw"));
+
+    // 3. Active(enforce) -> Retained(enforce) on invalid YAML edit.
+    sim.cluster
+        .put(cm_key.clone(), make_cm("not: [valid: yaml", "3"));
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short.clone()), &h);
+    drain_and_reconcile(&mut sim);
+    let gc_conds = sim.cluster.objects[&gc_key()]["status"]["conditions"]
+        .as_array()
+        .unwrap();
+    assert!(
+        gc_conds.iter().any(|c| c["type"] == "Accepted"
+            && c["status"] == "False"
+            && c["reason"] == "InvalidParameters"),
+        "expected Accepted=False InvalidParameters on invalid policy edit: {gc_conds:?}"
+    );
+    let rec_retained = read_lkg(&sim).expect("LKG retained on invalid edit");
+    assert_eq!(rec_retained.policy.enforce_digest, enforce_digest);
+    let (s, r, retained_ts) = gw_resolved_refs(&sim);
+    assert_eq!((s.as_str(), r.as_str()), ("False", "InvalidCertificateRef"));
+    assert_eq!(blocked_ts, retained_ts);
+
+    // 4. Retained(enforce) -> Default (empty YAML): LKG cleared, Gateway recovers.
+    sim.cluster.put(cm_key, make_cm("", "4"));
+    sim.apply(&Step::Watch(Kind::ConfigMap), &h);
+    sim.apply(&Step::Reconcile(Kind::ConfigMap, cm_short), &h);
+    drain_and_reconcile(&mut sim);
+    assert!(matches!(
+        sim.store
+            .gateway_classes
+            .get("minkgw")
+            .unwrap()
+            .policy_state,
+        crate::store::GatewayClassPolicyState::Default
+    ));
+    assert!(read_lkg(&sim).is_none());
+    let (s, r, _) = gw_resolved_refs(&sim);
+    assert_eq!((s.as_str(), r.as_str()), ("True", "ResolvedRefs"));
+}
