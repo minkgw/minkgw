@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A deleted Service stays deleted for a controller that starts later, also if an EndpointSlice without an owner outlives it. The new controller took such a slice for the Service: routes went from `BackendNotFound` back to `ResolvedRefs=True`, and requests could go to the slice's endpoints. Endpoints are now used only once their Service has been seen ([#130](https://github.com/minkgw/minkgw/issues/130)).
+- A `GRPCRoute` whose backend Service does not exist reports `ResolvedRefs=False` with reason `BackendNotFound`, like the other route kinds. It reported `ResolvedRefs=True`.
+
 ## [0.8.2] - 2026-12-27
 
 > **Upgrade notes:** a bug-fix release without security fixes. The config stream schema is unchanged from `0.8.0`. Update both images, because one fix is in the dataplane and the others are in the controller and the chart. If your values set `controller.controllerName` to something other than `github.com/minkgw/minkgw`, remove it: the upgrade now fails, where before no Gateway worked. From `0.8.0` or earlier, also follow the upgrade notes of `0.8.1` and of the releases before it.

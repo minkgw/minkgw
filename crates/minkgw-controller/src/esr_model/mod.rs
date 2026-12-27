@@ -48,6 +48,7 @@ pub(crate) mod mutations {
         static NAMED_TARGET_PORT_IS_THE_SERVICE_PORT: Cell<bool> = const { Cell::new(false) };
         static ONE_SLICE_PER_PORT_NAME: Cell<bool> = const { Cell::new(false) };
         static PORT_NAMES_CHANGE_SILENTLY: Cell<bool> = const { Cell::new(false) };
+        static SLICES_STAND_FOR_THEIR_SERVICE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -234,6 +235,16 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_port_names_change_silently() -> MutationGuard {
         set(&PORT_NAMES_CHANGE_SILENTLY)
+    }
+
+    /// A Service that the controller has not seen gets the endpoints of its
+    /// slices, as up to `0.8.2`.
+    pub(crate) fn slices_stand_for_their_service() -> bool {
+        SLICES_STAND_FOR_THEIR_SERVICE.with(Cell::get)
+    }
+
+    pub(crate) fn with_slices_stand_for_their_service() -> MutationGuard {
+        set(&SLICES_STAND_FOR_THEIR_SERVICE)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

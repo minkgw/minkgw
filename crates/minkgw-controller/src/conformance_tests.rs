@@ -7504,6 +7504,12 @@ mod tests {
         let store = empty_store();
         let ns = "gateway-conformance-infra";
         setup_grpc_gateway_no_hostname(&store, ns, "same-namespace");
+        let service = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": ns, "name": "grpc-infra-backend-v1", "uid": "svc-uid"},
+            "spec": {"ports": [{"port": 8080}]}
+        }))
+        .unwrap();
+        crate::reconcilers::service::reconcile_service_inner(&service, &store).unwrap();
         let svc = "gateway_api_conformance.echo_basic.grpcecho.GrpcEcho";
 
         // Case 1: equal-weight core Service + unsupported API group Service
@@ -8577,6 +8583,34 @@ mod tests {
             apply_slice(&store, "app-1", slice_ports, "10.0.0.1", true);
             assert_eq!(dialled(&store, 8080), ["10.0.0.1:3000"], "{names:?}");
             assert_eq!(dialled(&store, 5000), ["10.0.0.1:5000"], "{names:?}");
+        }
+    }
+
+    /// A manual EndpointSlice outlives its Service (#130). A controller that
+    /// starts then must not take the slice for the Service, as one that saw the
+    /// deletion does not.
+    #[test]
+    fn test_e2e_slice_of_a_deleted_service_is_not_the_service_after_a_restart() {
+        use serde_json::json;
+        let service_ports = json!([{"name": "http", "port": 80}]);
+        let slice_ports = json!([{"name": "http", "port": 80}]);
+
+        let running = store_routing_to_app(&[80]);
+        apply_service(&running, service_ports.clone());
+        apply_slice(&running, "app-1", slice_ports.clone(), "10.0.0.1", true);
+        assert!(running.service_exists("apps", "app"));
+        crate::reconcilers::service::forget(&running, "apps", "app");
+
+        let restarted = store_routing_to_app(&[80]);
+        apply_slice(&restarted, "app-1", slice_ports, "10.0.0.1", true);
+
+        for store in [&running, &restarted] {
+            assert!(!store.service_exists("apps", "app"));
+            assert!(dialled(store, 80).is_empty());
+            // The slice serves as soon as the Service is back.
+            apply_service(store, service_ports.clone());
+            assert!(store.service_exists("apps", "app"));
+            assert_eq!(dialled(store, 80), ["10.0.0.1:80"]);
         }
     }
 }
