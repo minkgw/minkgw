@@ -24,10 +24,13 @@ controller:
       memory: 256Mi
     limits:
       memory: 512Mi
+  # Port of the controller Service; the container always listens on 50051.
   grpcPort: 50051
   logLevel: info
+  # Name of the GatewayClass that the chart creates. The controller serves every
+  # GatewayClass with controllerName github.com/minkgw/minkgw, so install minkgw
+  # only once per cluster.
   gatewayClassName: minkgw
-  controllerName: "github.com/minkgw/minkgw"
   # Optional GatewayClass.spec.parametersRef pointing at a core ConfigMap
   # containing a tlsPolicy.yaml key (MIP-0002). Empty/disabled by default so
   # default and conformance installs render identically. When tlsPolicy.enabled
