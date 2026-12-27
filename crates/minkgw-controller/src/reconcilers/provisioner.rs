@@ -24,9 +24,9 @@ use k8s_openapi::api::autoscaling::v2::{
     MetricTarget, ResourceMetricSource,
 };
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, EnvVar, HTTPGetAction, Lifecycle, LifecycleHandler,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
-    ResourceRequirements, Secret, SecretVolumeSource, SecurityContext, Service,
+    Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, HTTPGetAction, Lifecycle,
+    LifecycleHandler, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
+    ResourceRequirements, Secret, SecretKeySelector, SecretVolumeSource, SecurityContext, Service,
     ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction, Toleration,
     TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
 };
@@ -123,6 +123,14 @@ pub struct DataplaneTemplate {
     pub backend_connect_timeout_seconds: u64,
     /// Seconds without traffic after which the dataplane closes a WebSocket (`0` = never).
     pub websocket_idle_timeout_seconds: u64,
+    /// Seconds without traffic after which the dataplane closes a TCPRoute or TLSRoute session.
+    pub l4_idle_timeout_seconds: u64,
+    /// Seconds without traffic after which the dataplane forgets a UDPRoute client.
+    pub udp_idle_timeout_seconds: u64,
+    /// Milliseconds the dataplane gives an `ExternalAuth` server.
+    pub external_auth_timeout_ms: u64,
+    /// Bytes of the largest request body that the dataplane forwards (`0` = unlimited).
+    pub max_request_body_bytes: u64,
     /// Whether to provision/keep a per-Gateway `PodDisruptionBudget`.
     pub pdb_enabled: bool,
     /// `maxUnavailable` used by the PDB when `replicas >= 2` (integer >= 1 or percentage).
@@ -388,7 +396,13 @@ pub struct TracingTemplate {
     pub sampler: Option<String>,
     /// `OTEL_TRACES_SAMPLER_ARG`, the ratio for the `traceidratio` samplers.
     pub sampler_arg: Option<String>,
+    /// Secret in the Gateway's namespace whose key `headers` holds
+    /// `OTEL_EXPORTER_OTLP_HEADERS`, for a collector that needs an API key.
+    pub headers_secret: Option<String>,
 }
+
+/// The key of [`TracingTemplate::headers_secret`].
+const OTLP_HEADERS_KEY: &str = "headers";
 
 impl DataplaneTemplate {
     /// Read the template from `MINKGW_DATAPLANE_*` / `MINKGW_*` environment
@@ -437,6 +451,7 @@ impl DataplaneTemplate {
                 endpoint,
                 sampler: var("MINKGW_DATAPLANE_TRACES_SAMPLER"),
                 sampler_arg: var("MINKGW_DATAPLANE_TRACES_SAMPLER_ARG"),
+                headers_secret: var("MINKGW_DATAPLANE_OTLP_HEADERS_SECRET"),
             }),
             service_account: var("MINKGW_DATAPLANE_SERVICE_ACCOUNT"),
             cpu_request: var("MINKGW_DATAPLANE_CPU_REQUEST").unwrap_or_else(|| "250m".into()),
@@ -475,6 +490,26 @@ impl DataplaneTemplate {
                     .ok()
                     .as_deref(),
                 3600,
+            ),
+            l4_idle_timeout_seconds: parse_u64_with_default(
+                "MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS",
+                var("MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS").as_deref(),
+                3600,
+            ),
+            udp_idle_timeout_seconds: parse_u64_with_default(
+                "MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS",
+                var("MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS").as_deref(),
+                60,
+            ),
+            external_auth_timeout_ms: parse_u64_with_default(
+                "MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS",
+                var("MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS").as_deref(),
+                5000,
+            ),
+            max_request_body_bytes: parse_u64_with_default(
+                "MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES",
+                var("MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES").as_deref(),
+                10485760,
             ),
             pdb_enabled: parse_bool_with_default(
                 "MINKGW_DATAPLANE_PDB_ENABLED",
@@ -1085,6 +1120,22 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
             "MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
             &tpl.websocket_idle_timeout_seconds.to_string(),
         ),
+        env(
+            "L4_IDLE_TIMEOUT_SECS",
+            &tpl.l4_idle_timeout_seconds.to_string(),
+        ),
+        env(
+            "UDP_IDLE_TIMEOUT_SECS",
+            &tpl.udp_idle_timeout_seconds.to_string(),
+        ),
+        env(
+            "MINKGW_EXT_AUTHZ_TIMEOUT_MS",
+            &tpl.external_auth_timeout_ms.to_string(),
+        ),
+        env(
+            "MINKGW_MAX_REQUEST_BODY_BYTES",
+            &tpl.max_request_body_bytes.to_string(),
+        ),
         env("CONTROLLER_ADDR", &tpl.controller_addr),
         env("GATEWAY_NAMESPACE", &gw.namespace),
         env("GATEWAY_NAME", &gw.name),
@@ -1107,6 +1158,21 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
         }
         if let Some(arg) = &tracing.sampler_arg {
             envs.push(env("OTEL_TRACES_SAMPLER_ARG", arg));
+        }
+        if let Some(secret) = &tracing.headers_secret {
+            envs.push(EnvVar {
+                name: "OTEL_EXPORTER_OTLP_HEADERS".into(),
+                value: None,
+                value_from: Some(EnvVarSource {
+                    secret_key_ref: Some(SecretKeySelector {
+                        name: secret.clone(),
+                        key: OTLP_HEADERS_KEY.into(),
+                        // Without the Secret, spans are refused and traffic is served.
+                        optional: Some(true),
+                    }),
+                    ..Default::default()
+                }),
+            });
         }
     }
     envs.push(env("GRPC_TOKEN_PATH", &format!("{TOKEN_DIR}/token")));
@@ -1980,6 +2046,10 @@ pub(super) mod tests {
             drain_seconds: 25,
             backend_connect_timeout_seconds: 10,
             websocket_idle_timeout_seconds: 3600,
+            l4_idle_timeout_seconds: 3600,
+            udp_idle_timeout_seconds: 60,
+            external_auth_timeout_ms: 5000,
+            max_request_body_bytes: 10485760,
             pdb_enabled: true,
             pdb_max_unavailable: IntOrString::Int(1),
             topology_spread: TopologySpreadMode::Default {
@@ -2518,6 +2588,7 @@ pub(super) mod tests {
             endpoint: "http://otel-collector.observability:4317".into(),
             sampler: Some("parentbased_traceidratio".into()),
             sampler_arg: Some("0.1".into()),
+            headers_secret: None,
         });
         let on = pod_env(desired_deployment(&gw(), &t));
         assert_eq!(
@@ -2540,6 +2611,43 @@ pub(super) mod tests {
             "the dataplane's default sampler applies"
         );
         assert!(!defaults.contains_key("OTEL_TRACES_SAMPLER_ARG"));
+        assert!(!defaults.contains_key("OTEL_EXPORTER_OTLP_HEADERS"));
+    }
+
+    /// The API key of a collector is not copied into the Deployment, and a
+    /// namespace without the Secret still gets its dataplane.
+    #[test]
+    fn otlp_headers_come_from_an_optional_secret() {
+        let mut t = tpl();
+        t.tracing = Some(TracingTemplate {
+            endpoint: "https://otlp.example.com:4317".into(),
+            sampler: None,
+            sampler_arg: None,
+            headers_secret: Some("otlp-headers".into()),
+        });
+        let pod = desired_deployment(&gw(), &t).spec.unwrap().template.spec;
+        let envs = pod.unwrap().containers[0].env.clone().unwrap();
+        let headers = envs.iter().find(|e| e.name == "OTEL_EXPORTER_OTLP_HEADERS");
+        let headers = headers.expect("set from the Secret");
+        assert_eq!(headers.value, None);
+        let source = headers.value_from.clone().unwrap().secret_key_ref.unwrap();
+        assert_eq!(source.name, "otlp-headers");
+        assert_eq!(source.key, "headers");
+        assert_eq!(source.optional, Some(true));
+    }
+
+    #[test]
+    fn desired_deployment_sets_the_session_and_request_limits() {
+        let mut tpl = tpl();
+        tpl.l4_idle_timeout_seconds = 7200;
+        tpl.udp_idle_timeout_seconds = 30;
+        tpl.external_auth_timeout_ms = 250;
+        tpl.max_request_body_bytes = 0;
+        let envs = pod_env(desired_deployment(&gw(), &tpl));
+        assert_eq!(envs["L4_IDLE_TIMEOUT_SECS"], "7200");
+        assert_eq!(envs["UDP_IDLE_TIMEOUT_SECS"], "30");
+        assert_eq!(envs["MINKGW_EXT_AUTHZ_TIMEOUT_MS"], "250");
+        assert_eq!(envs["MINKGW_MAX_REQUEST_BODY_BYTES"], "0");
     }
 
     #[test]
@@ -2886,6 +2994,7 @@ pub(super) mod tests {
             endpoint: "http://otel:4317".into(),
             sampler: None,
             sampler_arg: None,
+            headers_secret: None,
         });
 
         let svc = desired_service(&g, &t);

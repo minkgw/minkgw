@@ -123,6 +123,10 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.drainSeconds` | `25` | Seconds to drain in-flight requests and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM` (`terminationGracePeriodSeconds` is `preStopSeconds + drainSeconds + 5`) |
 | `dataplane.backendConnectTimeoutSeconds` | `10` | Seconds for the TCP connect and TLS handshake with a backend together, on every route type (`0` = no limit); see `MINKGW_BACKEND_CONNECT_TIMEOUT_SECONDS` below |
 | `dataplane.websocketIdleTimeoutSeconds` | `3600` | Seconds after which a WebSocket that has carried no bytes in either direction is closed (`0` = never) |
+| `dataplane.l4IdleTimeoutSeconds` | `3600` | Seconds after which a `TCPRoute` or `TLSRoute` session that has carried no bytes in either direction is closed (at least `1`) |
+| `dataplane.udpIdleTimeoutSeconds` | `60` | Seconds after which a silent `UDPRoute` client is forgotten (at least `1`) |
+| `dataplane.externalAuthTimeoutMilliseconds` | `5000` | Milliseconds for the answer of an `ExternalAuth` server; then the client gets `504` (at least `1`) |
+| `dataplane.maxRequestBodyBytes` | `10485760` | Bytes of the largest request body that is forwarded; a larger one is answered with `413` (`0` = no limit) |
 | `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` (`maxUnavailable: 1` when `replicasPerGateway >= 2` or `autoscaling.minReplicas >= 2`) |
 | `dataplane.topologySpread.enabled` / `.whenUnsatisfiable` / `.constraints` | `true` / `ScheduleAnyway` / `[]` | Default soft zone + hostname spreading per Gateway (`constraints` overrides the default constraints) |
 | `dataplane.nodeSelector` / `.tolerations` / `.priorityClassName` | `{}` / `[]` / `""` | Optional Pod scheduling and priority overrides for per-Gateway dataplane Deployments |
@@ -132,6 +136,7 @@ The stream between controller and dataplanes carries the compiled routing config
 | `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`) |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
+| `dataplane.tracing.headersSecret` | `""` | Name of a Secret in each Gateway's namespace whose key `headers` is sent with every export. See [Tracing](#tracing) |
 | `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-minkgw-controller.<namespace>:<grpcPort>`) |
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
@@ -238,12 +243,14 @@ The controller hardcodes the gRPC listen address to `[::]:50051`, or `0.0.0.0:50
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. |
 | `CONTROLLER_ADDR` | `minkgw-controller:50051` | gRPC address of the controller. The Helm chart auto-generates this from the controller Service name and port. |
-| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed once neither direction has carried bytes for this long, also while a write or the final shutdown is blocked. On `TLSRoute` termination, sending bytes that the TLS stream has already accepted does not count, so a slow client must receive each buffered chunk (up to 16 KiB) within the timeout. Sessions are not limited otherwise, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
-| `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
+| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed once neither direction has carried bytes for this long, also while a write or the final shutdown is blocked. On `TLSRoute` termination, sending bytes that the TLS stream has already accepted does not count, so a slow client must receive each buffered chunk (up to 16 KiB) within the timeout. Sessions are not limited otherwise, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. Set from `dataplane.l4IdleTimeoutSeconds`. |
+| `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. Set from `dataplane.udpIdleTimeoutSeconds`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
 | `MINKGW_DRAIN_SECONDS` | `25` | How long a dataplane pod keeps serving requests already in flight and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM`. The provisioner sets `terminationGracePeriodSeconds` to `preStopSeconds + drainSeconds + 5` (default `35`). |
 | `MINKGW_BACKEND_CONNECT_TIMEOUT_SECONDS` | `10` | Limit on opening a connection to a backend: the TCP connect and the TLS handshake together (`0` = no limit). Set from `dataplane.backendConnectTimeoutSeconds`. For `HTTPRoute` and `GRPCRoute` a timeout is a connect failure: it takes the endpoint out of rotation when another endpoint is ready, is retried if the rule has `retry`, and otherwise answers `502`. `timeouts.request` and `timeouts.backendRequest` still answer `504` when they end first. A `TCPRoute` or `TLSRoute` connection is closed. Connecting to a mirror takes at most 5 s in any case, and the `ExternalAuth` server has its own limit, `MINKGW_EXT_AUTHZ_TIMEOUT_MS`. With `0`, the TLS handshake with a `TLSRoute` backend in `Terminate` mode has no limit either, so a backend that accepts the connection and never answers holds one of the pod's 10,000 L4 connections for as long as it stays silent. With more than `10`, the length of a first ejection, a connect that started before the endpoint was ejected can time out after it is back in rotation. That ejects the endpoint again, and for longer (20 s the second time), even if it has recovered. |
 | `MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS` | `3600` | Idle timeout for WebSocket and other upgraded HTTP/1 connections. One that has carried no bytes in either direction for this long is closed on both sides, without a WebSocket close frame; ping and pong frames count as traffic. On HTTPS listeners and TLS backends, bytes count when the TLS stream accepts them. `0` turns the timeout off. The provisioner sets it from `dataplane.websocketIdleTimeoutSeconds`. |
+| `MINKGW_EXT_AUTHZ_TIMEOUT_MS` | `5000` | Limit on one call to an `ExternalAuth` server, in milliseconds. Set from `dataplane.externalAuthTimeoutMilliseconds`. |
+| `MINKGW_MAX_REQUEST_BODY_BYTES` | `10485760` | Largest request body that is forwarded (`0` = no limit). Bodies are streamed, so a higher limit does not cost memory, except for those sent to an `ExternalAuth` server, which `forwardBody.maxSize` limits too. Set from `dataplane.maxRequestBodyBytes`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
 ## Health Checks
@@ -318,6 +325,13 @@ dataplane:
     endpoint: http://otel-collector.observability:4317
     sampler: parentbased_traceidratio
     samplerArg: "0.1"
+```
+
+A hosted collector usually wants an API key. Put it in a Secret and name that in `dataplane.tracing.headersSecret`. The dataplane pods read the Secret in their own namespace, so create it in the namespace of every Gateway. Where it is missing, the pods serve traffic but the collector refuses their spans. Pods read it when they start, so restart them after a change.
+
+```bash
+kubectl create secret generic otlp-headers -n <gateway-namespace> \
+  --from-literal=headers='authorization=Bearer <token>'
 ```
 
 - **Propagation.** A valid W3C `traceparent` from the client is continued; otherwise the span starts a new trace. The backend always receives a `traceparent` naming the gateway's span as its parent, so its own spans nest under it. A client `tracestate` passes through with the trace it belongs to and is dropped when the span starts a new trace.

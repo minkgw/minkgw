@@ -181,6 +181,30 @@
           "type": "integer",
           "minimum": 0
         },
+        "l4IdleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "udpIdleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "externalAuthTimeoutMilliseconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxRequestBodyBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tracing": {
+          "type": "object",
+          "properties": {
+            "headersSecret": {
+              "type": "string"
+            }
+          }
+        },
         "pdb": {
           "type": "object",
           "properties": {

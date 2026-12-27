@@ -63,9 +63,37 @@ pub fn listener_scheme_and_port(local_port: u16, is_tls: bool) -> (&'static str,
 }
 
 // ---------------------------------------------------------------------------
-// SEC-4: Default request body size limit (10 MB) when no policy is configured.
+// SEC-4: Request body size limit.
 // ---------------------------------------------------------------------------
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 10 * 1024 * 1024;
+
+const MAX_REQUEST_BODY_ENV: &str = "MINKGW_MAX_REQUEST_BODY_BYTES";
+
+/// The largest request body that is forwarded, read once from
+/// `MINKGW_MAX_REQUEST_BODY_BYTES`. Zero is no limit.
+pub fn max_request_body_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_max_request_body_bytes(std::env::var(MAX_REQUEST_BODY_ENV).ok().as_deref())
+    })
+}
+
+fn parse_max_request_body_bytes(raw: Option<&str>) -> u64 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MAX_REQUEST_BODY_BYTES;
+    };
+    raw.parse().unwrap_or_else(|e| {
+        log::warn!(
+            "invalid {MAX_REQUEST_BODY_ENV}={raw:?} ({e}); falling back to {DEFAULT_MAX_REQUEST_BODY_BYTES}"
+        );
+        DEFAULT_MAX_REQUEST_BODY_BYTES
+    })
+}
+
+/// Whether a body of `len` bytes is over `limit`, where zero is no limit.
+pub(crate) fn exceeds_body_limit(len: u64, limit: u64) -> bool {
+    limit > 0 && len > limit
+}
 
 // ---------------------------------------------------------------------------
 // Internal types
@@ -1442,6 +1470,19 @@ pub mod test_support {
 mod tests {
     use super::test_support::{weighted_backend, weighted_backends};
     use super::*;
+
+    #[test]
+    fn the_body_limit_is_off_at_zero_and_falls_back_on_invalid() {
+        for raw in [None, Some(""), Some(" "), Some("-1"), Some("10Mi")] {
+            let limit = parse_max_request_body_bytes(raw);
+            assert_eq!(limit, DEFAULT_MAX_REQUEST_BODY_BYTES, "{raw:?}");
+        }
+        assert_eq!(parse_max_request_body_bytes(Some(" 2048 ")), 2048);
+        assert_eq!(parse_max_request_body_bytes(Some("0")), 0);
+        assert!(!exceeds_body_limit(u64::MAX, 0));
+        assert!(!exceeds_body_limit(2048, 2048));
+        assert!(exceeds_body_limit(2049, 2048));
+    }
     use crate::choice::Script;
 
     /// Stand-in for a stack's request/response header object in tests that

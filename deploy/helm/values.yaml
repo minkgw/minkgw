@@ -111,6 +111,15 @@ dataplane:
   # Seconds after which a dataplane pod closes a WebSocket (or other upgraded
   # connection) that has carried no bytes in either direction. 0 = never.
   websocketIdleTimeoutSeconds: 3600
+  # Seconds without traffic after which a TCPRoute or TLSRoute session is closed.
+  l4IdleTimeoutSeconds: 3600
+  # Seconds after which a silent UDPRoute client is forgotten. Its next datagram
+  # gets a fresh backend choice.
+  udpIdleTimeoutSeconds: 60
+  # Milliseconds for the answer of an ExternalAuth server. Then the client gets 504.
+  externalAuthTimeoutMilliseconds: 5000
+  # Bytes of the largest request body that is forwarded; 413 above it (0 = no limit).
+  maxRequestBodyBytes: 10485760
   pdb:
     enabled: true
     # Max unavailable dataplane pods during voluntary disruptions when
@@ -138,6 +147,10 @@ dataplane:
     # Any OTEL_TRACES_SAMPLER value; empty is parentbased_always_on.
     sampler: ""
     samplerArg: ""  # ratio for the *traceidratio samplers, 0 to 1
+    # Name of a Secret whose key "headers" is sent with every export, for example
+    # "authorization=Bearer <token>". The pods read it in their own namespace, so
+    # create it in the namespace of every Gateway.
+    headersSecret: ""
   controllerUrl: ""  # gRPC config stream; auto-generated from the controller Service if empty
   service:
     type: LoadBalancer

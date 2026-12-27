@@ -313,6 +313,10 @@ class HelmStaticContractTests(unittest.TestCase):
             "MINKGW_DATAPLANE_DRAIN_SECONDS",
             "MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS",
             "MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS",
+            "MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES",
             "MINKGW_DATAPLANE_PDB_ENABLED",
             "MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE",
             "MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED",
@@ -568,6 +572,34 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(ports, ["grpc", "health"])
         for port in ports:
             self.assertIn(f"name: {port}\n", self._template_controller_raw())
+
+    def test_dataplane_limits(self) -> None:
+        limits = {
+            "l4IdleTimeoutSeconds": ("MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS", "3600", "7200"),
+            "udpIdleTimeoutSeconds": ("MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS", "60", "30"),
+            "externalAuthTimeoutMilliseconds": ("MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS", "5000", "250"),
+            "maxRequestBodyBytes": ("MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES", "10485760", "1073741824"),
+        }
+        defaults = self._template_controller_env()
+        custom = self._template_controller_env(
+            *(arg for key, (_, _, new) in limits.items() for arg in ("--set", f"dataplane.{key}={new}"))
+        )
+        for key, (env, default, new) in limits.items():
+            self.assertEqual(defaults[env], default)
+            self.assertEqual(custom[env], new)
+            self._assert_template_fails("--set", f"dataplane.{key}=-1")
+        # Only the body limit can be off.
+        unlimited = self._template_controller_env("--set", "dataplane.maxRequestBodyBytes=0")
+        self.assertEqual(unlimited["MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES"], "0")
+        self._assert_template_fails("--set", "dataplane.udpIdleTimeoutSeconds=0")
+
+    def test_otlp_headers_secret_needs_an_endpoint(self) -> None:
+        secret = ("--set", "dataplane.tracing.headersSecret=otlp-headers")
+        env = "MINKGW_DATAPLANE_OTLP_HEADERS_SECRET"
+        self.assertNotIn(env, self._template_controller_env(*secret))
+        endpoint = ("--set", "dataplane.tracing.endpoint=https://otlp.example.com:4317")
+        self.assertEqual(self._template_controller_env(*secret, *endpoint)[env], "otlp-headers")
+        self.assertNotIn(env, self._template_controller_env(*endpoint))
 
     def test_defaults_and_zero_false_overrides(self) -> None:
         defaults = self._template_controller_env()

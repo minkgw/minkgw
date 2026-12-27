@@ -58,8 +58,8 @@ use minkgw_dataplane_core::plan::{
     apply_cors_response_headers, plan_request_with_choices, resolve_listener, routing_host,
 };
 use minkgw_dataplane_core::router::{
-    DEFAULT_MAX_REQUEST_BODY_BYTES, ProxySnapshot, RequestHeaders, SnapshotSlot,
-    access_log_enabled, should_retry_status,
+    ProxySnapshot, RequestHeaders, SnapshotSlot, access_log_enabled, max_request_body_bytes,
+    should_retry_status,
 };
 use minkgw_dataplane_core::types::BackendProtocol;
 use minkgw_dataplane_core::upgrade::copy_upgraded;
@@ -708,7 +708,7 @@ impl ProxyService {
                     &mut req,
                     &mut buffered_body,
                     &mut auth_response_headers,
-                    DEFAULT_MAX_REQUEST_BODY_BYTES,
+                    max_request_body_bytes(),
                     None,
                     None,
                 )

@@ -97,6 +97,30 @@ spec:
               {{- else }}
               value: {{ include "minkgw.wholeNumber" (list "dataplane.websocketIdleTimeoutSeconds" .Values.dataplane.websocketIdleTimeoutSeconds 0) | quote }}
               {{- end }}
+            - name: MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS
+              {{- if kindIs "invalid" .Values.dataplane.l4IdleTimeoutSeconds }}
+              value: "3600"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.l4IdleTimeoutSeconds" .Values.dataplane.l4IdleTimeoutSeconds 1) | quote }}
+              {{- end }}
+            - name: MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS
+              {{- if kindIs "invalid" .Values.dataplane.udpIdleTimeoutSeconds }}
+              value: "60"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.udpIdleTimeoutSeconds" .Values.dataplane.udpIdleTimeoutSeconds 1) | quote }}
+              {{- end }}
+            - name: MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS
+              {{- if kindIs "invalid" .Values.dataplane.externalAuthTimeoutMilliseconds }}
+              value: "5000"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.externalAuthTimeoutMilliseconds" .Values.dataplane.externalAuthTimeoutMilliseconds 1) | quote }}
+              {{- end }}
+            - name: MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES
+              {{- if kindIs "invalid" .Values.dataplane.maxRequestBodyBytes }}
+              value: "10485760"
+              {{- else }}
+              value: {{ include "minkgw.wholeNumber" (list "dataplane.maxRequestBodyBytes" .Values.dataplane.maxRequestBodyBytes 0) | quote }}
+              {{- end }}
             {{- $pdb := .Values.dataplane.pdb | default dict }}
             - name: MINKGW_DATAPLANE_PDB_ENABLED
               value: {{ include "minkgw.boolOrDefault" (list "dataplane.pdb.enabled" $pdb.enabled true) | quote }}
@@ -215,6 +239,10 @@ spec:
             {{- if .samplerArg }}
             - name: MINKGW_DATAPLANE_TRACES_SAMPLER_ARG
               value: {{ .samplerArg | quote }}
+            {{- end }}
+            {{- if .headersSecret }}
+            - name: MINKGW_DATAPLANE_OTLP_HEADERS_SECRET
+              value: {{ .headersSecret | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
