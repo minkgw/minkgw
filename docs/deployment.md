@@ -71,7 +71,7 @@ kubectl delete gateway <gateway> -n <gateway-namespace>
 helm uninstall minkgw -n minkgw
 ```
 
-`helm uninstall` removes the controller, the GatewayClass and the chart's other objects, but not the dataplanes. The Deployment, Service and other objects of a dataplane belong to its Gateway, and Kubernetes deletes them with it. If you uninstall while a Gateway still exists, its dataplane pods keep serving their last config, without endpoint, route or certificate updates, and pods that start later never become ready. To clean up afterwards, delete the Gateway. The Gateway API CRDs stay installed; deleting them deletes every Gateway and route in the cluster, also those of other implementations.
+`helm uninstall` removes the controller, the GatewayClass and the chart's other objects, but not the dataplanes. The Deployment, Service and other objects of a dataplane belong to its Gateway, and Kubernetes deletes them with it. If you uninstall while a Gateway still exists, its dataplane pods keep serving their last config, without endpoint, route or certificate updates, and pods that start later never become ready. With `dataplane.staleConfigGraceSeconds` above `0`, the serving pods also stop being ready after that time, so that the Service no longer sends them traffic. To clean up afterwards, delete the Gateway. The Gateway API CRDs stay installed; deleting them deletes every Gateway and route in the cluster, also those of other implementations.
 
 ### Dataplane Autoscaling & External Scalers
 

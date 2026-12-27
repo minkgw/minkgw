@@ -11,9 +11,10 @@
 //! Where the authorization servers set a header, the backend gets it as they
 //! set it, although each client sends one of that name and lists it in
 //! `Connection`; without an authorization server, the backend gets none.
-//! Where clients claim another origin, each backend is told the scheme and the
-//! host of the client's own request, whatever it claims, whoever asks for auth
-//! and whatever host the route rewrites to.
+//! Where clients send an origin, the authorization servers and the backends get
+//! the values that `Connection` does not name. A missing host is the one of the
+//! client's request, whatever host the route rewrites to, and a missing scheme
+//! is `https` over TLS.
 //! However a client spells the host, its request is accounted for alike, and one
 //! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
 //! open route for a wildcard of the host that a config may have beside it.
