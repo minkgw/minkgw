@@ -1323,6 +1323,31 @@ fn chain_valid_without_policy(
     chain_valid_with_policy(end_entity, intermediates, now, anchors, all_algs, usage)
 }
 
+/// For failure attribution only: when `policy_err` lacks a typed reason,
+/// compare stock verification against `compliant_anchors` vs `unfiltered_anchors`.
+/// Only when the chain fails stock verification against `compliant_anchors` yet
+/// succeeds against `unfiltered_anchors` was the rejection caused by a filtered
+/// trust anchor; issuer-signature-only failures stay `reason: None`.
+fn reclassify_filtered_anchor_error(
+    policy_err: TlsError,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+    compliant_anchors: &[TrustAnchor<'static>],
+    unfiltered_anchors: &[TrustAnchor<'static>],
+    usage: impl webpki::ExtendedKeyUsageValidator + Copy,
+) -> TlsError {
+    if extract_tls_policy_rejection_reason(&policy_err).is_none()
+        && !chain_valid_without_policy(end_entity, intermediates, now, compliant_anchors, usage)
+        && chain_valid_without_policy(end_entity, intermediates, now, unfiltered_anchors, usage)
+    {
+        let msg =
+            extract_tls_policy_rejection(&policy_err).unwrap_or_else(|| policy_err.to_string());
+        return policy_cert_tls_error(Some(FailureReason::TrustAnchorKey), msg);
+    }
+    policy_err
+}
+
 // ---------------------------------------------------------------------------
 // PolicyClientCertVerifier
 // ---------------------------------------------------------------------------
@@ -1349,10 +1374,11 @@ pub struct PolicyClientCertVerifier {
     audit_rule_set: Option<Arc<CompiledRuleSet>>,
     recorder: Option<Arc<TlsComplianceRecorder>>,
     compliant_anchors: Vec<TrustAnchor<'static>>,
-    /// Unfiltered anchors retained solely under `allow_insecure_fallback` so a
-    /// chain that would validate without policy (e.g. P-384 leaf signed by a
-    /// blocked P-256 CA) is rejected instead of downgraded to anonymous fallback.
-    unfiltered_anchors: Option<Vec<TrustAnchor<'static>>>,
+    /// Unfiltered anchors retained so chains that validate without policy
+    /// (e.g. P-384 leaf signed by a blocked P-256 CA) are rejected under
+    /// `allow_insecure_fallback` and attributed as `TrustAnchorKey` across both
+    /// strict and fallback modes.
+    unfiltered_anchors: Vec<TrustAnchor<'static>>,
     root_hint_subjects: Vec<DistinguishedName>,
     allow_insecure_fallback: bool,
 }
@@ -1372,7 +1398,7 @@ impl PolicyClientCertVerifier {
     ) -> Self {
         let (compliant_store, _excluded) = enforce.filter_root_store(raw_roots);
         let root_hint_subjects = compliant_store.subjects();
-        let unfiltered_anchors = allow_insecure_fallback.then(|| raw_roots.roots.clone());
+        let unfiltered_anchors = raw_roots.roots.clone();
         Self {
             inner,
             enforce,
@@ -1440,8 +1466,45 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
         now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
         if !self.allow_insecure_fallback {
-            self.inner
-                .verify_client_cert(end_entity, intermediates, now)?;
+            if let Err(inner_err) = self
+                .inner
+                .verify_client_cert(end_entity, intermediates, now)
+            {
+                check_chain_spkis_only(
+                    end_entity,
+                    intermediates,
+                    &self.enforce,
+                    FailureReason::ClientCertKey,
+                )?;
+                if !chain_valid_with_policy(
+                    end_entity,
+                    intermediates,
+                    now,
+                    &self.compliant_anchors,
+                    self.enforce.webpki_algs.all,
+                    webpki::KeyUsage::client_auth(),
+                ) && chain_valid_without_policy(
+                    end_entity,
+                    intermediates,
+                    now,
+                    &self.unfiltered_anchors,
+                    webpki::KeyUsage::client_auth(),
+                ) {
+                    let reason = (!chain_valid_without_policy(
+                        end_entity,
+                        intermediates,
+                        now,
+                        &self.compliant_anchors,
+                        webpki::KeyUsage::client_auth(),
+                    ))
+                    .then_some(FailureReason::TrustAnchorKey);
+                    return Err(policy_cert_tls_error(
+                        reason,
+                        format!("certificate chain rejected by TLS crypto policy: {inner_err}"),
+                    ));
+                }
+                return Err(inner_err);
+            }
             verify_path_policy(
                 end_entity,
                 intermediates,
@@ -1451,7 +1514,18 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                 webpki::KeyUsage::client_auth(),
                 FailureReason::ClientCertKey,
                 self.audit_ctx(),
-            )?;
+            )
+            .map_err(|policy_err| {
+                reclassify_filtered_anchor_error(
+                    policy_err,
+                    end_entity,
+                    intermediates,
+                    now,
+                    &self.compliant_anchors,
+                    &self.unfiltered_anchors,
+                    webpki::KeyUsage::client_auth(),
+                )
+            })?;
             return Ok(ClientCertVerified::assertion());
         }
 
@@ -1487,17 +1561,23 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                 // store with stock algorithms, it failed specifically due to
                 // policy (e.g., blocked trust anchor or blocked issuer signature
                 // algorithm). Reject instead of downgrading to anonymous.
-                let failed_only_policy = self.unfiltered_anchors.as_deref().is_some_and(|all| {
-                    chain_valid_without_policy(
+                let failed_only_policy = chain_valid_without_policy(
+                    end_entity,
+                    intermediates,
+                    now,
+                    &self.unfiltered_anchors,
+                    webpki::KeyUsage::client_auth(),
+                );
+                if failed_only_policy {
+                    Err(reclassify_filtered_anchor_error(
+                        policy_err,
                         end_entity,
                         intermediates,
                         now,
-                        all,
+                        &self.compliant_anchors,
+                        &self.unfiltered_anchors,
                         webpki::KeyUsage::client_auth(),
-                    )
-                });
-                if failed_only_policy {
-                    Err(policy_err)
+                    ))
                 } else {
                     let res = self
                         .inner
@@ -1809,8 +1889,16 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                         unfiltered_anchors,
                         webpki::KeyUsage::server_auth(),
                     ) {
+                        let reason = (!chain_valid_without_policy(
+                            end_entity,
+                            intermediates,
+                            now,
+                            compliant_anchors,
+                            webpki::KeyUsage::server_auth(),
+                        ))
+                        .then_some(FailureReason::TrustAnchorKey);
                         return Err(policy_cert_tls_error(
-                            None,
+                            reason,
                             format!("certificate chain rejected by TLS crypto policy: {inner_err}"),
                         ));
                     }
@@ -1826,7 +1914,18 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                     webpki::KeyUsage::server_auth(),
                     FailureReason::BackendCertKey,
                     self.audit_ctx(),
-                )?;
+                )
+                .map_err(|policy_err| {
+                    reclassify_filtered_anchor_error(
+                        policy_err,
+                        end_entity,
+                        intermediates,
+                        now,
+                        compliant_anchors,
+                        unfiltered_anchors,
+                        webpki::KeyUsage::server_auth(),
+                    )
+                })?;
                 Ok(ServerCertVerified::assertion())
             }
             ServerVerifyMode::NoChainCheck { .. } => {
@@ -2806,19 +2905,174 @@ mod tests {
         // Outcome 2: P-256 client cert signed by an UNTRUSTED CA -> STILL REJECTED before fallback!
         // Direct verifier check guarantees rejection even for non-conforming stacks that ignore
         // CertificateRequest scheme filtering.
-        assert!(
-            verifier
-                .verify_client_cert(&p256_untrusted_client.cert_der, &[], UnixTime::now())
-                .is_err(),
-            "untrusted P-256 client cert must be rejected even under AllowInsecureFallback"
+        let p256_err = verifier
+            .verify_client_cert(&p256_untrusted_client.cert_der, &[], UnixTime::now())
+            .expect_err(
+                "untrusted P-256 client cert must be rejected even under AllowInsecureFallback",
+            );
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(&p256_err, None, None, false),
+            FailureReason::ClientCertKey
         );
 
         // Outcome 3: P-384 leaf signed by a TRUSTED P-256 CA -> fails only policy -> REJECTED!
-        assert!(
-            verifier
+        let anchor_err = verifier
+            .verify_client_cert(&p384_under_trusted_p256.cert_der, &[], UnixTime::now())
+            .expect_err("P-384 client cert chaining to blocked trusted P-256 CA must be rejected");
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(
+                &anchor_err,
+                None,
+                None,
+                false
+            ),
+            FailureReason::TrustAnchorKey
+        );
+        let io_anchor_err = std::io::Error::new(std::io::ErrorKind::InvalidData, anchor_err);
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(
+                &io_anchor_err,
+                None,
+                None,
+                false
+            ),
+            FailureReason::TrustAnchorKey
+        );
+
+        // Outcome 3b: Simulate an issuer-signature-only failure where `p384_ca`
+        // remains in `compliant_anchors` (and passes stock verification) while
+        // `enforce.webpki_algs.all` rejects the issuer's signature algorithm.
+        // Attribution must NOT misclassify this as `TrustAnchorKey`.
+        let ed25519_under_trusted_p384 = p384_ca.issue_leaf("c", &PKCS_ED25519, true);
+        let base_default = CompiledRuleSet::compile(&TlsCryptoRuleSet::default()).unwrap();
+        let issuer_sig_enforce = Arc::new(CompiledRuleSet {
+            rule_set: base_default.rule_set,
+            provider: base_default.provider,
+            protocol_versions: base_default.protocol_versions,
+            allowed_signature_schemes: base_default.allowed_signature_schemes,
+            webpki_algs: WebPkiSupportedAlgorithms {
+                all: &[],
+                mapping: base_default.webpki_algs.mapping,
+            },
+            min_rsa_bits: base_default.min_rsa_bits,
+            blocked_key_algorithms: base_default.blocked_key_algorithms,
+        });
+        let issuer_sig_verifier = PolicyClientCertVerifier::from_root_store(
+            Arc::new(crate::tls::InsecureFallbackVerifier {
+                inner: WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(raw_roots.clone()),
+                    crate::tls::crypto_provider(),
+                )
+                .allow_unauthenticated()
+                .build()
+                .unwrap(),
+            }),
+            &raw_roots,
+            issuer_sig_enforce,
+            true,
+        );
+        let issuer_sig_err = issuer_sig_verifier
+            .verify_client_cert(&ed25519_under_trusted_p384.cert_der, &[], UnixTime::now())
+            .expect_err("issuer signature disallowed by webpki_algs.all must be rejected");
+        assert_eq!(extract_tls_policy_rejection_reason(&issuer_sig_err), None);
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(
+                &issuer_sig_err,
+                None,
+                None,
+                false
+            ),
+            FailureReason::Other
+        );
+
+        // Outcome 3c: Strict AllowValidOnly with compliant_store inner AND raw_roots inner
+        // both attribute a filtered P-256 root as TrustAnchorKey, while keeping an ordinary
+        // untrusted P-384 client cert as non-policy FailureReason::Other.
+        let (compliant_roots, _excluded) = enforce.filter_root_store(&raw_roots);
+        for inner_roots in [compliant_roots, raw_roots.clone()] {
+            let strict_v = PolicyClientCertVerifier::from_root_store(
+                WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(inner_roots),
+                    crate::tls::crypto_provider(),
+                )
+                .build()
+                .unwrap(),
+                &raw_roots,
+                Arc::clone(&enforce),
+                false,
+            );
+            let strict_anchor_err = strict_v
                 .verify_client_cert(&p384_under_trusted_p256.cert_der, &[], UnixTime::now())
-                .is_err(),
-            "P-384 client cert chaining to blocked trusted P-256 CA must be rejected"
+                .expect_err("strict AllowValidOnly must reject P-384 leaf under filtered P-256 CA");
+            assert_eq!(
+                crate::tls_compliance::attribute_frontend_handshake_error(
+                    &strict_anchor_err,
+                    None,
+                    None,
+                    false
+                ),
+                FailureReason::TrustAnchorKey
+            );
+            let strict_untrusted_err = strict_v
+                .verify_client_cert(&p384_untrusted_client.cert_der, &[], UnixTime::now())
+                .expect_err("untrusted P-384 client cert must be rejected");
+            assert_eq!(
+                extract_tls_policy_rejection_reason(&strict_untrusted_err),
+                None
+            );
+            assert_eq!(
+                crate::tls_compliance::attribute_frontend_handshake_error(
+                    &strict_untrusted_err,
+                    None,
+                    None,
+                    false
+                ),
+                FailureReason::Other
+            );
+        }
+
+        // Outcome 3d: PolicyServerCertVerifier::verified also attributes filtered P-256 root
+        // as TrustAnchorKey, while leaving untrusted P-384 server cert as FailureReason::Other.
+        let p384_srv_under_p256 = p256_ca.issue_leaf("svc.local", &PKCS_ECDSA_P384_SHA384, false);
+        let p384_srv_untrusted =
+            untrusted_p384_ca.issue_leaf("svc.local", &PKCS_ECDSA_P384_SHA384, false);
+        let (srv_compliant_roots, _excluded) = enforce.filter_root_store(&raw_roots);
+        let srv_v = PolicyServerCertVerifier::verified(
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(srv_compliant_roots),
+                crate::tls::crypto_provider(),
+            )
+            .build()
+            .unwrap(),
+            &raw_roots,
+            Arc::clone(&enforce),
+        );
+        let svc_name = ServerName::try_from("svc.local".to_string()).unwrap();
+        let srv_anchor_err = srv_v
+            .verify_server_cert(
+                &p384_srv_under_p256.cert_der,
+                &[],
+                &svc_name,
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("filtered P-256 root CA must fail PolicyServerCertVerifier");
+        assert_eq!(
+            extract_tls_policy_rejection_reason(&srv_anchor_err),
+            Some(FailureReason::TrustAnchorKey)
+        );
+        let srv_untrusted_err = srv_v
+            .verify_server_cert(
+                &p384_srv_untrusted.cert_der,
+                &[],
+                &svc_name,
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("untrusted P-384 server cert must fail");
+        assert_eq!(
+            extract_tls_policy_rejection_reason(&srv_untrusted_err),
+            None
         );
 
         // Outcome 4: expired P-384 client cert -> ordinary trust error -> fallback succeeds!
