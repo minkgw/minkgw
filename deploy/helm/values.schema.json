@@ -6,6 +6,10 @@
     "controller": {
       "type": "object",
       "properties": {
+        "controllerName": {
+          "description": "Not configurable. Accepted for values files that still set it.",
+          "const": "github.com/minkgw/minkgw"
+        },
         "leaderSelector": {
           "type": "object",
           "additionalProperties": false,

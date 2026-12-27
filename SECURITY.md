@@ -29,7 +29,7 @@ Only the latest release receives security updates. We do not backport fixes to o
 
 minkgw has three trust domains with different threat exposure:
 
-**Controller (trusted).** Runs inside the Kubernetes cluster with RBAC-scoped access to Gateway API CRDs. It watches Gateways, HTTPRoutes, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes, reconciles them into a compiled configuration, and pushes that config to the dataplane over a gRPC stream. The controller is trusted infrastructure -- compromise of the controller means compromise of the routing configuration.
+**Controller (trusted).** Runs inside the Kubernetes cluster. Its ClusterRole covers the Gateway API resources and the objects it provisions, and it can read and write the Secrets of every namespace: listeners reference certificates in any namespace, and dataplanes need the config stream's CA in theirs. It watches Gateways, HTTPRoutes, GRPCRoutes, TLSRoutes, TCPRoutes and UDPRoutes, reconciles them into a compiled configuration, and pushes that config to the dataplane over a gRPC stream. The controller is trusted infrastructure -- compromise of the controller means compromise of the routing configuration and of the cluster's Secrets.
 
 **gRPC config stream (must be secured).** The config stream between controller and dataplane carries the full compiled routing configuration, including backend addresses and TLS certificates/keys. It runs over TLS by default: the Helm chart generates a CA and a controller certificate on first install (`grpcTls.secretName` swaps in your own), and the controller copies only the CA certificate into each Gateway's namespace. Each dataplane pod authenticates with a short-lived ServiceAccount token whose audience names its Gateway. The controller has the Kubernetes API server review the token and requires that it belongs to a pod in the Gateway's namespace. `grpcTls.enabled=false` sends the stream and the tokens in plaintext, which is only acceptable for local development.
 
@@ -45,11 +45,11 @@ minkgw has three trust domains with different threat exposure:
 ## Deployment Hardening Checklist
 
 - **Keep gRPC TLS on.** `grpcTls.enabled` defaults to `true`; leave it. To use your own CA, set `grpcTls.secretName` to a Secret with `ca.crt`, `tls.crt`, `tls.key` whose certificate names the controller Service. Use a CA that signs nothing else.
-- **Never set `GRPC_TLS_INSECURE=true` in production.** This flag disables TLS certificate verification on the gRPC stream. It exists for local development only.
+- **Never set `GRPC_TLS_INSECURE=true` in production.** With this flag the dataplane connects without TLS, so its token, the config and the private keys in it cross the network in plaintext. It exists for local development only.
 - **Never run with `RUST_LOG=trace` in production.** The HTTP stack's trace-level logs include request headers, which can include `Authorization` headers and other credentials.
 - **Restrict access to controller port 50051.** Set `controller.networkPolicy.enabled=true` if your network plugin enforces NetworkPolicies.
 - **Use ReferenceGrants for cross-namespace references.** Do not rely on namespace boundaries alone -- create explicit ReferenceGrant resources to control which routes can reference which backends and secrets.
-- **Monitor `proxy_tls_cert_expiry_seconds`.** This metric tracks time until TLS certificate expiration on each listener. Alert before certificates expire.
+- **Monitor `proxy_tls_cert_expiry_seconds`.** It is the Unix timestamp at which the first of a dataplane's listener certificates expires, or `0` if it has none. Alert before that, for example two weeks ahead with `proxy_tls_cert_expiry_seconds > 0 and proxy_tls_cert_expiry_seconds - time() < 14 * 86400`.
 
 ## Security Features
 

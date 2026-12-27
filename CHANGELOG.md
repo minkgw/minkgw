@@ -6,9 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+- The chart value `controller.controllerName`. The controller's name is fixed, so with any other value the install succeeded, the GatewayClass stayed `Accepted=Unknown`, and no Gateway got a dataplane. Such a value now fails the install or upgrade; `github.com/minkgw/minkgw` is still accepted. The chart also no longer sets `GATEWAY_CLASS_NAME` and `CONTROLLER_NAME` on the controller, which nothing read.
+
 ### Fixed
 
 - The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless its network namespace sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
+- `controller.grpcPort` now works with values other than `50051`. The chart also changed the container port, which the controller does not follow, so new dataplanes never became ready. The value now changes only the port of the controller Service.
+
+### Documentation
+- One install per cluster: the controllers of two releases overwrite each other's dataplanes, also with different `controller.gatewayClassName` values.
+- `SECURITY.md` now says that the controller can read and write every Secret of the cluster, that `GRPC_TLS_INSECURE=true` turns TLS off rather than only the certificate check, and that `proxy_tls_cert_expiry_seconds` is a timestamp and not a remaining time.
+- `docs/deployment.md` lists the metrics of ExternalAuth and of the upstream connection pool, and the dataplane variables that have no chart value.
 
 ## [0.8.1] - 2026-12-27
 
@@ -243,8 +252,8 @@ New auth policies, request tracing, and CRDs at `v1beta1` that the chart now upg
 
 ### Added
 
-- **JWTAuthPolicy.** Bearer JWTs on HTTPRoutes, GRPCRoutes and Gateways, verified against one or more issuers (`jwt.providers[]`: `issuer`, `audiences`, optional `jwksUri`, `claimToHeaders`). The controller fetches each issuer's JWKS (OpenID discovery, refreshed every 5 minutes) and ships it in the config; data planes never call the issuer. Unfetchable keys refuse every token and report `ResolvedRefs: False` (`JWKSUnavailable`). Claim headers replace any client-sent copies. See [`docs/policies.md`](docs/policies.md#jwtauthpolicy).
-- **ExtAuthPolicy.** Forward-auth on HTTPRoutes, GRPCRoutes and Gateways: a `GET` to an authorization Service with the client's headers and `X-Forwarded-*`; a 2xx forwards (copying `responseHeaders` into the backend request), anything else is returned to the client as it is. Works with oauth2-proxy, Authelia and Authentik. `timeoutMs`, `failOpen`, `requestHeaders`. See [`docs/policies.md`](docs/policies.md#extauthpolicy).
+- **JWTAuthPolicy.** Bearer JWTs on HTTPRoutes, GRPCRoutes and Gateways, verified against one or more issuers (`jwt.providers[]`: `issuer`, `audiences`, optional `jwksUri`, `claimToHeaders`). The controller fetches each issuer's JWKS (OpenID discovery, refreshed every 5 minutes) and ships it in the config; data planes never call the issuer. Unfetchable keys refuse every token and report `ResolvedRefs: False` (`JWKSUnavailable`). Claim headers replace any client-sent copies. See `docs/policies.md`.
+- **ExtAuthPolicy.** Forward-auth on HTTPRoutes, GRPCRoutes and Gateways: a `GET` to an authorization Service with the client's headers and `X-Forwarded-*`; a 2xx forwards (copying `responseHeaders` into the backend request), anything else is returned to the client as it is. Works with oauth2-proxy, Authelia and Authentik. `timeoutMs`, `failOpen`, `requestHeaders`. See `docs/policies.md`.
 
 - **OpenTelemetry tracing.** One `SERVER` span per forwarded request, exported over OTLP/gRPC, continuing the client's W3C `traceparent` and passing the backend a `traceparent` with the gateway's span as parent. Standard `OTEL_*` configuration (samplers, service name, resource attributes, headers, timeout); in the chart, `dataplane.tracing.endpoint`, `.sampler` and `.samplerArg`. Off by default. See [`docs/deployment.md`](docs/deployment.md#tracing).
 
@@ -260,7 +269,7 @@ New auth policies, request tracing, and CRDs at `v1beta1` that the chart now upg
 
 ## [0.2.12] - 2026-10-01
 
-Standalone mode (`MINKGW_CONFIG_FILE`) as a plain reverse proxy: [`docs/standalone.md`](docs/standalone.md).
+Standalone mode (`MINKGW_CONFIG_FILE`) as a plain reverse proxy: `docs/standalone.md`.
 
 ### Added
 
@@ -580,6 +589,3 @@ Initial release with full Gateway API conformance.
 - Health and readiness probes.
 - Helm chart for deployment with configurable controller and dataplane parameters.
 - Gateway API conformance test suite (Go, runs against live k3d cluster).
-
-[0.2.0]: https://github.com/minkgw/minkgw/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/minkgw/minkgw/releases/tag/v0.1.0

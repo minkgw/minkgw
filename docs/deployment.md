@@ -33,11 +33,13 @@ helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.1 \
 The chart creates:
 
 - the controller **Deployment** (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, warm standby pods when `controller.replicas >= 2`), its optional **PodDisruptionBudget** (enabled automatically when `controller.replicas >= 2`), and its ClusterIP **Service** (selecting only the active leader Pod via `minkgw.dev/leader: "true"` when `controller.leaderSelector.enabled: true`);
-- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`);
+- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`), with `controllerName: github.com/minkgw/minkgw`;
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
 - the TLS **Secret** for the config stream (see below), and an optional **NetworkPolicy** for the controller.
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods, or delegated when `dataplane.manageReplicas: false` / `dataplane.autoscaling.enabled: true`), a **Service** (`dataplane.service.type`, one port per listener), a **PodDisruptionBudget**, and an optional `autoscaling/v2` **HorizontalPodAutoscaler** (when `dataplane.autoscaling.enabled: true`) in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
+
+Install minkgw only once per cluster. The controller serves every GatewayClass with the `controllerName` above, whatever its name, so the controllers of two releases would keep overwriting each other's dataplanes, also when each release has its own `controller.gatewayClassName`.
 
 ### Upgrading
 
@@ -106,10 +108,9 @@ The stream between controller and dataplanes carries the compiled routing config
 | `controller.pdb.enabled` / `.minAvailable` / `.maxUnavailable` | `null` / `1` / `null` | Controller `PodDisruptionBudget` (`null` enables automatically when `controller.replicas >= 2`; `minAvailable` and `maxUnavailable` are mutually exclusive) |
 | `controller.topologySpreadConstraints` / `.affinity` / `.nodeSelector` / `.tolerations` / `.priorityClassName` | `[]` / `{}` / `{}` / `[]` / `""` | Controller Pod placement controls (`topologySpreadConstraints` defaults to soft hostname spreading with `matchLabelKeys: [pod-template-hash]` when `controller.replicas >= 2`) |
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
-| `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
+| `controller.grpcPort` | `50051` | Port of the controller Service for the config stream; the container always listens on `50051` |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
-| `controller.gatewayClassName` | `minkgw` | GatewayClass the chart creates and the controller accepts |
-| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
+| `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass the chart creates |
 | `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
 | `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
@@ -225,14 +226,14 @@ make clean       # alias for k3d-down
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
-| `GATEWAY_CLASS_NAME` | `minkgw` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
-| `CONTROLLER_NAME` | `github.com/minkgw/minkgw` | Controller name string set in the GatewayClass spec. |
 
 The dataplane template the provisioner uses comes from `MINKGW_DATAPLANE_*` variables plus `MINKGW_CONTROLLER_ADDR`, `MINKGW_GRPC_TLS_SECRET` and `MINKGW_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
-The controller hardcodes the gRPC listen address to `[::]:50051`, or `0.0.0.0:50051` on a node whose kernel has no IPv6. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
+The controller always listens for the config stream on `[::]:50051`, or on `0.0.0.0:50051` on a node whose kernel has no IPv6. `controller.grpcPort` changes only the port of its Service, which the dataplanes dial.
 
 ### Dataplane
+
+The provisioner sets these from the `dataplane.*` values. The chart has no value yet for `L4_IDLE_TIMEOUT_SECS`, `UDP_IDLE_TIMEOUT_SECS`, `MINKGW_EXT_AUTHZ_TIMEOUT_MS` and the `OTEL_*` variables other than the endpoint and the sampler.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -281,10 +282,13 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
 | `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied with validation warnings) |
-| `proxy_tls_cert_expiry_seconds` | Gauge | -- | TLS certificate expiry as unix timestamp |
+| `proxy_tls_cert_expiry_seconds` | Gauge | -- | Unix timestamp at which the first listener certificate expires; `0` without certificates |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
 | `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
 | `proxy_mirror_failures_total` | Counter | `service`, `reason` | Mirrored requests not sent completely, by mirror Service. Reasons: `invalid_tls`, `no_endpoint`, `busy` (128 in flight, or 64 with a streaming body), `connect`, `write`, `timeout`, `idle` (client paused its upload for 5 s), `closed` (target closed before the end of the body), `overflow` (over 1 MiB behind the primary), `aborted` (request body ended early) |
+| `proxy_upstream_pool_events_total` | Counter | `event` | Decisions of the upstream connection pool, for example `dial`, `reuse`, `h2_reuse`, `returned`, `idle_expired` |
+| `minkgw_ext_authz_requests_total` | Counter | `phase`, `protocol`, `decision` | ExternalAuth checks. Phases: `pre_routing`, `post_routing`. Decisions: `allow`, `deny`, `timeout`, `error`, `body_too_large` |
+| `minkgw_ext_authz_duration_seconds` | Histogram | `phase`, `protocol` | Duration of ExternalAuth checks |
 | `config_last_update_timestamp` | Gauge | -- | Unix timestamp of the last config update from the controller |
 | `grpc_stream_connected` | Gauge | -- | 1 if the gRPC stream to the controller is connected, 0 if disconnected |
 | `proxy_grpc_disconnected_seconds` | Gauge | -- | Seconds elapsed since the gRPC config stream disconnected (`0` while connected) |
@@ -402,7 +406,7 @@ kubectl get gateways -A
 
 **What to check**:
 - Is the controller pod running? `kubectl get pods -n minkgw`
-- Can the dataplane resolve the controller Service? The default address is `<release>-controller:50051`.
+- Can the dataplane resolve the controller Service? The default address is `<release>-minkgw-controller.<namespace>:50051`, without `-minkgw` if the release name contains `minkgw`, and with the port from `controller.grpcPort`.
 - Is there a NetworkPolicy blocking port 50051 between the components?
 
 ## Running Conformance Tests
