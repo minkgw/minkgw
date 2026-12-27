@@ -230,7 +230,7 @@ make clean       # alias for k3d-down
 
 The dataplane template the provisioner uses comes from `MINKGW_DATAPLANE_*` variables plus `MINKGW_CONTROLLER_ADDR`, `MINKGW_GRPC_TLS_SECRET` and `MINKGW_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
-The controller hardcodes the gRPC listen address to `[::]:50051`. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
+The controller hardcodes the gRPC listen address to `[::]:50051`, or `0.0.0.0:50051` on a node whose kernel has no IPv6. This is not configurable via environment variable -- change `controller.grpcPort` in the Helm values if you need a different port (though you'd also need to update the Dockerfile `EXPOSE` directive and the source).
 
 ### Dataplane
 
