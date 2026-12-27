@@ -34,9 +34,6 @@ pub const LOG_BUCKET_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 /// High bit marking a [`StalePolicyEpoch`] as superseded by a newer `enforce_policy_digest`.
 const STALE_BIT: u64 = 1 << 63;
 
-/// Maximum number of offered entries retained per `ClientHello` extension in [`ClientHelloSummary`].
-const MAX_SUMMARY_ITEMS: usize = 64;
-
 // ---------------------------------------------------------------------------
 // Bounded label enums
 // ---------------------------------------------------------------------------
@@ -307,45 +304,108 @@ pub(crate) fn extract_cert_log_metadata(cert_der: &[u8]) -> (Option<String>, Opt
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientHelloSummary {
     pub sni: Option<String>,
+    /// Deduplicated provider-supported offered named groups (bounded by provider table).
     pub named_groups: Vec<NamedGroup>,
+    /// Deduplicated provider-supported offered signature schemes (bounded by provider table).
     pub signature_schemes: Vec<SignatureScheme>,
+    /// Deduplicated provider-supported offered cipher suites (bounded by provider table).
     pub cipher_suites: Vec<CipherSuite>,
     pub has_named_groups_ext: bool,
+    pub offered_any_named_group: bool,
+    pub sample_named_group_label: &'static str,
+    pub offered_any_signature_scheme: bool,
+    pub sample_signature_scheme_label: &'static str,
+    pub offered_any_cipher_suite: bool,
+    pub sample_cipher_suite_label: &'static str,
     pub offers_tls13: bool,
 }
 
 impl ClientHelloSummary {
-    /// Construct a summary directly from offered protocol slices (useful for unit tests).
+    /// Construct a summary directly from offered protocol slices by scanning
+    /// the full offer once and retaining only deduplicated provider-supported
+    /// IDs, presence flags, and first known diagnostic labels.
     pub fn from_offered(
         sni: Option<String>,
         named_groups: Option<&[NamedGroup]>,
         signature_schemes: &[SignatureScheme],
         cipher_suites: &[CipherSuite],
     ) -> Self {
-        let offers_tls13 = cipher_suites.iter().copied().any(is_tls13_suite);
+        let provider = crate::tls::crypto_provider();
         let has_named_groups_ext = named_groups.is_some();
-        let groups = named_groups
-            .map(|g| {
-                g.iter()
-                    .copied()
-                    .take(MAX_SUMMARY_ITEMS)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+
+        let mut retained_groups = Vec::new();
+        let mut offered_any_named_group = false;
+        let mut sample_named_group_label = "other";
+        if let Some(groups) = named_groups {
+            offered_any_named_group = !groups.is_empty();
+            for &g in groups {
+                if sample_named_group_label == "other" {
+                    let lbl = kx_group_label(g);
+                    if lbl != "other" {
+                        sample_named_group_label = lbl;
+                    }
+                }
+                if provider.kx_groups.iter().any(|k| k.name() == g) && !retained_groups.contains(&g)
+                {
+                    retained_groups.push(g);
+                }
+            }
+        }
+
+        let mut retained_schemes = Vec::new();
+        let offered_any_signature_scheme = !signature_schemes.is_empty();
+        let mut sample_signature_scheme_label = "other";
+        for &s in signature_schemes {
+            if sample_signature_scheme_label == "other" {
+                let lbl = signature_scheme_label(s);
+                if lbl != "other" {
+                    sample_signature_scheme_label = lbl;
+                }
+            }
+            if provider
+                .signature_verification_algorithms
+                .mapping
+                .iter()
+                .any(|(scheme, _)| *scheme == s)
+                && !retained_schemes.contains(&s)
+            {
+                retained_schemes.push(s);
+            }
+        }
+
+        let mut retained_suites = Vec::new();
+        let offered_any_cipher_suite = !cipher_suites.is_empty();
+        let mut sample_cipher_suite_label = "other";
+        let mut offers_tls13 = false;
+        for &c in cipher_suites {
+            if is_tls13_suite(c) {
+                offers_tls13 = true;
+            }
+            if sample_cipher_suite_label == "other" {
+                let lbl = cipher_suite_label(c);
+                if lbl != "other" {
+                    sample_cipher_suite_label = lbl;
+                }
+            }
+            if provider.cipher_suites.iter().any(|cs| cs.suite() == c)
+                && !retained_suites.contains(&c)
+            {
+                retained_suites.push(c);
+            }
+        }
+
         Self {
             sni,
-            named_groups: groups,
-            signature_schemes: signature_schemes
-                .iter()
-                .copied()
-                .take(MAX_SUMMARY_ITEMS)
-                .collect(),
-            cipher_suites: cipher_suites
-                .iter()
-                .copied()
-                .take(MAX_SUMMARY_ITEMS)
-                .collect(),
+            named_groups: retained_groups,
+            signature_schemes: retained_schemes,
+            cipher_suites: retained_suites,
             has_named_groups_ext,
+            offered_any_named_group,
+            sample_named_group_label,
+            offered_any_signature_scheme,
+            sample_signature_scheme_label,
+            offered_any_cipher_suite,
+            sample_cipher_suite_label,
             offers_tls13,
         }
     }
@@ -387,55 +447,40 @@ pub fn evaluate_client_hello_audit(
     }
 
     if summary.has_named_groups_ext
-        && !summary.named_groups.is_empty()
+        && summary.offered_any_named_group
         && !summary
             .named_groups
             .iter()
             .copied()
             .any(|g| rule_set_allows_group(audit_rule_set, g))
     {
-        let label = summary
-            .named_groups
-            .iter()
-            .copied()
-            .find(|g| kx_group_label(*g) != "other")
-            .map(kx_group_label)
-            .unwrap_or("other");
-        violations.push((ViolationReason::KxGroup, label));
+        violations.push((ViolationReason::KxGroup, summary.sample_named_group_label));
     }
 
-    if !summary.signature_schemes.is_empty()
+    if summary.offered_any_signature_scheme
         && !summary
             .signature_schemes
             .iter()
             .copied()
             .any(|s| audit_rule_set.allows_scheme(s))
     {
-        let label = summary
-            .signature_schemes
-            .iter()
-            .copied()
-            .find(|s| signature_scheme_label(*s) != "other")
-            .map(signature_scheme_label)
-            .unwrap_or("other");
-        violations.push((ViolationReason::SignatureScheme, label));
+        violations.push((
+            ViolationReason::SignatureScheme,
+            summary.sample_signature_scheme_label,
+        ));
     }
 
-    if !summary.cipher_suites.is_empty()
+    if summary.offered_any_cipher_suite
         && !summary
             .cipher_suites
             .iter()
             .copied()
             .any(|c| rule_set_allows_cipher_suite(audit_rule_set, c))
     {
-        let label = summary
-            .cipher_suites
-            .iter()
-            .copied()
-            .find(|c| cipher_suite_label(*c) != "other")
-            .map(cipher_suite_label)
-            .unwrap_or("other");
-        violations.push((ViolationReason::CipherSuite, label));
+        violations.push((
+            ViolationReason::CipherSuite,
+            summary.sample_cipher_suite_label,
+        ));
     }
 
     violations
@@ -476,7 +521,7 @@ fn attribute_peer_incompatible(
         _ => {
             if let (Some(summary), Some(enforce)) = (summary, enforce) {
                 if summary.has_named_groups_ext
-                    && !summary.named_groups.is_empty()
+                    && summary.offered_any_named_group
                     && !summary
                         .named_groups
                         .iter()
@@ -485,7 +530,7 @@ fn attribute_peer_incompatible(
                 {
                     return FailureReason::KxGroup;
                 }
-                if !summary.signature_schemes.is_empty()
+                if summary.offered_any_signature_scheme
                     && !summary
                         .signature_schemes
                         .iter()
@@ -494,7 +539,7 @@ fn attribute_peer_incompatible(
                 {
                     return FailureReason::SignatureScheme;
                 }
-                if !summary.cipher_suites.is_empty()
+                if summary.offered_any_cipher_suite
                     && !summary
                         .cipher_suites
                         .iter()
@@ -518,6 +563,10 @@ pub fn attribute_frontend_handshake_error(
 ) -> FailureReason {
     if sni_blocked {
         return FailureReason::ServerCertKey;
+    }
+
+    if let Some(reason) = crate::tls_policy::extract_tls_policy_rejection_reason(err) {
+        return reason;
     }
 
     let mut current: Option<&(dyn StdError + 'static)> = Some(err);
@@ -562,7 +611,8 @@ fn attribute_tls_error(
         TlsError::PeerIncompatible(incompat) => {
             attribute_peer_incompatible(incompat, summary, enforce)
         }
-        _ => FailureReason::Other,
+        other => crate::tls_policy::extract_tls_policy_rejection_reason(other)
+            .unwrap_or(FailureReason::Other),
     }
 }
 
@@ -1556,6 +1606,273 @@ mod tests {
             LogDecision::Suppressed {
                 suppressed_total: 1
             }
+        );
+    }
+
+    #[test]
+    fn long_offers_scan_full_slice_before_truncating_diagnostics() {
+        let default_rs = CompiledRuleSet::compile(&TlsCryptoRuleSet::default()).unwrap();
+        let generic_incompat =
+            TlsError::PeerIncompatible(PeerIncompatible::EcPointsExtensionRequired);
+
+        // Cipher suites: 64 unsupported entries + allowed TLS_AES_128_GCM_SHA256 at pos 65.
+        let mut suites_ok = vec![CipherSuite::Unknown(0x0a0a); 64];
+        suites_ok.push(CipherSuite::TLS13_AES_128_GCM_SHA256);
+        let summary_cs_ok = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &suites_ok,
+        );
+        assert!(summary_cs_ok.offers_tls13);
+        assert!(
+            evaluate_client_hello_audit(&summary_cs_ok, &default_rs).is_empty(),
+            "allowed cipher suite at position 65 must not record a violation"
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_cs_ok),
+                Some(&default_rs),
+                false
+            ),
+            FailureReason::Other
+        );
+
+        let suites_bad = vec![CipherSuite::Unknown(0x0a0a); 65];
+        let summary_cs_bad = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &suites_bad,
+        );
+        assert!(
+            evaluate_client_hello_audit(&summary_cs_bad, &default_rs)
+                .iter()
+                .any(|(r, _)| *r == ViolationReason::CipherSuite),
+            "65 unsupported cipher suites must record a cipher_suite violation"
+        );
+        let tls12_rs = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_cs_bad),
+                Some(&tls12_rs),
+                false
+            ),
+            FailureReason::CipherSuite
+        );
+
+        // Named groups: 64 unsupported entries + allowed X25519 at pos 65.
+        let mut groups_ok = vec![NamedGroup::Unknown(0x0b0b); 64];
+        groups_ok.push(NamedGroup::X25519);
+        let summary_kx_ok = ClientHelloSummary::from_offered(
+            None,
+            Some(&groups_ok),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[CipherSuite::TLS13_AES_128_GCM_SHA256],
+        );
+        assert!(
+            evaluate_client_hello_audit(&summary_kx_ok, &default_rs).is_empty(),
+            "allowed kx group at position 65 must not record a violation"
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_kx_ok),
+                Some(&default_rs),
+                false
+            ),
+            FailureReason::Other
+        );
+
+        let groups_bad = vec![NamedGroup::Unknown(0x0b0b); 65];
+        let summary_kx_bad = ClientHelloSummary::from_offered(
+            None,
+            Some(&groups_bad),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[CipherSuite::TLS13_AES_128_GCM_SHA256],
+        );
+        assert_eq!(
+            evaluate_client_hello_audit(&summary_kx_bad, &default_rs),
+            vec![(ViolationReason::KxGroup, "other")]
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_kx_bad),
+                Some(&default_rs),
+                false
+            ),
+            FailureReason::KxGroup
+        );
+
+        // Signature schemes: 64 unsupported entries + allowed ecdsa_secp384r1_sha384 at pos 65.
+        let mut schemes_ok = vec![SignatureScheme::Unknown(0x0c0c); 64];
+        schemes_ok.push(SignatureScheme::ECDSA_NISTP384_SHA384);
+        let summary_sig_ok = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &schemes_ok,
+            &[CipherSuite::TLS13_AES_128_GCM_SHA256],
+        );
+        assert!(
+            evaluate_client_hello_audit(&summary_sig_ok, &default_rs).is_empty(),
+            "allowed signature scheme at position 65 must not record a violation"
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_sig_ok),
+                Some(&default_rs),
+                false
+            ),
+            FailureReason::Other
+        );
+
+        let schemes_bad = vec![SignatureScheme::Unknown(0x0c0c); 65];
+        let summary_sig_bad = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &schemes_bad,
+            &[CipherSuite::TLS13_AES_128_GCM_SHA256],
+        );
+        assert_eq!(
+            evaluate_client_hello_audit(&summary_sig_bad, &default_rs),
+            vec![(ViolationReason::SignatureScheme, "other")]
+        );
+        assert_eq!(
+            attribute_frontend_handshake_error(
+                &generic_incompat,
+                Some(&summary_sig_bad),
+                Some(&default_rs),
+                false
+            ),
+            FailureReason::SignatureScheme
+        );
+    }
+
+    #[test]
+    fn frontend_attribution_preserves_typed_policy_rejection_reasons() {
+        use rustls::pki_types::{CertificateDer, UnixTime};
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::server::danger::ClientCertVerifier;
+        use rustls::{CertificateError, DigitallySignedStruct, OtherError, RootCertStore};
+        use std::sync::Arc;
+
+        // 1. Direct and io::Error-wrapped typed rejections from PolicyClientCertVerifier.
+        let mut ca_p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_p.distinguished_name
+            .push(rcgen::DnType::CommonName, "P384 CA");
+        let ca_k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca_c = ca_p.self_signed(&ca_k).unwrap();
+
+        let mut leaf_p = rcgen::CertificateParams::new(vec!["cli.local".to_string()]).unwrap();
+        leaf_p
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "cli.local");
+        leaf_p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf_k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_c = leaf_p
+            .signed_by(&leaf_k, &rcgen::Issuer::new(ca_p, &ca_k))
+            .unwrap();
+        let leaf_der = CertificateDer::from(leaf_c.der().to_vec());
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_c.der().to_vec()))
+            .unwrap();
+        let roots = Arc::new(roots);
+
+        let enforce = Arc::new(
+            CompiledRuleSet::compile(&TlsCryptoRuleSet {
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let inner = WebPkiClientVerifier::builder_with_provider(
+            Arc::clone(&roots),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let verifier = crate::tls_policy::PolicyClientCertVerifier::from_root_store(
+            inner, &roots, enforce, false,
+        );
+
+        let cert_err = verifier
+            .verify_client_cert(&leaf_der, &[], UnixTime::now())
+            .expect_err("P-256 client leaf must be rejected");
+        assert_eq!(
+            attribute_frontend_handshake_error(&cert_err, None, None, false),
+            FailureReason::ClientCertKey
+        );
+        let io_cert_err = std::io::Error::new(std::io::ErrorKind::InvalidData, cert_err);
+        assert_eq!(
+            attribute_frontend_handshake_error(&io_cert_err, None, None, false),
+            FailureReason::ClientCertKey
+        );
+
+        let dss_bytes = {
+            // scheme (u16 BE) + sig len (u16 BE) + 64-byte dummy signature
+            let mut buf = Vec::with_capacity(4 + 64);
+            buf.extend_from_slice(&u16::from(SignatureScheme::ECDSA_NISTP256_SHA256).to_be_bytes());
+            buf.extend_from_slice(&(64u16).to_be_bytes());
+            buf.extend_from_slice(&[0u8; 64]);
+            buf
+        };
+        let dss =
+            <DigitallySignedStruct as rustls::internal::msgs::codec::Codec>::read_bytes(&dss_bytes)
+                .unwrap();
+        let sig_err = verifier
+            .verify_tls13_signature(b"msg", &leaf_der, &dss)
+            .expect_err("disallowed signature scheme must be rejected");
+        assert_eq!(
+            attribute_frontend_handshake_error(&sig_err, None, None, false),
+            FailureReason::SignatureScheme
+        );
+        let io_sig_err = std::io::Error::new(std::io::ErrorKind::InvalidData, sig_err);
+        assert_eq!(
+            attribute_frontend_handshake_error(&io_sig_err, None, None, false),
+            FailureReason::SignatureScheme
+        );
+
+        // 2. Direct TrustAnchorKey rejection.
+        let anchor_err = TlsError::InvalidCertificate(CertificateError::Other(OtherError(
+            Arc::new(crate::tls_policy::TlsPolicyRejection::new(
+                Some(FailureReason::TrustAnchorKey),
+                "trust anchor blocked",
+            )),
+        )));
+        assert_eq!(
+            attribute_frontend_handshake_error(&anchor_err, None, None, false),
+            FailureReason::TrustAnchorKey
+        );
+
+        // 3. Unrelated certificate errors remain FailureReason::Other (direct & io-wrapped).
+        let expired = TlsError::InvalidCertificate(CertificateError::Expired);
+        assert_eq!(
+            attribute_frontend_handshake_error(&expired, None, None, false),
+            FailureReason::Other
+        );
+        let io_expired = std::io::Error::new(std::io::ErrorKind::InvalidData, expired);
+        assert_eq!(
+            attribute_frontend_handshake_error(&io_expired, None, None, false),
+            FailureReason::Other
+        );
+        let non_policy_other = TlsError::InvalidCertificate(CertificateError::Other(OtherError(
+            Arc::new(std::io::Error::other("unrelated cert error")),
+        )));
+        assert_eq!(
+            attribute_frontend_handshake_error(&non_policy_other, None, None, false),
+            FailureReason::Other
         );
     }
 }
