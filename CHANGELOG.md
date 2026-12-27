@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-> **Upgrade notes (`X-Forwarded-Proto` and `X-Forwarded-Host`):** the dataplane now sets both headers on every request it proxies, from the client's connection to the Gateway, and replaces the values that the request had. If a load balancer in front of the Gateway terminates TLS and forwards plain HTTP, backends used to see its `X-Forwarded-Proto: https` and now see `http`. Set the header to `https` with a `RequestHeaderModifier` filter on those routes, or let the Gateway terminate TLS.
+> **Upgrade notes (`X-Forwarded-Proto` and `X-Forwarded-Host`):** the dataplane now sets both headers on every request, from the client's connection to the Gateway, and replaces the values that the request had. If a load balancer in front of the Gateway terminates TLS and forwards plain HTTP, backends used to see its `X-Forwarded-Proto: https` and now see `http`. Many applications answer that with a redirect to HTTPS, so clients end up in an endless **redirect loop** ("too many redirects"). Before you upgrade, set the header to `https` with a `RequestHeaderModifier` filter on those routes, or let the Gateway terminate TLS. Authorization servers (`ExternalAuth`) and header matches of routes see the new values too, and that filter runs after both: behind such a load balancer, a route that matches `X-Forwarded-Proto: https` no longer matches, and one that redirects `X-Forwarded-Proto: http` always does.
 
 ### Added
 
-- Backends receive `X-Forwarded-Proto` (`https` if the Gateway terminated TLS, otherwise `http`) and `X-Forwarded-Host` (the host the client asked for, before any rewrite), next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an HTTPS listener that builds absolute URLs linked to `http://`. A client can no longer pass its own values to a backend. A route can still change both with a `RequestHeaderModifier` filter. Mirrored requests do not get them.
+- Backends receive `X-Forwarded-Proto` (`https` if the Gateway terminated TLS, otherwise `http`) and `X-Forwarded-Host` (the host the client asked for, before any rewrite), next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an HTTPS listener that builds absolute URLs linked to `http://`. A client can no longer pass its own values to a backend or to an authorization server (`ExternalAuth`), which are both told the same. An authorization server can still replace both headers, and so can a route with a `RequestHeaderModifier` filter. Mirrored requests get them too.
 
 ### Fixed
 

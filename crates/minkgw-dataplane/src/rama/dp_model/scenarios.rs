@@ -185,7 +185,7 @@ fn a_client_cannot_name_away_what_an_authorization_server_set() {
 
 /// The backend is told the scheme of the connection and the host that the
 /// client asked for (Portus#7), on the first attempt and on a retry, under both
-/// configs. What the client claims reaches nobody.
+/// configs, and so are the authorization servers of the listener and the route. What the client claims reaches nobody.
 #[test]
 fn a_backend_is_told_the_origin_that_the_client_used() {
     let found = assert_holds(&claimed_origin());
@@ -201,6 +201,10 @@ fn a_backend_is_told_the_origin_that_the_client_used() {
         ("10.0.0.4 by b", second),
     ] {
         let kind = format!("sent to {sent} {origin}");
+        assert!(kinds.contains(&kind), "{kind} is not in {kinds:?}");
+    }
+    for origin in [first, second] {
+        let kind = format!("checked by 10.0.1.1 {origin}");
         assert!(kinds.contains(&kind), "{kind} is not in {kinds:?}");
     }
     assert!(!kinds.iter().any(|kind| kind.contains("bank")), "{kinds:?}");
@@ -327,8 +331,14 @@ fn faulty_handlers_are_found_with_their_trace() {
         (
             Mutation::KeepClaimedOrigin,
             claimed_origin(),
-            vec![Publish, Arrive],
-            "from [\\\"http\\\", \\\"http\\\"]",
+            vec![Arrive],
+            "from [\\\"http,http\\\"]",
+        ),
+        (
+            Mutation::SetOriginAfterAuth,
+            claimed_origin(),
+            vec![Arrive],
+            "from [\\\"http,http\\\"]",
         ),
         (
             Mutation::ForwardRewrittenHost,
