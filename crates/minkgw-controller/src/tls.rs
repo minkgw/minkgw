@@ -1,6 +1,11 @@
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::time::Duration;
 use tonic::transport::ServerTlsConfig;
+
+/// How long a client may take over the TLS handshake of the config stream,
+/// the limit that the data plane gives the clients of its listeners.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Paths to the controller's gRPC server certificate and its CA (`GRPC_TLS_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +40,13 @@ impl GrpcTlsPaths {
     /// The server configuration, built once during preflight so that the gRPC
     /// server need not read the files again.
     pub fn load_validated(&self) -> Result<ServerTlsConfig, String> {
+        self.load_with_handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
+    }
+
+    fn load_with_handshake_timeout(
+        &self,
+        handshake_timeout: Duration,
+    ) -> Result<ServerTlsConfig, String> {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let cert = read_non_empty("GRPC_TLS_CERT", &self.cert)?;
@@ -67,7 +79,9 @@ impl GrpcTlsPaths {
         }
 
         let identity = tonic::transport::Identity::from_pem(&cert, &key);
-        let tls_config = ServerTlsConfig::new().identity(identity);
+        let tls_config = ServerTlsConfig::new()
+            .identity(identity)
+            .timeout(handshake_timeout);
 
         // Build the tonic/rustls acceptor eagerly to catch mismatched cert/key
         // pairs before reporting standby readiness or taking the Lease.
@@ -171,6 +185,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    /// Anyone who reaches the port can open a connection and say nothing. The
+    /// handshake has a time limit, so such a connection does not stay.
+    #[tokio::test]
+    async fn a_client_that_never_starts_the_handshake_is_dropped() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = TempDirGuard::new("handshake");
+        let (cert, key) = (dir.path.join("tls.crt"), dir.path.join("tls.key"));
+        std::fs::write(&cert, TEST_CERT_PEM).unwrap();
+        std::fs::write(&key, TEST_KEY_PEM).unwrap();
+        let paths = GrpcTlsPaths {
+            cert: cert.to_string_lossy().into_owned(),
+            key: key.to_string_lossy().into_owned(),
+            ca: None,
+        };
+        let tls = paths
+            .load_with_handshake_timeout(Duration::from_millis(200))
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(Default::default());
+        let server = crate::grpc_server::ConfigServer {
+            tx,
+            store: std::sync::Arc::new(crate::store::ConfigStore::new()),
+            shutdown: Default::default(),
+            auth: crate::dataplane_auth::fake::authenticator(),
+        };
+        let serving = tokio::spawn(
+            tonic::transport::Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_service(server.into_service())
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+        );
+
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut [0u8; 1]))
+            .await
+            .expect("the server drops a client that never starts the handshake");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        serving.abort();
     }
 
     #[test]

@@ -105,6 +105,16 @@ fn room_after_a_reconnect() -> Scenario {
     }
 }
 
+/// Whoever holds a stream sends made-up tokens from its address, also when the
+/// stream's review is due and after its token has expired or its pod is gone.
+fn flood() -> Scenario {
+    Scenario {
+        name: "refused calls from a stream's address",
+        faults: &[Fault::Flood(0), Fault::Rotate(0), Fault::Delete(0)],
+        ..ONE_POD
+    }
+}
+
 fn assert_holds(scenario: &Scenario) {
     if let (_, Err((_, trace))) = check(scenario) {
         panic!("{}: {trace}", scenario.name);
@@ -136,6 +146,11 @@ fn identity_full_store() {
     assert_holds(&full_store());
 }
 
+#[test]
+fn identity_flood() {
+    assert_holds(&flood());
+}
+
 /// Each fault with a scenario that finds it and what is wrong.
 #[test]
 fn identity_deliberate_faults_are_found() {
@@ -151,6 +166,11 @@ fn identity_deliberate_faults_are_found() {
         (RecordWithoutStream, stray_reports(), "observed Reported"),
         (ForgetOnAnyClose, renewal(), "observed Held { records: {}"),
         (ForgetWithoutGrace, renewal(), "observed Held { records: {}"),
+        (
+            ReviewWaitsForItsAddress,
+            flood(),
+            "expected Review, observed Nothing",
+        ),
     ];
     for (mutation, scenario, expected) in cases {
         let (_, verdict) = mutation.during(|| check(&scenario));
@@ -179,6 +199,7 @@ fn identity_deep_needs_the_report_after_a_reconnect() {
 #[test]
 fn identity_equal_states_have_equal_futures() {
     assert_equal_futures(&renewal(), 8);
+    assert_equal_futures(&flood(), 8);
 }
 
 #[test]
@@ -208,6 +229,25 @@ fn identity_deep_every_fault() {
         budget: 3,
         max_states: 200_000,
         ..ONE_POD
+    });
+}
+
+#[test]
+#[ignore = "deep tier: run by esr-deep.yml"]
+fn identity_deep_flood() {
+    assert_holds(&Scenario {
+        faults: &[
+            Fault::Flood(0),
+            Fault::Rotate(0),
+            Fault::Delete(0),
+            Fault::Disconnect(0),
+            Fault::Report(0),
+            Fault::ApiDown,
+            Fault::Publish,
+        ],
+        budget: 3,
+        max_states: 200_000,
+        ..flood()
     });
 }
 
