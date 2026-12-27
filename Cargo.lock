@@ -2263,6 +2263,7 @@ dependencies = [
  "http",
  "k8s-openapi",
  "kube",
+ "libc",
  "log",
  "minkgw-dataplane-core",
  "minkgw-model-check",

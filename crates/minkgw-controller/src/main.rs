@@ -6,6 +6,7 @@ use minkgw_controller::descriptors;
 use minkgw_controller::grpc_server;
 use minkgw_controller::health;
 use minkgw_controller::leader_election::{LeaderElectionConfig, LeaderElector};
+use minkgw_controller::listen;
 use minkgw_controller::promotion::{
     PromotionSignals, PromotionSyncs, run_promotion_task, wait_for_promo_failure,
 };
@@ -21,6 +22,11 @@ use minkgw_controller::tls_policy;
 use minkgw_types::*;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+/// `/healthz`, `/readyz` and `/metrics`.
+const HEALTH_PORT: u16 = 8082;
+/// The config stream of the dataplanes.
+const GRPC_PORT: u16 = 50051;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -52,8 +58,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bind :8082 /healthz, /readyz, /metrics BEFORE acquire_lease() so warm
     // standby pods pass kubelet probes and never crash-loop.
     let health = Arc::new(health::ControllerHealth::new());
+    let health_listener = listen::bind_all_interfaces(HEALTH_PORT)
+        .await
+        .map_err(|e| format!("failed to bind controller health port {HEALTH_PORT}: {e}"))?;
     let (_health_addr, health_server_handle) =
-        health::spawn_health_server("[::]:8082", Arc::clone(&health)).await?;
+        health::spawn_health_server(health_listener, Arc::clone(&health)).await?;
 
     // kube-client 4 defaults `read_timeout` to None. Restore the kube 3 safety net
     // so a dead connection cannot hang a request indefinitely; watches are bounded
@@ -375,12 +384,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             rt.block_on(async move {
-                let addr = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 50051));
-                let listener = match tokio::net::TcpListener::bind(addr).await {
-                    Ok(listener) => listener,
+                let bound = listen::bind_all_interfaces(GRPC_PORT)
+                    .await
+                    .and_then(|listener| Ok((listener.local_addr()?, listener)));
+                let (addr, listener) = match bound {
+                    Ok(bound) => bound,
                     Err(e) => {
                         let _ = grpc_done_tx.send(Err(format!(
-                            "failed to bind controller gRPC listener {addr}: {e}"
+                            "failed to bind controller gRPC port {GRPC_PORT}: {e}"
                         )));
                         return;
                     }
