@@ -5,8 +5,9 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use tokio::net::TcpListener;
 
-/// Bind `port` on every interface: on `[::]`, which also accepts IPv4, or on
-/// `0.0.0.0` when the node's kernel has no IPv6 (for example `ipv6.disable=1`).
+/// Bind `port` on every interface: on `[::]`, or on `0.0.0.0` when the node's
+/// kernel has no IPv6 (for example `ipv6.disable=1`). `[::]` accepts IPv4 too
+/// unless the node sets `net.ipv6.bindv6only=1`.
 pub async fn bind_all_interfaces(port: u16) -> io::Result<TcpListener> {
     bind_with(port, TcpListener::bind).await
 }
@@ -25,7 +26,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
 
     use super::*;
 
@@ -48,7 +53,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_with_ipv6_listens_on_both_families() {
+    async fn a_node_with_ipv6_listens_on_the_ipv6_wildcard() {
         let (bound, tried) = bind_when_v6_answers(Ok(())).await;
         assert_eq!(bound.unwrap().to_string(), "[::]:8082");
         assert_eq!(tried, ["[::]:8082"]);
@@ -72,13 +77,38 @@ mod tests {
         }
     }
 
+    /// Connect to `listener` on a loopback address of either family.
+    async fn assert_accepts(listener: TcpListener, loopback: &[IpAddr]) {
+        let port = listener.local_addr().unwrap().port();
+        let addrs: Vec<_> = loopback
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(TcpStream::connect(&addrs[..]), listener.accept())
+        })
+        .await
+        .expect("a connection within 5 s")
+        .unwrap();
+    }
+
     #[tokio::test]
-    async fn the_listener_accepts_ipv4_on_this_node() {
-        let listener = bind_all_interfaces(0).await.unwrap();
-        let addr = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
-        let (client, accepted) =
-            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
-        client.unwrap();
-        accepted.unwrap();
+    async fn the_listener_accepts_connections_on_this_node() {
+        // Not every node with IPv6 has `::1` or accepts IPv4 on `[::]`.
+        let loopback = [Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()];
+        assert_accepts(bind_all_interfaces(0).await.unwrap(), &loopback).await;
+    }
+
+    #[tokio::test]
+    async fn the_fallback_listener_accepts_ipv4() {
+        let listener = bind_with(0, |addr| async move {
+            if addr.is_ipv6() {
+                return Err(io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+            }
+            TcpListener::bind(addr).await
+        })
+        .await
+        .unwrap();
+        assert_accepts(listener, &[Ipv4Addr::LOCALHOST.into()]).await;
     }
 }
