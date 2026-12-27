@@ -176,6 +176,42 @@ fn parse_protocol(s: &str) -> BackendProtocol {
     }
 }
 
+/// The name of a header that a route's modifier adds, sets or removes, unless
+/// it is malformed or one that only the proxy sets.
+fn modifier_header_name(raw: &str) -> Option<HeaderName> {
+    match HeaderName::from_bytes(raw.as_bytes()) {
+        Ok(name) if crate::plan::is_proxy_owned_header(name.as_str()) => {
+            warn!(
+                "ignoring header modifier for {name:?}: message framing and connection headers belong to the proxy"
+            );
+            None
+        }
+        Ok(name) => Some(name),
+        Err(e) => {
+            warn!("invalid header name '{}': {}, skipping", raw, e);
+            None
+        }
+    }
+}
+
+fn modifier_headers<'a>(
+    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Vec<(HeaderName, HeaderValue)> {
+    pairs
+        .into_iter()
+        .filter_map(|(raw_name, raw_value)| {
+            let name = modifier_header_name(raw_name)?;
+            match HeaderValue::from_str(raw_value) {
+                Ok(value) => Some((name, value)),
+                Err(e) => {
+                    warn!("invalid header value for '{}': {}, skipping", raw_name, e);
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
 fn parse_header_mutations_from_proto(
     mutation: &Option<minkgw_types::HeaderMutation>,
 ) -> SharedHeaderMutations {
@@ -186,39 +222,16 @@ fn parse_header_mutations_from_proto(
             Arc::new(Vec::new()),
         );
     };
-    let mut add = Vec::new();
-    for (name_str, value_str) in &m.add {
-        match (
-            HeaderName::from_bytes(name_str.as_bytes()),
-            HeaderValue::from_str(value_str),
-        ) {
-            (Ok(name), Ok(value)) => add.push((name, value)),
-            (Err(e), _) => warn!("invalid header name '{}': {}, skipping", name_str, e),
-            (_, Err(e)) => warn!("invalid header value for '{}': {}, skipping", name_str, e),
-        }
-    }
-    let mut set = Vec::new();
-    for (name_str, value_str) in &m.set {
-        match (
-            HeaderName::from_bytes(name_str.as_bytes()),
-            HeaderValue::from_str(value_str),
-        ) {
-            (Ok(name), Ok(value)) => set.push((name, value)),
-            (Err(e), _) => warn!("invalid header name '{}': {}, skipping", name_str, e),
-            (_, Err(e)) => warn!("invalid header value for '{}': {}, skipping", name_str, e),
-        }
-    }
-    let mut remove = Vec::new();
-    for name_str in &m.remove {
-        match HeaderName::from_bytes(name_str.as_bytes()) {
-            Ok(name) => remove.push(name),
-            Err(e) => warn!(
-                "invalid header name to remove '{}': {}, skipping",
-                name_str, e
-            ),
-        }
-    }
-    (Arc::new(add), Arc::new(set), Arc::new(remove))
+    let remove = m
+        .remove
+        .iter()
+        .filter_map(|raw| modifier_header_name(raw))
+        .collect();
+    (
+        Arc::new(modifier_headers(&m.add)),
+        Arc::new(modifier_headers(&m.set)),
+        Arc::new(remove),
+    )
 }
 
 fn parse_url_rewrite_from_proto(
@@ -8258,6 +8271,51 @@ mod tests {
             std::env::remove_var("GATEWAY_NAME");
         }
         assert!(state.snapshot.load().backend_client_cert.is_some());
+    }
+
+    /// A route's header modifiers reach the same request and response as an
+    /// authorization server's reply, so the same headers are out of their reach.
+    #[test]
+    fn test_header_modifiers_cannot_set_or_remove_framing_and_connection_headers() {
+        let pairs = |list: &[(&str, &str)]| {
+            list.iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let mutation = Some(minkgw_types::HeaderMutation {
+            add: pairs(&[
+                ("Transfer-Encoding", "chunked"),
+                ("Trailer", "x-sum"),
+                ("X-Added", "1"),
+            ]),
+            set: pairs(&[
+                ("Content-Length", "4"),
+                ("Connection", "upgrade"),
+                ("Upgrade", "websocket"),
+                ("Keep-Alive", "timeout=5"),
+                ("Proxy-Connection", "close"),
+                ("HTTP2-Settings", "AAMAAABkAAQAAP__"),
+                ("Expect", "100-continue"),
+                ("X-Set", "1"),
+            ]),
+            remove: vec![
+                "content-length".to_string(),
+                "TE".to_string(),
+                "X-Removed".to_string(),
+            ],
+        });
+
+        let (add, set, remove) = parse_header_mutations_from_proto(&mutation);
+
+        let names = |list: &[(HeaderName, HeaderValue)]| -> Vec<String> {
+            list.iter().map(|(name, _)| name.to_string()).collect()
+        };
+        assert_eq!(names(&add), ["x-added"]);
+        assert_eq!(names(&set), ["x-set"]);
+        assert_eq!(
+            remove.iter().map(HeaderName::as_str).collect::<Vec<_>>(),
+            ["x-removed"]
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@ fn moved() -> Requests {
         failures: 1,
         cancellations: 1,
         max_states: 5_000,
+        names_user: false,
     }
 }
 
@@ -60,6 +61,17 @@ fn claimed() -> Requests {
     Requests {
         name: "reload to a host that a listener without routes claims",
         claimed: [false, true],
+        ..moved()
+    }
+}
+
+/// Each client claims to be a user of its choice and lists that header in
+/// `Connection`. A asks at its listener and its route, B nowhere.
+fn named_user() -> Requests {
+    Requests {
+        name: "a client that names the authorization server's header",
+        auth: [BOTH, NONE],
+        names_user: true,
         ..moved()
     }
 }
@@ -96,6 +108,29 @@ fn a_request_keeps_the_config_it_arrived_with() {
     ] {
         assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
     }
+}
+
+/// What a client lists in `Connection` are its own headers. The header that an
+/// authorization server set reaches the backend as it was set, on the first
+/// attempt and on a retry, and the client's header of that name reaches nobody.
+#[test]
+fn a_client_cannot_name_away_what_an_authorization_server_set() {
+    let found = assert_holds(&named_user());
+    let kinds = kinds(&found);
+    for kind in [
+        "sent to 10.0.0.1 by a as [\"checked\"]",
+        "sent to 10.0.0.2 by a as [\"checked\"]",
+        "sent to 10.0.0.3 by b",
+        "sent to 10.0.0.4 by b",
+        "got 200 by a",
+        "got 200 by b",
+    ] {
+        assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
+    }
+    assert!(
+        !kinds.iter().any(|kind| kind.contains("client")),
+        "{kinds:?}"
+    );
 }
 
 #[test]
@@ -170,6 +205,12 @@ fn faulty_handlers_are_found_with_their_trace() {
             moved(),
             vec![Arrive, Allow(0), Unavailable(0)],
             "mirrored to 10.0.2.1",
+        ),
+        (
+            Mutation::DropNamedHeadersLast,
+            named_user(),
+            vec![Arrive, Allow(0), Allow(0)],
+            "r0 sent to 10.0.0.1 by a\"",
         ),
         (
             Mutation::OutliveListenerAuth,
@@ -259,6 +300,24 @@ fn deep_a_claimed_host_reaches_no_other_listener_through_a_rollback() {
                 ..moved()
             });
         }
+    }
+}
+
+/// Every order of auth on both sides, with a rollback, failures and
+/// cancellations.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_client_cannot_name_away_what_an_authorization_server_set() {
+    for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+        assert_holds(&Requests {
+            name: "named header, rollback",
+            auth,
+            publications: 2,
+            failures: 2,
+            cancellations: 2,
+            max_states: 100_000,
+            ..named_user()
+        });
     }
 }
 

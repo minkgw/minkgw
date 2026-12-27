@@ -470,6 +470,14 @@ impl ProxyService {
         choices: &mut (impl Choices + Send),
     ) -> Response {
         let start = Instant::now();
+        // Before any filter sets a header: `Connection` is about the client's.
+        #[cfg(all(test, not(coverage)))]
+        let before_filters = !Mutation::DropNamedHeadersLast.is_active();
+        #[cfg(not(all(test, not(coverage))))]
+        let before_filters = true;
+        if before_filters {
+            drop_nominated_headers(req.headers_mut());
+        }
 
         let socket = req
             .extensions()
@@ -1569,6 +1577,61 @@ fn status_response(status: StatusCode) -> Response {
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 
+/// Whether a `Connection` token is one of its options, or a header that a
+/// peer may not name away, and so not the name of a header to drop.
+fn is_connection_option(token: &str) -> bool {
+    [
+        "close",
+        "keep-alive",
+        "connection",
+        "proxy-connection",
+        "te",
+        "upgrade",
+        "host",
+        "content-length",
+        "transfer-encoding",
+    ]
+    .iter()
+    .any(|option| token.eq_ignore_ascii_case(option))
+}
+
+fn connection_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(CONNECTION)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// Drop the headers that `Connection` names (RFC 9110 §7.6.1) and take their
+/// names out of it, so that it names only what its sender sent: a header that
+/// is set later, such as an authorization server's, is not the sender's to
+/// remove.
+fn drop_nominated_headers(headers: &mut HeaderMap) {
+    if connection_tokens(headers).all(is_connection_option) {
+        return;
+    }
+    let (options, nominated): (Vec<String>, Vec<String>) = connection_tokens(headers)
+        .map(str::to_owned)
+        .partition(|token| is_connection_option(token));
+    for name in nominated
+        .iter()
+        .filter_map(|token| HeaderName::from_bytes(token.as_bytes()).ok())
+    {
+        headers.remove(&name);
+    }
+    match HeaderValue::from_str(&options.join(", ")) {
+        Ok(value) if !options.is_empty() => {
+            headers.insert(CONNECTION, value);
+        }
+        _ => {
+            headers.remove(CONNECTION);
+        }
+    }
+}
+
 /// Strip RFC 9110 §7.6.1 hop-by-hop headers (plus `Proxy-Connection`) so
 /// downstream `Connection: close` does not poison upstream keep-alive pooling
 /// or emit invalid connection headers on HTTP/2. Framing headers (`Host`,
@@ -1578,34 +1641,7 @@ fn strip_hop_by_hop_headers(
     preserve_upgrade: bool,
     preserve_te_trailers: bool,
 ) {
-    let mut nominated: Option<Vec<HeaderName>> = None;
-    for value in headers.get_all(CONNECTION) {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        for token in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            if token.eq_ignore_ascii_case("close")
-                || token.eq_ignore_ascii_case("keep-alive")
-                || token.eq_ignore_ascii_case("connection")
-                || token.eq_ignore_ascii_case("proxy-connection")
-                || token.eq_ignore_ascii_case("te")
-                || token.eq_ignore_ascii_case("upgrade")
-                || token.eq_ignore_ascii_case("host")
-                || token.eq_ignore_ascii_case("content-length")
-                || token.eq_ignore_ascii_case("transfer-encoding")
-            {
-                continue;
-            }
-            if let Ok(name) = HeaderName::from_bytes(token.as_bytes()) {
-                nominated.get_or_insert_with(Vec::new).push(name);
-            }
-        }
-    }
-    if let Some(names) = nominated {
-        for name in names {
-            headers.remove(&name);
-        }
-    }
+    drop_nominated_headers(headers);
 
     headers.remove(CONNECTION);
     if preserve_upgrade {
@@ -6038,6 +6074,46 @@ mod tests {
 
         assert_eq!(auth_hits.load(Ordering::SeqCst), 5);
         assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn drop_nominated_headers_removes_what_connection_names_and_keeps_its_options() {
+        let mut h = HeaderMap::new();
+        h.append(
+            CONNECTION,
+            HeaderValue::from_static("Upgrade, x-hop-a, Content-Length"),
+        );
+        h.append(CONNECTION, HeaderValue::from_static("X-Hop-B"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        h.insert("x-hop-a", HeaderValue::from_static("drop-me"));
+        h.insert("x-hop-b", HeaderValue::from_static("drop-me-too"));
+        h.insert("x-request-id", HeaderValue::from_static("keep-me"));
+
+        drop_nominated_headers(&mut h);
+
+        // The names are gone from `Connection`, so a header of that name which
+        // is set from here on stays.
+        let connection: Vec<_> = h.get_all(CONNECTION).iter().collect();
+        assert_eq!(connection, ["Upgrade, Content-Length"]);
+        assert!(!h.contains_key("x-hop-a") && !h.contains_key("x-hop-b"));
+        assert_eq!(h.get(UPGRADE).unwrap(), "websocket");
+        assert_eq!(h.get(CONTENT_LENGTH).unwrap(), "5");
+        assert_eq!(h.get("x-request-id").unwrap(), "keep-me");
+
+        // `Connection` goes when it named nothing but headers.
+        let mut only_names = HeaderMap::new();
+        only_names.insert(CONNECTION, HeaderValue::from_static("x-hop-a"));
+        only_names.insert("x-hop-a", HeaderValue::from_static("drop-me"));
+        drop_nominated_headers(&mut only_names);
+        assert!(only_names.is_empty());
+
+        // It is left as sent when it names none.
+        let mut options = HeaderMap::new();
+        options.append(CONNECTION, HeaderValue::from_static("keep-alive"));
+        options.append(CONNECTION, HeaderValue::from_static("Upgrade"));
+        drop_nominated_headers(&mut options);
+        assert_eq!(options.get_all(CONNECTION).iter().count(), 2);
     }
 
     #[test]

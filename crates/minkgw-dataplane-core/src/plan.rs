@@ -151,6 +151,31 @@ pub struct HeaderMutations {
     pub then: Option<HeaderMutationSet>,
 }
 
+/// Headers that frame an HTTP message or control its connection. Only the
+/// proxy decides them, so neither an authorization server's reply nor a
+/// route's header modifiers may set or remove them: honouring them let a
+/// message carry a length other than its body's, stalled a request, or
+/// switched a backend connection to a protocol the client never asked for.
+const PROXY_OWNED_HEADERS: [&str; 10] = [
+    "content-length",
+    "transfer-encoding",
+    "te",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-connection",
+    "trailer",
+    "http2-settings",
+    "expect",
+];
+
+/// Whether `name` is one of the headers that only the proxy sets.
+pub fn is_proxy_owned_header(name: &str) -> bool {
+    PROXY_OWNED_HEADERS
+        .iter()
+        .any(|owned| name.eq_ignore_ascii_case(owned))
+}
+
 /// The header operations a stack's request/response object must offer so
 /// the core can apply mutations to it. `http::HeaderMap` implements it; a
 /// stack whose header type is not a plain map wraps it.

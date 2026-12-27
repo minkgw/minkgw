@@ -1943,6 +1943,16 @@ fn auth_route_snapshot(
 /// Sends `POST /` with an 11-byte body through an ExternalAuth filter whose
 /// server allows with `ok`, and returns the raw bytes the backend received.
 async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) -> Vec<u8> {
+    raw_upstream_bytes_after_auth_of(pre_routing, ok, &[]).await
+}
+
+/// Like [`raw_upstream_bytes_after_auth`], for a request that also carries
+/// `client_headers`.
+async fn raw_upstream_bytes_after_auth_of(
+    pre_routing: bool,
+    ok: OkHttpResponse,
+    client_headers: &[(&str, &str)],
+) -> Vec<u8> {
     let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(move |_| {
         let ok = ok.clone();
         Box::pin(async move { Ok(tonic::Response::new(ok_response(ok))) })
@@ -1956,12 +1966,17 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
         auth_addr,
         backend_addr,
     ));
-    let req = Request::builder()
-        .method("POST")
-        .version(Version::HTTP_11)
-        .uri("http://app.example.com/submit")
-        .header("host", "app.example.com")
-        .header("content-length", "11")
+    let req = client_headers
+        .iter()
+        .fold(
+            Request::builder()
+                .method("POST")
+                .version(Version::HTTP_11)
+                .uri("http://app.example.com/submit")
+                .header("host", "app.example.com")
+                .header("content-length", "11"),
+            |req, (name, value)| req.header(*name, *value),
+        )
         .body(Body::from("hello world"))
         .unwrap();
     let resp = tokio::time::timeout(Duration::from_secs(10), proxy.handle(req))
@@ -1987,6 +2002,49 @@ async fn raw_upstream_bytes_after_auth(pre_routing: bool, ok: OkHttpResponse) ->
         "expected exactly one backend connection"
     );
     raw
+}
+
+/// `Connection` names the client's own hop-by-hop headers. It must not reach
+/// what the authorization server set afterwards: a client could otherwise have
+/// the identity header or the exchanged credential removed from a request
+/// that was allowed because of it.
+#[tokio::test]
+async fn scenario_16_client_connection_header_cannot_remove_headers_the_auth_server_set() {
+    for pre_routing in [true, false] {
+        let ok = OkHttpResponse {
+            headers: vec![
+                envoy_hv("x-auth-user", "alice", Some(false)),
+                envoy_hv("authorization", "Bearer exchanged", Some(false)),
+            ],
+            ..Default::default()
+        };
+        let raw = raw_upstream_bytes_after_auth_of(
+            pre_routing,
+            ok,
+            &[
+                ("connection", "X-Auth-User, authorization, x-client-hop"),
+                ("x-auth-user", "mallory"),
+                ("x-client-hop", "1"),
+            ],
+        )
+        .await;
+        let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        let head = head.split("\r\n\r\n").next().unwrap_or_default();
+        // Whole lines, wherever in the head they are.
+        let has_line = |line: &str| head.split("\r\n").any(|l| l == line);
+
+        assert!(
+            has_line("x-auth-user: alice"),
+            "pre_routing={pre_routing}: the identity header is missing: {head}"
+        );
+        assert!(
+            has_line("authorization: bearer exchanged"),
+            "pre_routing={pre_routing}: the exchanged credential is missing: {head}"
+        );
+        // The client's own headers that it named are still dropped.
+        assert!(!head.contains("mallory") && !head.contains("x-client-hop"));
+        assert!(!head.split("\r\n").any(|l| l.starts_with("connection:")));
+    }
 }
 
 #[tokio::test]

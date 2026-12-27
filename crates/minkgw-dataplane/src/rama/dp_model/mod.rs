@@ -35,6 +35,9 @@ pub(super) enum Mutation {
     RetryInNewestSnapshot,
     /// Mirror each attempt instead of each request.
     MirrorEveryAttempt,
+    /// Drop the headers that the client's `Connection` names when the request
+    /// is sent, after the filters have run, as up to `0.8.0`.
+    DropNamedHeadersLast,
     /// Go on with a request whose client has left during listener auth.
     OutliveListenerAuth,
     /// The same during route auth.
