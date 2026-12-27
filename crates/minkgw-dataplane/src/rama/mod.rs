@@ -1,6 +1,8 @@
 //! The Rama network stack: turns a [`Bootstrap`] into a running proxy on one
 //! multi-thread tokio runtime.
 
+#[cfg(test)]
+mod bad_body_tests;
 mod client;
 #[cfg(test)]
 mod connect_timeout_tests;

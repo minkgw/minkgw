@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -181,7 +181,7 @@ struct Incoming {
     uri: Uri,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum AttemptError {
     /// Nothing reached the backend: the dial or the TLS handshake failed, or
     /// they took longer than the `ConnectLimit`.
@@ -194,6 +194,8 @@ enum AttemptError {
     Exchange(String),
     /// The request body grew past the route's limit while streaming.
     BodyTooLarge,
+    /// The client broke its request body or cut it off.
+    BadBody(String),
 }
 
 fn socket_addr_from_rama(addr: rama::net::address::SocketAddress) -> SocketAddr {
@@ -222,6 +224,49 @@ impl BufferedBody {
             None => body,
         }
     }
+}
+
+/// The client's request body on its way to the backend. It notes why it ended
+/// early, because an HTTP/2 connection reports that only as a reset stream.
+struct ClientBody {
+    inner: Body,
+    fault: Arc<OnceLock<AttemptError>>,
+}
+
+impl StreamingBody for ClientBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx).map_err(Into::into);
+        if let Poll::Ready(Some(Err(e))) = &polled {
+            let _ = self.fault.set(match classify(e) {
+                AttemptError::BodyTooLarge => AttemptError::BodyTooLarge,
+                _ => AttemptError::BadBody(e.to_string()),
+            });
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// An answer to a request whose body was not read to its end. The rest of the
+/// body would otherwise be parsed as the next request on this connection.
+fn unread_body_response(status: StatusCode) -> Response {
+    let mut resp = status_response(status);
+    resp.headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 /// The request body on its way to the primary, copied to the mirrors.
@@ -984,6 +1029,16 @@ impl ProxyService {
         } else {
             body
         };
+        let mut body_fault = None;
+        let body = if body.is_end_stream() {
+            body
+        } else {
+            let fault = body_fault.insert(Arc::default());
+            Body::new(ClientBody {
+                inner: body,
+                fault: Arc::clone(fault),
+            })
+        };
         let method = parts.method;
         let version = parts.version;
         let uri = parts.uri;
@@ -1076,7 +1131,7 @@ impl ProxyService {
                         self.mirror(mirrors, &body);
                         buffered = Some(body);
                     }
-                    Err(_) => return Ok(status_response(StatusCode::BAD_REQUEST)),
+                    Err(_) => return Ok(unread_body_response(StatusCode::BAD_REQUEST)),
                 }
             } else if mirrors.is_empty() {
                 streaming = Some(body);
@@ -1148,7 +1203,11 @@ impl ProxyService {
             });
             let (upstream, target) =
                 self.upstream_request(&incoming, attempt_uri, attempt_headers, plan, backend, body);
-            match self.attempt(upstream, target, attempt_deadline).await {
+            let attempt = self.attempt(upstream, target, attempt_deadline).await;
+            match attempt.map_err(|e| {
+                let fault = body_fault.as_ref().and_then(|fault| fault.get());
+                fault.cloned().unwrap_or(e)
+            }) {
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     if let Some(out) = self.outliers.responded(pool, &backend, status) {
@@ -1218,12 +1277,11 @@ impl ProxyService {
                     break (status_response(StatusCode::BAD_GATEWAY), None);
                 }
                 Err(AttemptError::BodyTooLarge) => {
-                    let mut resp = status_response(StatusCode::PAYLOAD_TOO_LARGE);
-                    // The unread remainder of the body would otherwise be
-                    // parsed as the next request on this connection.
-                    resp.headers_mut()
-                        .insert(CONNECTION, HeaderValue::from_static("close"));
-                    break (resp, None);
+                    break (unread_body_response(StatusCode::PAYLOAD_TOO_LARGE), None);
+                }
+                Err(AttemptError::BadBody(why)) => {
+                    log::debug!("request to {} abandoned: {why}", plan.service_name);
+                    break (unread_body_response(StatusCode::BAD_REQUEST), None);
                 }
             }
         };
