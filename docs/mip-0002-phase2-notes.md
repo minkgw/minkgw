@@ -26,9 +26,10 @@ Modeled after the [MIP-0004 Phase 1](./mip-0004-phase1-notes.md) and
 
 | PR | Branch | Content |
 |---|---|---|
-| `2.0` | `agy/mip-0002-p2-0-v080-auth-notes` | Docs: `v0.8.0` SA-token config-stream auth updates in [`mip-0002-ca.md`](./mip-0002-ca.md) and these Phase 2 notes |
-| `2a` | `agy/mip-0002-p2a-spki-policy-core` | Shared `minkgw_types::spki`, `CompiledTlsPolicy`, `PolicySigningKey`, `PolicyClientCertVerifier`, `PolicyServerCertVerifier`, `NoChainCheckVerifier` |
-| `2b` | `agy/mip-0002-p2b-frontend-https-l4-enforce` | Frontend HTTPS `PortServerConfigs`, `SniCertResolver` multi-cert-ready map + tombstones, `P-384` bootstrap cert, fresh resumption keys, prebuilt `TLSRoute` Terminate `ServerConfig` + upstream leg |
+| `2.0` | `agy/mip-0002-p2-0-v080-auth-notes` | **Merged ([PR #122](https://github.com/minkgw/minkgw/pull/122), `dde7c57de3139492dbbf32f0492ccb2d9bb0fc79`):** Docs: `v0.8.0` SA-token config-stream auth updates in [`mip-0002-ca.md`](./mip-0002-ca.md) and these Phase 2 notes |
+| `4a-helm` | `agy/mip-0002-p4a-helm-parameters-ref` | **Merged ([PR #124](https://github.com/minkgw/minkgw/pull/124), `d7d329bcc11ef926d4e6356f9194929df1ac9012`):** Opt-in Helm `controller.parametersRef` and starter `tlsPolicy` `ConfigMap` |
+| `2a` | `agy/mip-0002-p2a-spki-policy-core` | **Merged ([PR #123](https://github.com/minkgw/minkgw/pull/123), `96623d282810276355497c21afead2e5d750deff`):** Shared `minkgw_types::spki`, `CompiledTlsPolicy`, `PolicySigningKey`, `PolicyClientCertVerifier`, `PolicyServerCertVerifier`, `NoChainCheckVerifier` |
+| `2b` | `agy/mip-0002-p2b-frontend-https-l4-enforce` | Frontend HTTPS `PortServerConfigs`, `SniCertResolver` multi-cert-ready map + tombstones, `P-384` bootstrap cert, fresh resumption keys, prebuilt `TLSRoute` Terminate `ServerConfig` + upstream leg, legacy `v0.8.0` `audit` ignore-with-warning in `CompiledTlsPolicy::compile_from_proto`, and `PolicySigningKey` scheme-recording assertion in the PKCS#1 TLS 1.2 cap test |
 | `2c` | `agy/mip-0002-p2c-unified-backend-tls` | Unified `tokio_rustls::TlsConnector`, `RequestMirror`/`ext_authz`, `Tls12Resumption::Disabled` + `client_identity_withheld`, prompt `Upstream::h2` policy-key retirement |
 | `2d` | `agy/mip-0002-p2d-enable-enforce-and-verification` | Flip `CONTROLLER_SUPPORTS_ENFORCE = true`, enable dataplane `enforce` gate, `esr_model`/`esr_replay`/`dp_model`/real `v0.8.0` skew tests, `perf-gate` |
 
