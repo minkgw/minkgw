@@ -1923,7 +1923,7 @@ fn apply_config_inner(
     state: &ProxyState,
     gateway: (&str, &str),
 ) -> Result<(), String> {
-    let result = publish_config_for_gateway(&config, state, gateway);
+    let result = publish_config(&config, state, gateway);
 
     // SEC F-11: Zeroize credential fields in proto before dropping, so
     // sensitive material does not linger in freed memory.
@@ -1941,13 +1941,7 @@ fn apply_config_inner(
     result
 }
 
-#[allow(dead_code)]
-fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> Result<(), String> {
-    let (gw_ns, gw_name) = gateway_identity();
-    publish_config_for_gateway(config, state, (&gw_ns, &gw_name))
-}
-
-fn publish_config_for_gateway(
+fn publish_config(
     config: &minkgw_types::CompiledConfig,
     state: &ProxyState,
     gateway: (&str, &str),
