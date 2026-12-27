@@ -558,6 +558,9 @@ pub(crate) fn check_sim_with_mode(
             if let Err(msg) = properties::check_backend_tls_applied(&sim.cluster, &sim.store) {
                 errs.push(msg);
             }
+            if let Err(msg) = properties::check_backend_endpoints(&sim.cluster, &sim.store) {
+                errs.push(msg);
+            }
             errs
         },
     );

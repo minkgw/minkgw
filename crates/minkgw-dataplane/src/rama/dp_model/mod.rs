@@ -44,6 +44,10 @@ pub(super) enum Mutation {
     /// Drop the headers that the client's `Connection` names when the request
     /// is sent, after the filters have run, as up to `0.8.0`.
     DropNamedHeadersLast,
+    /// Keep the `X-Forwarded-Proto` and `X-Forwarded-Host` that a client sent.
+    KeepClaimedOrigin,
+    /// Give the backend the host that the route rewrites to as the client's.
+    ForwardRewrittenHost,
     /// Go on with a request whose client has left during listener auth.
     OutliveListenerAuth,
     /// The same during route auth.

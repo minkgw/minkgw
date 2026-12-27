@@ -2576,24 +2576,30 @@ pub(super) mod tests {
             "infra",
             "slice-1",
             "minkgw-gw-abcdef12",
-            Some("uid-a".into()),
             vec![],
-            BTreeMap::new(),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("uid-a".into()),
+                ports: BTreeMap::new(),
+                port_names: Default::default(),
+            },
         );
         assert!(!service_has_ready_endpoints(&store, &svc));
         store.update_endpointslice(
             "infra",
             "slice-1",
             "minkgw-gw-abcdef12",
-            Some("uid-a".into()),
             vec![],
-            BTreeMap::from([(
-                443,
-                vec![minkgw_types::BackendEndpoint {
-                    address: "10.42.0.9".into(),
-                    port: 443,
-                }],
-            )]),
+            crate::store::SliceEndpoints {
+                owner_service_uid: Some("uid-a".into()),
+                ports: BTreeMap::from([(
+                    443,
+                    vec![minkgw_types::BackendEndpoint {
+                        address: "10.42.0.9".into(),
+                        port: 443,
+                    }],
+                )]),
+                port_names: Default::default(),
+            },
         );
         // Unobserved Service UID must stay withheld until Service reconcile records it.
         assert!(!service_has_ready_endpoints(&store, &svc));

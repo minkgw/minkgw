@@ -8,7 +8,7 @@
 //! container port 3000) produce empty BackendGroups and 503 responses.
 
 use super::{ReconcileContext, ReconcileError};
-use crate::store::{ConfigStore, Event, NamespacedName, ServiceKey};
+use crate::store::{ConfigStore, Event, NAMED_TARGET_PORT, NamespacedName, ServiceKey};
 use k8s_openapi::api::core::v1::Service;
 use kube::runtime::controller::Action;
 use std::sync::Arc;
@@ -51,18 +51,15 @@ pub fn reconcile_service_inner(svc: &Service, store: &ConfigStore) -> Result<(),
                 _ => continue,
             };
 
-            // Resolve target port: can be a number or a named port.
-            // For our purposes, we only handle numeric target ports.
-            // If targetPort is unset, it defaults to the service port.
+            // If targetPort is unset, it defaults to the service port. One that
+            // is a name is resolved from the EndpointSlices, because only the
+            // pods have its number: see `ConfigStore::backend_endpoints`.
             let target_port = match &port.target_port {
                 Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p)) => {
                     *p as u16
                 }
                 Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(_)) => {
-                    // Named target port — we can't resolve this without pod spec.
-                    // Skip; the EndpointSlice already uses the resolved numeric port.
-                    // Fall back to assuming service_port == target_port.
-                    service_port
+                    NAMED_TARGET_PORT
                 }
                 None => service_port,
             };
@@ -543,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn test_named_target_port_falls_back_to_service_port() {
+    fn test_named_target_port_is_left_to_the_endpoint_slices() {
         let store = make_store();
         let svc = make_service(
             "backend",
@@ -562,8 +559,11 @@ mod tests {
             name: "backend".to_string(),
             port: 8080,
         };
-        // Named target port can't be resolved, defaults to service port
-        assert_eq!(*store.service_port_map.get(&key).unwrap(), 8080);
+        // Not the Service port, which could be another port of the pods.
+        assert_eq!(
+            *store.service_port_map.get(&key).unwrap(),
+            NAMED_TARGET_PORT
+        );
     }
 
     /// #64: deleting a Service must clear its `store.endpoints` entries and

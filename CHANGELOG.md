@@ -6,8 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+> **Upgrade notes (`X-Forwarded-Proto` and `X-Forwarded-Host`):** the dataplane now sets both headers on every request it proxies, from the client's connection to the Gateway, and replaces the values that the request had. If a load balancer in front of the Gateway terminates TLS and forwards plain HTTP, backends used to see its `X-Forwarded-Proto: https` and now see `http`. Set the header to `https` with a `RequestHeaderModifier` filter on those routes, or let the Gateway terminate TLS.
+
+### Added
+
+- Backends receive `X-Forwarded-Proto` (`https` if the Gateway terminated TLS, otherwise `http`) and `X-Forwarded-Host` (the host the client asked for, before any rewrite), next to `X-Forwarded-For` and `X-Real-IP`. Without them, an application behind an HTTPS listener that builds absolute URLs linked to `http://`. A client can no longer pass its own values to a backend. A route can still change both with a `RequestHeaderModifier` filter. Mirrored requests do not get them.
+
 ### Fixed
 
+- A Service port whose `targetPort` is a name now works when the container port has another number, for example `port: 80, targetPort: http` with container port `9292`. The controller took the Service port for the container port and found no endpoints, so every request got an empty 500, although the route was reported as `ResolvedRefs`. If another port of the pods had that number, requests went there instead. Endpoints are now selected by the port name in each EndpointSlice, as kube-proxy does, also while a rollout changes the container port behind the name. This applies to all route kinds.
 - The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless its network namespace sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
 
 ## [0.8.1] - 2026-12-27

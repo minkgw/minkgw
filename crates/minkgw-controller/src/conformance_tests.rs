@@ -8374,4 +8374,209 @@ mod tests {
             );
         }
     }
+
+    // =======================================================================
+    // Service targetPort resolution. As kube-proxy does, the endpoints of a
+    // Service port are the EndpointSlice ports that carry its name.
+    // =======================================================================
+
+    /// Reconcile Service `apps/app` with `ports`.
+    fn apply_service(store: &ConfigStore, ports: serde_json::Value) {
+        let svc = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "apps", "name": "app"},
+            "spec": {"ports": ports}
+        }))
+        .unwrap();
+        crate::reconcilers::service::reconcile_service_inner(&svc, store).unwrap();
+    }
+
+    /// Reconcile an EndpointSlice of `apps/app` with one pod, ready or not.
+    fn apply_slice(
+        store: &ConfigStore,
+        name: &str,
+        ports: serde_json::Value,
+        address: &str,
+        ready: bool,
+    ) {
+        let slice = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "namespace": "apps", "name": name,
+                "labels": {"kubernetes.io/service-name": "app"}
+            },
+            "addressType": "IPv4",
+            "ports": ports,
+            "endpoints": [{"addresses": [address], "conditions": {"ready": ready}}]
+        }))
+        .unwrap();
+        crate::reconcilers::endpointslice::reconcile_endpointslice_inner(&slice, store).unwrap();
+    }
+
+    /// A store with an HTTPRoute to each of `ports` of `apps/app`.
+    fn store_routing_to_app(ports: &[u16]) -> ConfigStore {
+        let store = empty_store();
+        let parent = setup_gateway_no_hostname(&store, "apps", "gw");
+        for port in ports {
+            add_http_route_with_exact_path_and_port(
+                &store,
+                "apps",
+                &format!("route-{port}"),
+                parent.clone(),
+                "app.example.test",
+                &format!("/{port}"),
+                "app",
+                *port,
+            );
+        }
+        // The helper's own endpoints; the slices of the test are to give them.
+        store.endpoints.clear();
+        store
+    }
+
+    /// The `address:port` list the data plane dials for a port of `apps/app`.
+    fn dialled(store: &ConfigStore, port: u16) -> Vec<String> {
+        let config = compile_config(store);
+        let backend = config
+            .backends
+            .iter()
+            .find(|b| b.service_name == "app" && b.port == u32::from(port))
+            .expect("the route's backend is compiled");
+        backend
+            .endpoints
+            .iter()
+            .map(|e| format!("{}:{}", e.address, e.port))
+            .collect()
+    }
+
+    /// Portus#6: `port: 80, targetPort: http` (container port 9292) compiled to
+    /// a backend without endpoints, so every request got an empty 500.
+    #[test]
+    fn test_e2e_named_target_port_dials_the_container_port() {
+        use serde_json::json;
+        let ports = json!([
+            {"name": "http", "port": 80, "targetPort": "web"},
+            {"name": "admin", "port": 81, "targetPort": "admin"}
+        ]);
+        let slice_ports = json!([{"name": "http", "port": 9292}, {"name": "admin", "port": 9393}]);
+        for slice_first in [false, true] {
+            let store = store_routing_to_app(&[80, 81]);
+            if slice_first {
+                apply_slice(&store, "app-1", slice_ports.clone(), "10.0.0.1", true);
+                apply_service(&store, ports.clone());
+            } else {
+                apply_service(&store, ports.clone());
+                apply_slice(&store, "app-1", slice_ports.clone(), "10.0.0.1", true);
+            }
+            assert_eq!(dialled(&store, 80), ["10.0.0.1:9292"], "{slice_first}");
+            assert_eq!(dialled(&store, 81), ["10.0.0.1:9393"], "{slice_first}");
+        }
+    }
+
+    #[test]
+    fn test_e2e_named_target_port_of_an_unnamed_service_port() {
+        use serde_json::json;
+        // The API server returns the port name of such a slice as "" or not at all.
+        for slice_port in [json!([{"port": 9292}]), json!([{"name": "", "port": 9292}])] {
+            let store = store_routing_to_app(&[80]);
+            apply_service(&store, json!([{"port": 80, "targetPort": "http"}]));
+            apply_slice(&store, "app-1", slice_port, "10.0.0.1", true);
+            assert_eq!(dialled(&store, 80), ["10.0.0.1:9292"]);
+        }
+    }
+
+    /// A rollout that changes the container port behind a name: old and new
+    /// pods are in separate slices, and each is dialled on its own port.
+    #[test]
+    fn test_e2e_named_target_port_differs_between_slices_during_a_rollout() {
+        use serde_json::json;
+        let store = store_routing_to_app(&[80]);
+        apply_service(
+            &store,
+            json!([{"name": "http", "port": 80, "targetPort": "web"}]),
+        );
+        let old = json!([{"name": "http", "port": 9292}]);
+        apply_slice(&store, "app-old", old.clone(), "10.0.0.1", true);
+        let new = json!([{"name": "http", "port": 9393}]);
+        apply_slice(&store, "app-new", new, "10.0.0.2", true);
+        assert_eq!(dialled(&store, 80), ["10.0.0.1:9292", "10.0.0.2:9393"]);
+
+        apply_slice(&store, "app-old", old, "10.0.0.1", false);
+        assert_eq!(dialled(&store, 80), ["10.0.0.2:9393"]);
+        store.evict_endpointslice("apps", "app-new");
+        assert!(dialled(&store, 80).is_empty());
+    }
+
+    /// Pods without the named port leave it out of the slice. The Service port
+    /// number must not then select another port's endpoints.
+    #[test]
+    fn test_e2e_unresolved_named_target_port_never_dials_another_port() {
+        use serde_json::json;
+        let store = store_routing_to_app(&[80, 81]);
+        apply_service(
+            &store,
+            json!([
+                {"name": "http", "port": 80, "targetPort": "missing"},
+                {"name": "admin", "port": 81, "targetPort": 80}
+            ]),
+        );
+        let slice_ports = json!([{"name": "admin", "port": 80}]);
+        apply_slice(&store, "app-1", slice_ports, "10.0.0.1", true);
+        assert!(dialled(&store, 80).is_empty());
+        assert_eq!(dialled(&store, 81), ["10.0.0.1:80"]);
+    }
+
+    /// The names of two ports swap while the set of `address:port` stays the
+    /// same: that must still wake the compiler.
+    #[test]
+    fn test_e2e_swapped_port_names_recompile() {
+        use serde_json::json;
+        let store = store_routing_to_app(&[80]);
+        apply_service(
+            &store,
+            json!([{"name": "http", "port": 80, "targetPort": "web"}]),
+        );
+        let ports = json!([{"name": "http", "port": 9292}, {"name": "admin", "port": 9393}]);
+        apply_slice(&store, "app-1", ports, "10.0.0.1", true);
+        store.take_dirty();
+        let swapped = json!([{"name": "http", "port": 9393}, {"name": "admin", "port": 9292}]);
+        apply_slice(&store, "app-1", swapped.clone(), "10.0.0.1", true);
+        assert!(store.take_dirty());
+        assert_eq!(dialled(&store, 80), ["10.0.0.1:9393"]);
+        apply_slice(&store, "app-1", swapped, "10.0.0.1", true);
+        assert!(!store.take_dirty(), "an unchanged slice does not");
+    }
+
+    /// Deleting the Service withdraws the endpoints; its surviving manual slice
+    /// serves again as soon as the Service returns.
+    #[test]
+    fn test_e2e_named_target_port_across_service_deletion() {
+        use serde_json::json;
+        let store = store_routing_to_app(&[80]);
+        let ports = json!([{"name": "http", "port": 80, "targetPort": "web"}]);
+        apply_service(&store, ports.clone());
+        let slice_ports = json!([{"name": "http", "port": 9292}]);
+        apply_slice(&store, "app-1", slice_ports, "10.0.0.1", true);
+        crate::reconcilers::service::forget(&store, "apps", "app");
+        assert!(dialled(&store, 80).is_empty());
+        apply_service(&store, ports);
+        assert_eq!(dialled(&store, 80), ["10.0.0.1:9292"]);
+    }
+
+    /// Numeric and unset targetPorts keep working, also with a manual slice
+    /// whose ports do not carry the Service port's name.
+    #[test]
+    fn test_e2e_numeric_and_unset_target_ports_are_unchanged() {
+        use serde_json::json;
+        let store = store_routing_to_app(&[8080, 5000]);
+        apply_service(
+            &store,
+            json!([{"name": "http", "port": 8080, "targetPort": 3000}, {"name": "raw", "port": 5000}]),
+        );
+        for names in [["http", "raw"], ["other", "names"]] {
+            let slice_ports =
+                json!([{"name": names[0], "port": 3000}, {"name": names[1], "port": 5000}]);
+            apply_slice(&store, "app-1", slice_ports, "10.0.0.1", true);
+            assert_eq!(dialled(&store, 8080), ["10.0.0.1:3000"], "{names:?}");
+            assert_eq!(dialled(&store, 5000), ["10.0.0.1:5000"], "{names:?}");
+        }
+    }
 }
