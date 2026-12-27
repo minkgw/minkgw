@@ -5,7 +5,7 @@
 //! Validates CA certificate references (ConfigMap lookup), handles conflict
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
-use super::policy_common::{find_winner_key, resolve_conflicts};
+use super::policy_common::find_winner;
 use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
 use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
 use crate::status;
@@ -238,48 +238,46 @@ pub fn reconcile_inner_with_events(
         })
         .collect();
 
-    // Process each targetRef (BackendTLSPolicy supports multiple targetRefs)
-    for target_ref in &policy.spec.target_refs {
-        let target = PolicyTargetKey {
-            group: target_ref.group.clone(),
-            kind: target_ref.kind.clone(),
-            namespace: namespace.to_string(),
-            name: target_ref.name.clone(),
-            section_name: target_ref.section_name.clone(),
-        };
-
-        let my_key = NamespacedName {
-            namespace: namespace.to_string(),
-            name: name.to_string(),
-        };
-
-        let state = BackendTLSPolicyState {
-            target: target.clone(),
-            ca_cert_pem: ca_cert_pem.clone(),
-            hostname: validation.hostname.clone(),
-            subject_alt_names: subject_alt_names.clone(),
-            generation,
-            creation_timestamp: creation_ts.clone(),
-            accepted: resolved_refs_ok, // Only accept if refs resolved
-        };
-
-        store.backend_tls_policies.insert(my_key.clone(), state);
-
-        if resolved_refs_ok {
-            resolve_conflicts(&my_key, &target, &store.backend_tls_policies);
-        }
-    }
-
-    // Check final accepted state
     let my_key = NamespacedName {
         namespace: namespace.to_string(),
         name: name.to_string(),
     };
-    let accepted = store
-        .backend_tls_policies
-        .get(&my_key)
-        .map(|s| s.accepted)
-        .unwrap_or(false);
+    let targets: Vec<PolicyTargetKey> = policy
+        .service_targets()
+        .map(|target_ref| PolicyTargetKey {
+            namespace: namespace.to_string(),
+            name: target_ref.name.clone(),
+            section_name: target_ref.section_name.clone(),
+        })
+        .collect();
+    #[cfg(all(test, not(coverage)))]
+    let targets = if crate::esr_model::mutations::policy_keeps_last_target_only() {
+        targets.into_iter().next_back().into_iter().collect()
+    } else {
+        targets
+    };
+    if !resolved_refs_ok {
+        // A bundle that the GatewayClass's TLS policy blocks is not kept.
+        ca_cert_pem.clear();
+    }
+    store.backend_tls_policies.insert(
+        my_key.clone(),
+        BackendTLSPolicyState {
+            targets: targets.clone(),
+            refs_resolved: resolved_refs_ok,
+            ca_cert_pem,
+            hostname: validation.hostname.clone(),
+            subject_alt_names,
+            generation,
+            creation_timestamp: creation_ts,
+        },
+    );
+    // The targets that an older policy has. The policy applies to the others.
+    let lost: Vec<(&PolicyTargetKey, NamespacedName)> = targets
+        .iter()
+        .filter_map(|target| Some((target, find_winner(target, &store.backend_tls_policies)?)))
+        .filter(|(_, winner)| *winner != my_key)
+        .collect();
 
     store.notify_change();
 
@@ -296,7 +294,7 @@ pub fn reconcile_inner_with_events(
             &resolved_refs_message,
             generation,
         ));
-    } else if accepted {
+    } else if lost.is_empty() {
         conditions.push(status::build_condition(
             "Accepted",
             true,
@@ -305,17 +303,7 @@ pub fn reconcile_inner_with_events(
             generation,
         ));
     } else {
-        let target = &policy.spec.target_refs[0];
-        let target_key = PolicyTargetKey {
-            group: target.group.clone(),
-            kind: target.kind.clone(),
-            namespace: namespace.to_string(),
-            name: target.name.clone(),
-            section_name: target.section_name.clone(),
-        };
-        let winner_msg = find_winner_key(&target_key, &my_key, &store.backend_tls_policies)
-            .map(|k| format!("Older BackendTLSPolicy {} takes precedence", k))
-            .unwrap_or_else(|| "Conflicted with another policy".to_string());
+        let winner_msg = conflict_message(&lost, targets.len(), store);
         conditions.push(status::build_condition(
             "Accepted",
             false,
@@ -335,6 +323,42 @@ pub fn reconcile_inner_with_events(
     ));
 
     Ok((conditions, warning_events))
+}
+
+/// Why a policy is `Conflicted`: the policy that has each of the `lost` targets,
+/// out of `total`, whether that one is in effect, and that the rest is.
+fn conflict_message(
+    lost: &[(&PolicyTargetKey, NamespacedName)],
+    total: usize,
+    store: &ConfigStore,
+) -> String {
+    let taken = lost.iter().map(|(target, winner)| {
+        let section = target
+            .section_name
+            .as_deref()
+            .map(|s| format!(" sectionName {s}"))
+            .unwrap_or_default();
+        let scope = if total > 1 {
+            format!(" for Service {}{section}", target.name)
+        } else {
+            String::new()
+        };
+        let valid = store
+            .backend_tls_policies
+            .get(winner)
+            .is_some_and(|p| p.refs_resolved);
+        let effect = if valid {
+            ""
+        } else {
+            ", but has no valid CA certificate, so connections fail"
+        };
+        format!("Older BackendTLSPolicy {winner} takes precedence{scope}{effect}")
+    });
+    let mut message = taken.collect::<Vec<_>>().join("; ");
+    if lost.len() < total {
+        message.push_str("; the policy applies to its other targets");
+    }
+    message
 }
 
 fn service_matches_target(
@@ -428,9 +452,7 @@ fn collect_ancestor_gateways(
 ) -> Vec<(String, String)> {
     let namespace = policy.metadata.namespace.as_deref().unwrap_or_default();
     let target_services: Vec<(String, String, Option<String>)> = policy
-        .spec
-        .target_refs
-        .iter()
+        .service_targets()
         .map(|t| {
             (
                 namespace.to_string(),
@@ -1103,8 +1125,218 @@ mod tests {
             namespace: "default".to_string(),
             name: "policy-new".to_string(),
         };
-        assert!(store.backend_tls_policies.get(&old_key).unwrap().accepted);
-        assert!(!store.backend_tls_policies.get(&new_key).unwrap().accepted);
+        for key in [&old_key, &new_key] {
+            let target = &store.backend_tls_policies.get(key).unwrap().targets[0].clone();
+            let winner = find_winner(target, &store.backend_tls_policies);
+            assert_eq!(winner.as_ref(), Some(&old_key));
+        }
+    }
+
+    /// `policy` with a further target Service, in creation order `second`.
+    fn also_targeting(mut policy: BackendTLSPolicy, name: &str, second: i64) -> BackendTLSPolicy {
+        policy.spec.target_refs.push(BackendTLSPolicyTargetRef {
+            group: String::new(),
+            kind: "Service".to_string(),
+            name: name.to_string(),
+            section_name: None,
+        });
+        policy.metadata.creation_timestamp = Some(Time(
+            k8s_openapi::jiff::Timestamp::from_second(second).unwrap(),
+        ));
+        policy
+    }
+
+    /// The targets of the stored policy, and whether it has each of them.
+    fn stored_targets(store: &ConfigStore, name: &str) -> Vec<(String, bool)> {
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: name.to_string(),
+        };
+        let targets = store
+            .backend_tls_policies
+            .get(&key)
+            .unwrap()
+            .targets
+            .clone();
+        let winner = |t: &PolicyTargetKey| find_winner(t, &store.backend_tls_policies);
+        targets
+            .iter()
+            .map(|t| (t.name.clone(), winner(t).as_ref() == Some(&key)))
+            .collect()
+    }
+
+    /// Up to 0.8.0 only the last of several targets was kept, and the others
+    /// were reached in plain text while the policy was reported as accepted.
+    #[test]
+    fn every_target_of_a_policy_is_kept() {
+        let store = ConfigStore::new();
+        make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
+        let policy = make_policy("two", "default", "svc-a", None, "tls-ca", "a.example.com");
+        let policy = also_targeting(policy, "svc-b", 1000);
+        let conditions = reconcile_inner(&policy, &store).unwrap();
+        assert_eq!(conditions[0].reason, "Accepted");
+        assert_eq!(
+            stored_targets(&store, "two"),
+            [("svc-a".to_string(), true), ("svc-b".to_string(), true)]
+        );
+
+        // Without its CA it applies to none, and each target fails closed.
+        store.config_maps.clear();
+        let conditions = reconcile_inner(&policy, &store).unwrap();
+        assert_eq!(conditions[0].reason, "NoValidCACertificate");
+        let state = store.backend_tls_policies.iter().next().unwrap().clone();
+        assert!(!state.refs_resolved);
+        assert_eq!(state.targets.len(), 2);
+    }
+
+    /// A policy that loses one target to an older policy still applies to its
+    /// other target, and its status names the target it lost.
+    #[test]
+    fn a_conflict_on_one_target_leaves_the_others() {
+        let store = ConfigStore::new();
+        make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
+        let mut older = make_policy("old", "default", "svc-a", None, "tls-ca", "old.example.com");
+        older.metadata.creation_timestamp = Some(Time(
+            k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
+        ));
+        let newer = make_policy("new", "default", "svc-a", None, "tls-ca", "new.example.com");
+        let newer = also_targeting(newer, "svc-b", 2000);
+
+        reconcile_inner(&older, &store).unwrap();
+        let conditions = reconcile_inner(&newer, &store).unwrap();
+        assert_eq!(conditions[0].status, "False");
+        assert_eq!(conditions[0].reason, "Conflicted");
+        assert_eq!(
+            conditions[0].message,
+            "Older BackendTLSPolicy default/old takes precedence for Service svc-a; \
+             the policy applies to its other targets"
+        );
+        assert_eq!(stored_targets(&store, "old"), [("svc-a".to_string(), true)]);
+        assert_eq!(
+            stored_targets(&store, "new"),
+            [("svc-a".to_string(), false), ("svc-b".to_string(), true)]
+        );
+    }
+
+    /// A target that is no core Service is not one of the policy's targets here:
+    /// it is not stored, not in conflict with another policy's, and no route to
+    /// a Service of that name makes a Gateway its ancestor.
+    #[test]
+    fn a_target_of_another_kind_is_ignored() {
+        for (group, kind) in [("example.org", "Service"), ("", "Pod")] {
+            let store = ConfigStore::new();
+            make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
+            insert_accepted_route(&store, "default", "svc-a");
+            let foreign = |name: &str, second| {
+                let policy = make_policy(name, "default", "svc-a", None, "tls-ca", "a.example.com");
+                let mut policy = also_targeting(policy, "svc-b", second);
+                let target = &mut policy.spec.target_refs[0];
+                (target.group, target.kind) = (group.to_string(), kind.to_string());
+                policy
+            };
+            let mut old = foreign("old", 1000);
+            old.spec.target_refs.pop();
+            let new = foreign("new", 2000);
+            reconcile_inner(&old, &store).unwrap();
+            assert_eq!(stored_targets(&store, "old"), []);
+            let conditions = reconcile_inner(&new, &store).unwrap();
+            assert_eq!(conditions[0].reason, "Accepted");
+            assert_eq!(stored_targets(&store, "new"), [("svc-b".to_string(), true)]);
+            assert!(find_ancestor_gateways(&old, &store).is_empty());
+
+            let core = make_policy("core", "default", "svc-a", None, "tls-ca", "a.example.com");
+            assert_eq!(find_ancestor_gateways(&core, &store).len(), 1);
+        }
+    }
+
+    /// An HTTPRoute to port 443 of Service `ns/service`, accepted by Gateway `gw`.
+    fn insert_accepted_route(store: &ConfigStore, ns: &str, service: &str) {
+        store.http_routes.insert(
+            NamespacedName {
+                namespace: ns.to_string(),
+                name: "route".to_string(),
+            },
+            HTTPRouteState {
+                namespace: ns.to_string(),
+                hostnames: vec![],
+                parent_refs: vec![ParentRefState {
+                    parent_kind: ParentKind::Gateway,
+                    gateway_namespace: ns.to_string(),
+                    gateway_name: "gw".to_string(),
+                    section_name: None,
+                    port: None,
+                    accepted: true,
+                    resolved_refs: true,
+                    reject_reason: None,
+                }],
+                rules: vec![HTTPRouteRuleState {
+                    matches: vec![],
+                    filters: vec![],
+                    backend_refs: vec![BackendRefState {
+                        namespace: ns.to_string(),
+                        name: service.to_string(),
+                        port: 443,
+                        weight: 1,
+                        filters: vec![],
+                    }],
+                    request_timeout_ms: None,
+                    backend_request_timeout_ms: None,
+                    retry: None,
+                }],
+                generation: 1,
+                creation_timestamp: None,
+            },
+        );
+    }
+
+    /// Each target that a policy has, gives up or takes with it when it is
+    /// deleted wakes the other policies on that target.
+    #[test]
+    fn every_target_publishes_an_event() {
+        let store = ConfigStore::new();
+        make_ca_configmap(&store, "default", "tls-ca", "CA-PEM");
+        let one = make_policy("p", "default", "svc-a", None, "tls-ca", "a.example.com");
+        let both = also_targeting(one.clone(), "svc-b", 1000);
+        let mut events = store.events.subscribe();
+        let mut woken = || {
+            let mut names = Vec::new();
+            while let Ok((_, event)) = events.try_recv() {
+                if let crate::store::Event::Policy { target, .. } = event {
+                    names.push(target.name);
+                }
+            }
+            names.sort();
+            names
+        };
+        let reconcile = |policy: &BackendTLSPolicy| {
+            crate::reconcilers::policy_common::reconcile_publishing(
+                &store,
+                &store.backend_tls_policies,
+                "BackendTLSPolicy",
+                &policy.metadata,
+                || reconcile_inner(policy, &store),
+            )
+            .unwrap()
+        };
+        reconcile(&both);
+        assert_eq!(woken(), ["svc-a", "svc-b"]);
+        reconcile(&both);
+        assert!(woken().is_empty(), "nothing changed");
+        reconcile(&one);
+        assert_eq!(woken(), ["svc-a", "svc-b"]);
+        reconcile(&both);
+        woken();
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "p".to_string(),
+        };
+        crate::reconcilers::policy_common::remove_policy(
+            &store,
+            "BackendTLSPolicy",
+            &store.backend_tls_policies,
+            &key,
+        );
+        assert_eq!(woken(), ["svc-a", "svc-b"]);
     }
 
     // -----------------------------------------------------------------------
@@ -2840,6 +3072,14 @@ mod tests {
         let acc_enf = conds_enf.iter().find(|c| c.type_ == "Accepted").unwrap();
         assert_eq!(acc_enf.status, "False");
         assert_eq!(acc_enf.reason, "NoValidCACertificate");
+        let stored = store.backend_tls_policies.get(&NamespacedName {
+            namespace: btls_enf.metadata.namespace.clone().unwrap(),
+            name: btls_enf.metadata.name.clone().unwrap(),
+        });
+        let (resolved, kept) = stored
+            .map(|p| (p.refs_resolved, p.ca_cert_pem.clone()))
+            .unwrap();
+        assert!(!resolved && kept.is_empty(), "the blocked CA is not kept");
         assert_eq!(events_enf.len(), 1);
         assert_eq!(events_enf[0].reason, "TlsPolicyNonCompliant");
         assert_eq!(

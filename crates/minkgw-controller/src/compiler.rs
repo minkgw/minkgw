@@ -11,6 +11,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use minkgw_types::*;
 
 use crate::reconcilers::listener_set::ListenerClaims;
+use crate::reconcilers::policy_common::is_policy_winner;
 use crate::store::{
     ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, L4RouteState,
     NamespacedName, ParentKind, RouteKind, ServiceKey, TLSRouteState,
@@ -1535,6 +1536,12 @@ fn compile_parents(
     // Service ports (from HTTPRoute backendRefs) may differ from target ports
     // (from EndpointSlice). Use service_port_map to translate.
     let mut backends = Vec::new();
+    // One snapshot, so that all backends are compiled from the same policies.
+    let btls_policies: Vec<_> = store
+        .backend_tls_policies
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
     for key in &backend_keys {
         // Translate service port → target port for endpoint lookup
         let target_port = store
@@ -1561,64 +1568,37 @@ fn compile_parents(
             })
             .unwrap_or_default();
 
-        // Look up BackendTLSPolicy targeting this Service.
-        // Supports sectionName (targets a specific port name) and service-wide (no sectionName).
-        // sectionName match takes precedence; within each scope, an accepted policy wins
-        // over an invalid/conflicted one, and oldest wins among peers (GEP-713).
-        // When the winning policy for a scope is NOT accepted (e.g. missing/unparseable CA),
-        // emit BackendTlsConfig { invalid: true, .. } so the dataplane fails closed rather
-        // than downgrading to plaintext.
+        // Look up the BackendTLSPolicy that has this Service: one with a
+        // sectionName that is this port's name before one for the whole
+        // Service, then by age (GEP-713). If its CA is missing or not allowed,
+        // BackendTlsConfig { invalid: true, .. } makes the dataplane fail closed
+        // rather than downgrade to plaintext or fall back to another policy.
         let port_name = store.service_port_names.get(key).map(|v| v.value().clone());
-        let backend_tls = {
-            let mut section_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
-            let mut section_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
-            let mut service_accepted: Option<&crate::store::BackendTLSPolicyState> = None;
-            let mut service_invalid: Option<&crate::store::BackendTLSPolicyState> = None;
-            // We need to hold refs across iteration, so snapshot first
-            let btls_snapshot: Vec<_> = store
-                .backend_tls_policies
+        let policy_for = |section: Option<&str>| {
+            btls_policies
                 .iter()
-                .map(|e| e.value().clone())
-                .collect();
-            for policy in &btls_snapshot {
-                if policy.target.kind != "Service"
-                    || policy.target.namespace != key.namespace
-                    || policy.target.name != key.name
-                {
-                    continue;
-                }
-                if let Some(ref section) = policy.target.section_name {
-                    // sectionName must match this port's name
-                    if port_name.as_deref() == Some(section.as_str()) {
-                        if policy.accepted {
-                            section_accepted =
-                                Some(pick_oldest(section_accepted, Some(policy)).unwrap());
-                        } else {
-                            section_invalid =
-                                Some(pick_oldest(section_invalid, Some(policy)).unwrap());
-                        }
-                    }
-                } else {
-                    // Service-wide policy (no sectionName)
-                    if policy.accepted {
-                        service_accepted =
-                            Some(pick_oldest(service_accepted, Some(policy)).unwrap());
+                .filter(|(_, policy)| {
+                    policy.targets.iter().any(|t| {
+                        t.namespace == key.namespace
+                            && t.name == key.name
+                            && t.section_name.as_deref() == section
+                    })
+                })
+                .reduce(|best, next| {
+                    let (a, b) = (&best.1.creation_timestamp, &next.1.creation_timestamp);
+                    if is_policy_winner(a, &best.0, b, &next.0) {
+                        best
                     } else {
-                        service_invalid = Some(pick_oldest(service_invalid, Some(policy)).unwrap());
+                        next
                     }
-                }
-            }
-            // Within each scope prefer an accepted policy over an invalid/conflicted one;
-            // sectionName match takes precedence over service-wide.
-            let section_winner = section_accepted.or(section_invalid);
-            let service_winner = service_accepted.or(service_invalid);
-            let winner = section_winner.or(service_winner);
-            winner.map(|p| BackendTlsConfig {
-                ca_cert_pem: if p.accepted {
-                    p.ca_cert_pem.clone()
-                } else {
-                    String::new()
-                },
+                })
+        };
+        let backend_tls = port_name
+            .as_deref()
+            .and_then(|name| policy_for(Some(name)))
+            .or_else(|| policy_for(None))
+            .map(|(_, p)| BackendTlsConfig {
+                ca_cert_pem: p.ca_cert_pem.clone(),
                 hostname: p.hostname.clone(),
                 subject_alt_names: p
                     .subject_alt_names
@@ -1628,9 +1608,14 @@ fn compile_parents(
                         value: san.value.clone(),
                     })
                     .collect(),
-                invalid: !p.accepted,
-            })
-        };
+                invalid: !p.refs_resolved,
+            });
+        #[cfg(all(test, not(coverage)))]
+        let backend_tls = backend_tls.map(|tls| BackendTlsConfig {
+            invalid: tls.invalid
+                && !crate::esr_model::mutations::policy_with_precedence_counts_as_valid(),
+            ..tls
+        });
 
         backends.push(BackendGroup {
             service_name: key.name.clone(),
@@ -1971,26 +1956,6 @@ fn compute_effective_hostnames(
         .into_iter()
         .map(|(h, _)| h)
         .collect()
-}
-
-/// Pick the oldest of two BackendTLSPolicy candidates by creation_timestamp.
-/// If timestamps are equal or missing, the current winner is kept.
-fn pick_oldest<'a>(
-    current: Option<&'a crate::store::BackendTLSPolicyState>,
-    candidate: Option<&'a crate::store::BackendTLSPolicyState>,
-) -> Option<&'a crate::store::BackendTLSPolicyState> {
-    match (current, candidate) {
-        (None, c) => c,
-        (c, None) => c,
-        (Some(a), Some(b)) => {
-            let a_ts = a.creation_timestamp.as_ref().map(|t| &t.0);
-            let b_ts = b.creation_timestamp.as_ref().map(|t| &t.0);
-            match (a_ts, b_ts) {
-                (Some(at), Some(bt)) if bt < at => Some(b),
-                _ => Some(a), // a is older or equal — keep a
-            }
-        }
-    }
 }
 
 fn has_unresolved_extension_ref(filters: &[HTTPFilterState]) -> bool {
@@ -10724,8 +10689,6 @@ mod tests {
         );
 
         let target = crate::store::PolicyTargetKey {
-            group: String::new(),
-            kind: "Service".into(),
             namespace: "default".into(),
             name: "svc".into(),
             section_name: None,
@@ -10739,13 +10702,13 @@ mod tests {
         store.backend_tls_policies.insert(
             policy_key.clone(),
             crate::store::BackendTLSPolicyState {
-                target: target.clone(),
+                targets: vec![target.clone()],
+                refs_resolved: true,
                 ca_cert_pem: "VALID-CA-PEM".into(),
                 hostname: "svc.example.com".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         let valid_cfg = compile_config(&store);
@@ -10758,8 +10721,8 @@ mod tests {
         assert!(!valid_tls.invalid);
         assert_eq!(valid_tls.ca_cert_pem, "VALID-CA-PEM");
 
-        // 2. A newer invalid/conflicted policy on the same scope must NOT override
-        //    the accepted policy.
+        // 2. An invalid policy on the same scope that does not have precedence (the
+        //    names decide) must NOT override the valid one.
         let conflict_key = NamespacedName {
             namespace: "default".into(),
             name: "btls-bad".into(),
@@ -10767,13 +10730,13 @@ mod tests {
         store.backend_tls_policies.insert(
             conflict_key.clone(),
             crate::store::BackendTLSPolicyState {
-                target: target.clone(),
+                targets: vec![target.clone()],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "other.example.com".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false,
             },
         );
         let with_conflict = compile_config(&store);
@@ -10782,24 +10745,24 @@ mod tests {
             .iter()
             .find(|b| b.service_namespace == "default" && b.service_name == "svc")
             .and_then(|b| b.backend_tls.as_ref())
-            .expect("accepted policy should still win over invalid sibling");
+            .expect("the policy with precedence should still apply");
         assert!(!tls.invalid);
         assert_eq!(tls.ca_cert_pem, "VALID-CA-PEM");
 
         // 3. Referenced CA ConfigMap disappears -> reconciler marks the policy
-        //    accepted=false with empty CA PEM. Compiler must emit invalid=true
+        //    unresolved, with empty CA PEM. Compiler must emit invalid=true
         //    with a distinct fingerprint (never omitting backend_tls).
         store.backend_tls_policies.remove(&conflict_key);
         store.backend_tls_policies.insert(
             policy_key,
             crate::store::BackendTLSPolicyState {
-                target,
+                targets: vec![target],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "svc.example.com".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false,
             },
         );
         let invalid_cfg = compile_config(&store);
@@ -10816,6 +10779,206 @@ mod tests {
             .expect("invalid policy must emit explicit invalid marker");
         assert!(invalid_tls.invalid);
         assert!(invalid_tls.ca_cert_pem.is_empty());
+    }
+
+    /// The oldest BackendTLSPolicy keeps its targets while its CA is missing.
+    /// They fail closed, whichever policy reconciles last, and get TLS again
+    /// with the CA; the newer policy says why it does not apply.
+    #[test]
+    fn test_compile_backend_tls_policy_invalid_winner_fails_closed_in_every_order() {
+        let policy = |name: &str, created: &str, services: &[&str]| {
+            let targets = services
+                .iter()
+                .map(|s| serde_json::json!({"group": "", "kind": "Service", "name": s}));
+            serde_json::from_value::<crate::gateway_types::BackendTLSPolicy>(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "BackendTLSPolicy",
+                "metadata": {
+                    "name": name, "namespace": "default", "generation": 1,
+                    "creationTimestamp": created
+                },
+                "spec": {
+                    "targetRefs": targets.collect::<Vec<_>>(),
+                    "validation": {
+                        "hostname": format!("{name}.example.com"),
+                        "caCertificateRefs": [
+                            {"group": "", "kind": "ConfigMap", "name": format!("{name}-ca")}
+                        ]
+                    }
+                }
+            }))
+            .unwrap()
+        };
+        // The names would decide the other way.
+        let old = policy("old", "2026-01-01T00:00:00Z", &["svc-a", "svc-b"]);
+        let new = policy("new", "2026-01-02T00:00:00Z", &["svc-a"]);
+        for order in [[&old, &new], [&new, &old]] {
+            let store = empty_store();
+            let parent = setup_default_gateway(&store);
+            store.http_routes.insert(
+                NamespacedName {
+                    namespace: "default".into(),
+                    name: "r".into(),
+                },
+                HTTPRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec!["app.example.com".into()],
+                    parent_refs: vec![parent],
+                    rules: vec![HTTPRouteRuleState {
+                        matches: vec![],
+                        backend_refs: ["svc-a", "svc-b"]
+                            .map(|name| BackendRefState {
+                                namespace: "default".into(),
+                                name: name.into(),
+                                port: 443,
+                                weight: 1,
+                                filters: vec![],
+                            })
+                            .to_vec(),
+                        filters: vec![],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                },
+            );
+            let ca_key = |name: &str| NamespacedName {
+                namespace: "default".into(),
+                name: name.into(),
+            };
+            let ca = |pem: &str| {
+                let data = HashMap::from([("ca.crt".to_string(), pem.to_string())]);
+                crate::store::SecretState::from_config_map(data)
+            };
+            store.config_maps.insert(ca_key("new-ca"), ca("NEW-CA"));
+            let reconcile = |policy| {
+                let conditions =
+                    crate::reconcilers::backend_tls_policy::reconcile_inner(policy, &store);
+                conditions.unwrap().remove(0)
+            };
+            let compiled = || {
+                let backends = compile_config(&store).backends;
+                ["svc-a", "svc-b"].map(|name| {
+                    let backend = backends.iter().find(|b| b.service_name == name).unwrap();
+                    let tls = backend.backend_tls.clone().expect("a policy names it");
+                    (tls.hostname, tls.ca_cert_pem, tls.invalid)
+                })
+            };
+            for policy in order {
+                reconcile(policy);
+            }
+            for valid in [false, true, false] {
+                if valid {
+                    store.config_maps.insert(ca_key("old-ca"), ca("OLD-CA"));
+                } else {
+                    store.config_maps.remove(&ca_key("old-ca"));
+                }
+                // `old` reads its CA, and then each reconciles once more.
+                reconcile(&old);
+                for policy in order {
+                    let accepted = reconcile(policy);
+                    let pem = if valid { "OLD-CA" } else { "" };
+                    let expected = ("old.example.com".to_string(), pem.to_string(), !valid);
+                    assert_eq!(compiled(), [expected.clone(), expected]);
+                    if std::ptr::eq(policy, &old) {
+                        let reason = if valid {
+                            "Accepted"
+                        } else {
+                            "NoValidCACertificate"
+                        };
+                        assert_eq!(accepted.reason, reason);
+                    } else {
+                        let message = if valid {
+                            "Older BackendTLSPolicy default/old takes precedence"
+                        } else {
+                            "Older BackendTLSPolicy default/old takes precedence, \
+                             but has no valid CA certificate, so connections fail"
+                        };
+                        assert_eq!(accepted.reason, "Conflicted");
+                        assert_eq!(accepted.message, message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// An older policy for another kind of object with the name of the Service
+    /// (in another API group, or in the core group) has no say over the
+    /// Service, in either order and whether or not that policy has a CA.
+    #[test]
+    fn test_compile_backend_tls_policy_for_another_kind_leaves_the_service_alone() {
+        let policy = |name: &str, day: u8, group: &str, kind: &str| {
+            serde_json::from_value::<crate::gateway_types::BackendTLSPolicy>(serde_json::json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "BackendTLSPolicy",
+                "metadata": {
+                    "name": name, "namespace": "default", "generation": 1,
+                    "creationTimestamp": format!("2026-01-0{day}T00:00:00Z")
+                },
+                "spec": {
+                    "targetRefs": [{"group": group, "kind": kind, "name": "svc-a"}],
+                    "validation": {
+                        "hostname": format!("{name}.example.com"),
+                        "caCertificateRefs": [
+                            {"group": "", "kind": "ConfigMap", "name": format!("{name}-ca")}
+                        ]
+                    }
+                }
+            }))
+            .unwrap()
+        };
+        let core = policy("core", 2, "", "Service");
+        for (group, kind) in [("example.org", "Service"), ("", "Pod")] {
+            let other = policy("other", 1, group, kind);
+            for order in [[&other, &core], [&core, &other]] {
+                let store = empty_store();
+                let parent = setup_default_gateway(&store);
+                store.http_routes.insert(
+                    NamespacedName {
+                        namespace: "default".into(),
+                        name: "r".into(),
+                    },
+                    make_http_route(
+                        "default",
+                        vec!["app.example.com"],
+                        vec![parent],
+                        "/",
+                        "svc-a",
+                    ),
+                );
+                let ca_key = |name: &str| NamespacedName {
+                    namespace: "default".into(),
+                    name: name.into(),
+                };
+                let ca = |pem: &str| {
+                    let data = HashMap::from([("ca.crt".to_string(), pem.to_string())]);
+                    crate::store::SecretState::from_config_map(data)
+                };
+                store.config_maps.insert(ca_key("core-ca"), ca("CORE-CA"));
+                for other_has_ca in [true, false] {
+                    if other_has_ca {
+                        store.config_maps.insert(ca_key("other-ca"), ca("OTHER-CA"));
+                    } else {
+                        store.config_maps.remove(&ca_key("other-ca"));
+                    }
+                    for policy in order {
+                        crate::reconcilers::backend_tls_policy::reconcile_inner(policy, &store)
+                            .unwrap();
+                    }
+                    let backends = compile_config(&store).backends;
+                    let backend = backends.iter().find(|b| b.service_name == "svc-a");
+                    let tls = backend.unwrap().backend_tls.clone().unwrap();
+                    assert_eq!(
+                        (&*tls.hostname, &*tls.ca_cert_pem, tls.invalid),
+                        ("core.example.com", "CORE-CA", false),
+                        "{group}/{kind}, other CA present: {other_has_ca}"
+                    );
+                }
+                // Without the core policy, the Service has none.
+                store.backend_tls_policies.remove(&ca_key("core"));
+                assert!(compile_config(&store).backends[0].backend_tls.is_none());
+            }
+        }
     }
 
     #[test]
@@ -10903,19 +11066,17 @@ mod tests {
                 name: "btls-a".into(),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".into(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: "ns-a".into(),
                     name: "backend".into(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "CA-A".into(),
                 hostname: "a.internal".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         store.backend_tls_policies.insert(
@@ -10924,19 +11085,17 @@ mod tests {
                 name: "btls-b".into(),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".into(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: "ns-b".into(),
                     name: "backend".into(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "CA-B".into(),
                 hostname: "b.internal".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -11118,19 +11277,17 @@ mod tests {
                 name: "btls-a".into(),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".into(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: "ns-a".into(),
                     name: "api".into(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "CA-A".into(),
                 hostname: "a.internal".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         store.backend_tls_policies.insert(
@@ -11139,19 +11296,17 @@ mod tests {
                 name: "btls-b".into(),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".into(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: "ns-b".into(),
                     name: "api".into(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "b.internal".into(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false,
             },
         );
 
@@ -12662,19 +12817,17 @@ mod tests {
                 name: "auth-tls".to_string(),
             },
             BackendTLSPolicyState {
-                target: PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".to_string(),
+                targets: vec![PolicyTargetKey {
                     namespace: "ns-a".to_string(),
                     name: "identity-bridge".to_string(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "---CERT-A---".to_string(),
                 hostname: "auth-a.internal".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         store.backend_tls_policies.insert(
@@ -12683,19 +12836,17 @@ mod tests {
                 name: "auth-tls".to_string(),
             },
             BackendTLSPolicyState {
-                target: PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".to_string(),
+                targets: vec![PolicyTargetKey {
                     namespace: "ns-b".to_string(),
                     name: "identity-bridge".to_string(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "auth-b.internal".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false,
             },
         );
 

@@ -3793,6 +3793,183 @@ fn converges_backend_tls_policy_and_ca_configmap() {
     assert_converges(&check(recover_sim, &h, MAX_STATES));
 }
 
+/// The settled [`World::backend_tls_policy_targets`], without the objects that
+/// `absent` names.
+fn settled_policy_targets(
+    h: &Harness,
+    rival: &str,
+    absent: &[ObjKey],
+    actions: Vec<UserAction>,
+) -> Sim {
+    let world = World::backend_tls_policy_targets(rival);
+    let templates = world.templates.iter();
+    let objects: Vec<_> = templates
+        .filter(|(key, _)| !absent.contains(key))
+        .map(|(key, object)| (key.clone(), object.clone()))
+        .collect();
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// The hostname that the compiled config of `sim` expects from each backend
+/// Service it reaches over TLS, and whether that is marked invalid.
+fn compiled_backend_tls(sim: &Sim) -> BTreeMap<String, (String, bool)> {
+    let backends = crate::compiler::compile_config(&sim.store).backends;
+    backends
+        .into_iter()
+        .filter_map(|b| {
+            let tls = b.backend_tls?;
+            Some((b.service_name, (tls.hostname, tls.invalid)))
+        })
+        .collect()
+}
+
+/// A BackendTLSPolicy applies to all its targets but those that another policy
+/// wins, as targets, the other policy and its CA come and go. No targeted
+/// Service is left in plain text at rest, and one whose policy has no CA fails
+/// closed, also if a policy without precedence has one.
+#[test]
+fn backend_tls_policy_applies_to_each_of_its_targets() {
+    use super::world::{
+        EDIT_BTLS_ONE_TARGET, SECOND_BACKEND, btls_key, rival_btls_key, rival_ca_key,
+    };
+    let h = Harness::new();
+    let expected = |second: &str, invalid: bool| {
+        BTreeMap::from([
+            (
+                "backend".to_string(),
+                ("backend.example.com".to_string(), false),
+            ),
+            (SECOND_BACKEND.to_string(), (second.to_string(), invalid)),
+        ])
+    };
+    // `btls` wins the second Service against `z-btls` and loses it to `a-btls`.
+    for (rival, hostname, rival_wins) in [
+        ("a-btls", "rival.example.com", true),
+        ("z-btls", "backend.example.com", false),
+    ] {
+        let settled = settled_policy_targets(
+            &h,
+            rival,
+            &[],
+            vec![
+                UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+                UserAction::delete(btls_key()),
+                UserAction::delete(rival_btls_key(rival)),
+                UserAction::delete(rival_ca_key()),
+            ],
+        );
+        assert_eq!(compiled_backend_tls(&settled), expected(hostname, false));
+        assert_converges(&check_reduced(settled, &h, MAX_STATES));
+
+        let create = vec![UserAction::create(rival_btls_key(rival))];
+        let alone = settled_policy_targets(&h, rival, &[rival_btls_key(rival)], create);
+        let own = expected("backend.example.com", false);
+        assert_eq!(compiled_backend_tls(&alone), own);
+        assert_converges(&check_reduced(alone, &h, MAX_STATES));
+
+        let recover = vec![
+            UserAction::create(rival_ca_key()),
+            UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+        ];
+        let invalid = settled_policy_targets(&h, rival, &[rival_ca_key()], recover);
+        assert_eq!(
+            compiled_backend_tls(&invalid),
+            expected(hostname, rival_wins)
+        );
+        assert_converges(&check_reduced(invalid, &h, MAX_STATES));
+    }
+}
+
+/// Every pair of changes to the targets and the policies.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_backend_tls_policy_applies_to_each_of_its_targets() {
+    let h = Harness::new();
+    for rival in ["a-btls", "z-btls"] {
+        let actions = World::backend_tls_policy_targets(rival).actions;
+        let mut initial = settled_policy_targets(&h, rival, &[], actions);
+        initial.user_budget = budget(2);
+        assert_converges(&check_reduced(initial, &h, MAX_STATES));
+    }
+}
+
+/// The model finds a controller that keeps only the last target of a policy (as
+/// up to `0.8.0`), in the settled world already: a fresh controller loses the
+/// same target, so only the property can tell.
+#[test]
+fn mutation_policy_keeps_last_target_only_fails() {
+    let _guard = mutations::with_policy_keeps_last_target_only();
+    let h = Harness::new();
+    let rival = "z-btls";
+    let absent = [super::world::rival_btls_key(rival)];
+    let initial = settled_policy_targets(&h, rival, &absent, Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED: Service apps/backend:80")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a compiler that takes a policy with precedence for a valid
+/// one (as up to `0.8.0`, depending on the order).
+#[test]
+fn mutation_policy_with_precedence_counts_as_valid_fails() {
+    let _guard = mutations::with_policy_with_precedence_counts_as_valid();
+    let h = Harness::new();
+    let absent = [super::world::rival_ca_key()];
+    let initial = settled_policy_targets(&h, "a-btls", &absent, Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED: Service apps/backend-2:80")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a controller that takes a target in another API group for
+/// the Service of that name (as up to `0.8.0`).
+#[test]
+fn mutation_policy_target_group_ignored_fails() {
+    let _guard = mutations::with_policy_target_group_ignored();
+    let h = Harness::new();
+    let initial = settled_policy_targets(&h, "z-btls", &[], Vec::new());
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected BACKEND TLS NOT APPLIED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("BACKEND TLS NOT APPLIED")
+                && v.contains("another-group.example.com")),
+        "got: {violations:?}"
+    );
+}
+
+/// The model finds a policy that gives up a target without waking the policy
+/// that now wins it.
+#[test]
+fn mutation_policy_event_for_one_target_only_fails() {
+    use super::world::{EDIT_BTLS_ONE_TARGET, btls_key};
+    let _guard = mutations::with_policy_event_for_one_target_only();
+    let h = Harness::new();
+    let give_up = vec![UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET)];
+    let initial = settled_policy_targets(&h, "z-btls", &[], give_up);
+    let outcome = check_reduced(initial, &h, MAX_STATES).outcome;
+    assert!(
+        matches!(outcome, Outcome::Violations(_)),
+        "the fault is not found"
+    );
+}
+
 #[test]
 fn converges_namespace_label_selector() {
     use super::world::{

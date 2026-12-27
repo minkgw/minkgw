@@ -142,7 +142,7 @@ minkgw implements standard Gateway API policies only (no custom CRDs).
 
 | Policy | Targets | Notes |
 |--------|---------|-------|
-| BackendTLSPolicy | Service | Gateway API v1 across `HTTPRoute` (including `RequestMirror`), `GRPCRoute`, and `TLSRoute` Terminate: CA bundle, hostname and SAN validation, fail-closed on invalid policy state, and client certificate from `Gateway.spec.tls.backend`. |
+| BackendTLSPolicy | Service | Gateway API v1 across `HTTPRoute` (including `RequestMirror`), `GRPCRoute`, and `TLSRoute` Terminate: CA bundle, hostname and SAN validation, fail-closed on invalid policy state, and client certificate from `Gateway.spec.tls.backend`. A policy may have several `targetRefs`; conflicts are resolved for each target on its own. |
 
 ---
 

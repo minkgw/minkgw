@@ -11,6 +11,9 @@
 //!   from the store that was compiled.
 //! - A `ListenerSet` is accepted at a resting place only if its Gateway's
 //!   `allowedListeners` admit its namespace, judged from the cluster.
+//! - The compiled config reaches every Service that a `BackendTLSPolicy` in the
+//!   cluster targets over TLS, as the policy with precedence says, or not at all
+//!   if that one has no valid CA, at a resting place.
 //! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
 //!   type, status)` conditions and advances appropriately on transitions and
 //!   newly added conditions across every controller `/status` write.
@@ -481,6 +484,75 @@ pub(crate) fn check_listener_sets_permitted(
             return Err(format!(
                 "LISTENERSET NOT PERMITTED: Gateway {}/{} does not admit namespace {namespace}, but its ListenerSet {} is accepted",
                 parent.namespace, parent.name, set.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Property 7: at a resting place, the compiled config reaches a Service that
+/// a `BackendTLSPolicy` targets as the policy with precedence says: one that
+/// names the port's section before one for the whole Service, then the oldest,
+/// then the first by name. TLS is for that policy's hostname, and marked invalid
+/// exactly if none of its CA ConfigMaps has a certificate. All of it is read
+/// from the cluster, because a target that the store lost would otherwise go
+/// unnoticed: a fresh controller loses it as well.
+pub(crate) fn check_backend_tls_applied(
+    cluster: &Cluster,
+    store: &ConfigStore,
+) -> Result<(), String> {
+    let object = |resource: &str, namespace: &str, name: &str| {
+        let key = (resource.into(), namespace.into(), name.into());
+        cluster.objects.get(&key)
+    };
+    let policies = || {
+        cluster.objects.iter().filter(|(key, object)| {
+            key.0 == "backendtlspolicies" && object["metadata"]["deletionTimestamp"].is_null()
+        })
+    };
+    for backend in &compile_config(store).backends {
+        let (namespace, name) = (&backend.service_namespace, &backend.service_name);
+        let service = object("services", namespace, name);
+        let port_name = service
+            .and_then(|s| s["spec"]["ports"].as_array())
+            .and_then(|ports| ports.iter().find(|p| p["port"] == backend.port))
+            .and_then(|port| port["name"].as_str());
+        // Whether the best of its matching targets is less specific, its age
+        // and its name order the policies.
+        let winner = policies()
+            .filter(|(key, _)| key.1 == *namespace)
+            .filter_map(|(key, policy)| {
+                let targets = policy["spec"]["targetRefs"].as_array()?.iter();
+                let unspecific = targets
+                    .filter(|t| t["group"].as_str().unwrap_or_default().is_empty())
+                    .filter(|t| t["kind"] == "Service" && t["name"] == name.as_str())
+                    .filter_map(|t| match t["sectionName"].as_str() {
+                        None => Some(true),
+                        section => (section == port_name).then_some(false),
+                    })
+                    .min()?;
+                let created = policy["metadata"]["creationTimestamp"].as_str();
+                Some((
+                    (unspecific, created, key.2.as_str()),
+                    &policy["spec"]["validation"],
+                ))
+            })
+            .min_by_key(|(order, _)| *order);
+        let expected = winner.map(|(_, validation)| {
+            let refs = validation["caCertificateRefs"].as_array();
+            let valid = refs.into_iter().flatten().any(|r| {
+                let name = r["name"].as_str().unwrap_or_default();
+                let ca = object("configmaps", namespace, name);
+                ca.is_some_and(|ca| ca["data"]["ca.crt"].as_str().is_some_and(|c| !c.is_empty()))
+            });
+            (validation["hostname"].as_str().unwrap_or_default(), !valid)
+        });
+        let applied = backend.backend_tls.as_ref();
+        let compiled = applied.map(|tls| (tls.hostname.as_str(), tls.invalid));
+        if compiled != expected {
+            return Err(format!(
+                "BACKEND TLS NOT APPLIED: Service {namespace}/{name}:{} compiles to {compiled:?} (hostname, invalid), but its policies ask for {expected:?}",
+                backend.port
             ));
         }
     }

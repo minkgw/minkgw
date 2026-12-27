@@ -759,6 +759,96 @@ impl World {
         }
     }
 
+    /// One BackendTLSPolicy (`btls`) with two target Services, both used by one
+    /// HTTPRoute, and the policy `rival` for the second Service alone. Names
+    /// decide between the two policies, which are equally old. `btls` loses
+    /// and regains its second target, and `rival` its CA. A further policy,
+    /// first by name and without a CA, has targets in another API group that
+    /// are named like the Services, so it must not count.
+    pub(crate) fn backend_tls_policy_targets(rival: &str) -> Self {
+        let mut route = http_route_object(
+            json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+            json!(["app.example.com"]),
+            None,
+        );
+        route["spec"]["rules"][0]["backendRefs"] = json!([
+            {"name": "backend", "port": 80},
+            {"name": SECOND_BACKEND, "port": 80}
+        ]);
+        let mut second = service_object();
+        second["metadata"]["name"] = json!(SECOND_BACKEND);
+        let targets = |names: &[&str]| {
+            let targets = names
+                .iter()
+                .map(|name| json!({"group": "", "kind": "Service", "name": name}));
+            json!({"spec": {"targetRefs": targets.collect::<Vec<_>>()}})
+        };
+        let both = targets(&["backend", SECOND_BACKEND]);
+        let mut policy = backend_tls_policy_object();
+        policy["spec"]["targetRefs"] = both["spec"]["targetRefs"].clone();
+        let mut rival_policy = backend_tls_policy_object();
+        rival_policy["metadata"]["name"] = json!(rival);
+        rival_policy["spec"]["targetRefs"] =
+            targets(&[SECOND_BACKEND])["spec"]["targetRefs"].clone();
+        rival_policy["spec"]["validation"] = json!({
+            "hostname": "rival.example.com",
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "rival-ca"}]
+        });
+        let mut foreign_policy = backend_tls_policy_object();
+        foreign_policy["metadata"]["name"] = json!("a-another-group");
+        let foreign_targets = ["backend", SECOND_BACKEND]
+            .map(|name| json!({"group": "example.org", "kind": "Service", "name": name}));
+        foreign_policy["spec"] = json!({
+            "targetRefs": foreign_targets,
+            "validation": {
+                "hostname": "another-group.example.com",
+                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "absent-ca"}]
+            }
+        });
+        let mut rival_ca = ca_config_map_object(true);
+        rival_ca["metadata"]["name"] = json!("rival-ca");
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::Service,
+                Kind::BackendTLSPolicy,
+                Kind::ConfigMap,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (http_route_key(), route),
+                (svc_key(), service_object()),
+                (
+                    ("services".into(), "apps".into(), SECOND_BACKEND.into()),
+                    second,
+                ),
+                (btls_key(), policy),
+                (rival_btls_key(rival), rival_policy),
+                (rival_btls_key("a-another-group"), foreign_policy),
+                (ca_cm_key(), ca_config_map_object(true)),
+                (rival_ca_key(), rival_ca),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (btls_key(), Arc::from(EDIT_BTLS_ONE_TARGET)),
+                    targets(&["backend"]),
+                ),
+                ((btls_key(), Arc::from(EDIT_BTLS_BOTH_TARGETS)), both),
+            ]),
+            actions: vec![
+                UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+                UserAction::edit(btls_key(), EDIT_BTLS_BOTH_TARGETS),
+                UserAction::delete(btls_key()),
+                UserAction::create(btls_key()),
+                UserAction::delete(rival_btls_key(rival)),
+                UserAction::create(rival_btls_key(rival)),
+                UserAction::delete(rival_ca_key()),
+                UserAction::create(rival_ca_key()),
+            ],
+        }
+    }
+
     /// Namespace label selector world: Gateway listener selecting routes in
     /// namespaces labeled `team: alpha`, HTTPRoute in `apps`, Service in `apps`,
     /// and Namespace `apps` whose labels toggle between `alpha` and `beta`.
@@ -1068,6 +1158,20 @@ pub(crate) fn backend_tls_policy_object() -> Value {
             }
         }
     })
+}
+
+/// The second Service of [`World::backend_tls_policy_targets`].
+pub(crate) const SECOND_BACKEND: &str = "backend-2";
+/// Edit labels: the `targetRefs` of policy `btls`.
+pub(crate) const EDIT_BTLS_ONE_TARGET: &str = "btls-one-target";
+pub(crate) const EDIT_BTLS_BOTH_TARGETS: &str = "btls-both-targets";
+
+pub(crate) fn rival_btls_key(name: &str) -> ObjKey {
+    ("backendtlspolicies".into(), "apps".into(), name.into())
+}
+
+pub(crate) fn rival_ca_key() -> ObjKey {
+    ("configmaps".into(), "apps".into(), "rival-ca".into())
 }
 
 pub(crate) fn selector_gateway_object() -> Value {

@@ -3443,10 +3443,9 @@ pub struct L4RouteState {
     pub resolved_refs_reason: Option<String>,
 }
 
+/// A core Service, or one of its ports by name, that a policy targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyTargetKey {
-    pub group: String,
-    pub kind: String,
     pub namespace: String,
     pub name: String,
     pub section_name: Option<String>,
@@ -3454,13 +3453,18 @@ pub struct PolicyTargetKey {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendTLSPolicyState {
-    pub target: PolicyTargetKey,
+    /// All `targetRefs` that are core Services. Which policy a target has is
+    /// not stored: it follows from the policies there are
+    /// (`policy_common::find_winner`).
+    pub targets: Vec<PolicyTargetKey>,
+    /// Whether the policy has a usable CA. If not, `ca_cert_pem` is empty, and
+    /// the targets the policy has fail closed.
+    pub refs_resolved: bool,
     pub ca_cert_pem: String,
     pub hostname: String,
     pub subject_alt_names: Vec<SubjectAltNameState>,
     pub generation: i64,
     pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3474,26 +3478,14 @@ pub struct SubjectAltNameState {
 use crate::reconcilers::policy_common::PolicyState;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
-macro_rules! impl_policy_state {
-    ($ty:ty) => {
-        impl PolicyState for $ty {
-            fn target(&self) -> &PolicyTargetKey {
-                &self.target
-            }
-            fn creation_timestamp(&self) -> &Option<Time> {
-                &self.creation_timestamp
-            }
-            fn accepted(&self) -> bool {
-                self.accepted
-            }
-            fn set_accepted(&mut self, v: bool) {
-                self.accepted = v;
-            }
-        }
-    };
+impl PolicyState for BackendTLSPolicyState {
+    fn targets(&self) -> &[PolicyTargetKey] {
+        &self.targets
+    }
+    fn creation_timestamp(&self) -> &Option<Time> {
+        &self.creation_timestamp
+    }
 }
-
-impl_policy_state!(BackendTLSPolicyState);
 
 /// Whether a TLS pair can be served, or why not.
 pub type TlsVerdict = Result<(), String>;

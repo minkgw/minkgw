@@ -701,9 +701,7 @@ pub fn backend_tls_policies_for(
 ) -> Vec<ObjectRef<BackendTLSPolicy>> {
     let targets = |p: &BackendTLSPolicy| -> Vec<NamespacedName> {
         let ns = p.meta().namespace.clone().unwrap_or_default();
-        p.spec
-            .target_refs
-            .iter()
+        p.service_targets()
             .map(|t| NamespacedName {
                 namespace: ns.clone(),
                 name: t.name.clone(),
@@ -1484,7 +1482,11 @@ mod tests {
             },
             status: None,
         });
-        let policies = vec![btls];
+        // A policy for another kind of object of that name does not follow it.
+        let mut foreign = BackendTLSPolicy::clone(&btls);
+        foreign.metadata = meta("auth", "foreign");
+        foreign.spec.target_refs[0].group = "example.org".into();
+        let policies = vec![btls, Arc::new(foreign)];
         assert_eq!(
             names(backend_tls_policies_for(
                 &Event::AuthBackends(vec![auth_svc]),

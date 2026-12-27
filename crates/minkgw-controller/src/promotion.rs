@@ -1651,7 +1651,7 @@ mod tests {
                 .backend_tls_policies
                 .get(&btls_key)
                 .expect("btls policy must be populated")
-                .accepted
+                .refs_resolved
         );
         let final_btls_conds = last_btls_conds.lock().unwrap().clone();
         assert!(

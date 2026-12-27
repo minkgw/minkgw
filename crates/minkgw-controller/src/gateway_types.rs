@@ -1103,6 +1103,20 @@ pub struct BackendTLSPolicyTargetRef {
     pub section_name: Option<String>,
 }
 
+impl BackendTLSPolicy {
+    /// The targets that are core Services, the only kind that a policy applies
+    /// to. Another object may have the name of a Service without being one.
+    pub fn service_targets(&self) -> impl Iterator<Item = &BackendTLSPolicyTargetRef> {
+        self.spec.target_refs.iter().filter(|target| {
+            #[cfg(all(test, not(coverage)))]
+            if crate::esr_model::mutations::policy_target_group_ignored() {
+                return target.kind == "Service";
+            }
+            target.group.is_empty() && target.kind == "Service"
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct BackendTLSPolicyValidation {
     /// References to CA certificate objects (ConfigMap or Secret).

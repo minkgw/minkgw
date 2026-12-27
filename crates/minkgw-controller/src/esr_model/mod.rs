@@ -41,6 +41,10 @@ pub(crate) mod mutations {
         static L4_COMPILE_IGNORES_LISTENER_NAMESPACES: Cell<bool> = const { Cell::new(false) };
         static L4_COMPILE_TRUSTS_RECONCILED_GRANTS: Cell<bool> = const { Cell::new(false) };
         static LISTENER_SELECTOR_IGNORES_EXPRESSIONS: Cell<bool> = const { Cell::new(false) };
+        static POLICY_KEEPS_LAST_TARGET_ONLY: Cell<bool> = const { Cell::new(false) };
+        static POLICY_WITH_PRECEDENCE_COUNTS_AS_VALID: Cell<bool> = const { Cell::new(false) };
+        static POLICY_TARGET_GROUP_IGNORED: Cell<bool> = const { Cell::new(false) };
+        static POLICY_EVENT_FOR_ONE_TARGET_ONLY: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -160,6 +164,45 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_listener_selector_ignores_expressions() -> MutationGuard {
         set(&LISTENER_SELECTOR_IGNORES_EXPRESSIONS)
+    }
+
+    /// A `BackendTLSPolicy` is stored for the last of its `targetRefs` only (as
+    /// up to `0.8.0`).
+    pub(crate) fn policy_keeps_last_target_only() -> bool {
+        POLICY_KEEPS_LAST_TARGET_ONLY.with(Cell::get)
+    }
+
+    pub(crate) fn with_policy_keeps_last_target_only() -> MutationGuard {
+        set(&POLICY_KEEPS_LAST_TARGET_ONLY)
+    }
+
+    /// The compiler takes the `BackendTLSPolicy` that has a target for a valid
+    /// one, whether or not its CA was found.
+    pub(crate) fn policy_with_precedence_counts_as_valid() -> bool {
+        POLICY_WITH_PRECEDENCE_COUNTS_AS_VALID.with(Cell::get)
+    }
+
+    pub(crate) fn with_policy_with_precedence_counts_as_valid() -> MutationGuard {
+        set(&POLICY_WITH_PRECEDENCE_COUNTS_AS_VALID)
+    }
+
+    /// A policy's target in another API group that is named like a Service is
+    /// taken for the Service (as up to `0.8.0`).
+    pub(crate) fn policy_target_group_ignored() -> bool {
+        POLICY_TARGET_GROUP_IGNORED.with(Cell::get)
+    }
+
+    pub(crate) fn with_policy_target_group_ignored() -> MutationGuard {
+        set(&POLICY_TARGET_GROUP_IGNORED)
+    }
+
+    /// A changed policy wakes the siblings on one of its targets only.
+    pub(crate) fn policy_event_for_one_target_only() -> bool {
+        POLICY_EVENT_FOR_ONE_TARGET_ONLY.with(Cell::get)
+    }
+
+    pub(crate) fn with_policy_event_for_one_target_only() -> MutationGuard {
+        set(&POLICY_EVENT_FOR_ONE_TARGET_ONLY)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

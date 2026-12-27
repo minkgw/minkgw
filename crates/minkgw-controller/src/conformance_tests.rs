@@ -3577,8 +3577,6 @@ mod tests {
     /// Helper: create a PolicyTargetKey targeting a whole Service.
     fn service_target(ns: &str, name: &str) -> PolicyTargetKey {
         PolicyTargetKey {
-            group: "".to_string(),
-            kind: "Service".to_string(),
             namespace: ns.to_string(),
             name: name.to_string(),
             section_name: None,
@@ -3588,8 +3586,6 @@ mod tests {
     /// Helper: create a PolicyTargetKey targeting a specific Service port (sectionName).
     fn service_target_with_section(ns: &str, name: &str, section: &str) -> PolicyTargetKey {
         PolicyTargetKey {
-            group: "".to_string(),
-            kind: "Service".to_string(),
             namespace: ns.to_string(),
             name: name.to_string(),
             section_name: Some(section.to_string()),
@@ -3795,14 +3791,18 @@ mod tests {
                 name: "normative-test".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4096,18 +4096,18 @@ mod tests {
                 name: "host-mismatch".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(
+                targets: vec![service_target_with_section(
                     ns,
                     "backendtlspolicy-host-mismatch-test",
                     "btls",
-                ),
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "mismatch.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4188,13 +4188,15 @@ mod tests {
                 name: "nonexistent-ca".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "backendtlspolicy-nonexistent-test"),
-                ca_cert_pem: String::new(), // no cert resolved
+                targets: vec![service_target(ns, "backendtlspolicy-nonexistent-test")],
+                refs_resolved: false,
+                ca_cert_pem: String::new(),
+                // no cert resolved
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false, // NOT accepted
+                // NOT accepted
             },
         );
 
@@ -4273,13 +4275,14 @@ mod tests {
                 name: "invalid-kind".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "backendtlspolicy-invalid-kind-test"),
+                targets: vec![service_target(ns, "backendtlspolicy-invalid-kind-test")],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false, // rejected by controller
+                // rejected by controller
             },
         );
 
@@ -4334,7 +4337,8 @@ mod tests {
                 name: "conflicted-without-section-name-1".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA1\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "other.example.com".to_string(),
@@ -4343,7 +4347,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4354,7 +4357,8 @@ mod tests {
                 name: "conflicted-without-section-name-2".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA2\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "abc.example.com".to_string(),
@@ -4363,7 +4367,7 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(2000).unwrap(),
                 )),
-                accepted: true, // controller hasn't marked it conflicted yet; compiler resolves conflict
+                // controller hasn't marked it conflicted yet; compiler resolves conflict
             },
         );
 
@@ -4417,7 +4421,8 @@ mod tests {
                 name: "conflicted-with-section-name-1".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA1".to_string(),
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
@@ -4425,7 +4430,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4436,7 +4440,8 @@ mod tests {
                 name: "conflicted-with-section-name-2".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA2".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
@@ -4444,7 +4449,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(2000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4514,13 +4518,13 @@ mod tests {
                 name: "not-conflicted-with-section-name".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA-section".to_string(),
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4531,13 +4535,13 @@ mod tests {
                 name: "not-conflicted-without-section-name".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "CA-all".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4603,7 +4607,12 @@ mod tests {
                 name: "san-dns".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-san-dns-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-san-dns-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
@@ -4612,7 +4621,6 @@ mod tests {
                 }],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4662,7 +4670,12 @@ mod tests {
                 name: "san-uri".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-san-uri-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-san-uri-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
@@ -4671,7 +4684,6 @@ mod tests {
                 }],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4729,11 +4741,12 @@ mod tests {
                 name: "multiple-sans".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(
+                targets: vec![service_target_with_section(
                     ns,
                     "backendtlspolicy-multiple-sans-test",
                     "btls",
-                ),
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![
@@ -4748,7 +4761,6 @@ mod tests {
                 ],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4788,13 +4800,13 @@ mod tests {
                 name: "wrong-target".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "other-service"),
+                targets: vec![service_target(ns, "other-service")],
+                refs_resolved: true,
                 ca_cert_pem: "CA".to_string(),
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4841,13 +4853,13 @@ mod tests {
                 name: "wrong-section".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backend-svc", "grpc"),
+                targets: vec![service_target_with_section(ns, "backend-svc", "grpc")],
+                refs_resolved: true,
                 ca_cert_pem: "CA".to_string(),
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -6660,19 +6672,17 @@ mod tests {
                 name: format!("{gw}-test"),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".to_string(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: ns.to_string(),
                     name: "tls-backend-with-client-cert-validation".to_string(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "BACKEND-CA".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         store.secrets.insert(
