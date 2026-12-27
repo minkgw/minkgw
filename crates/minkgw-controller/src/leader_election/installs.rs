@@ -20,11 +20,16 @@ use kube::api::{Api, ListParams};
 
 use super::{LeaderElector, with_clock_write_timeout};
 use crate::clock::MonotonicInstant;
-use crate::reconcilers::CONTROLLER_NAME;
+use crate::reconcilers::{CONTROLLER_NAME, controller_name};
 
 /// On the Lease of a controller that detects other installs, the
 /// `controllerName` that it serves.
-pub(super) const CONTROLLER_NAME_ANNOTATION: &str = "minkgw.dev/controller-name";
+const CONTROLLER_NAME_ANNOTATION: &str = "minkgw.dev/controller-name";
+/// The `leaseTransitions` that the annotations belong to. Releases up to `0.8.2`
+/// keep the annotations when they take a Lease over, but raise that count.
+const TRANSITIONS_ANNOTATION: &str = "minkgw.dev/lease-transitions";
+/// On a Lease that its holder released to give way to another install.
+const YIELDED_ANNOTATION: &str = "minkgw.dev/yielded";
 
 const BINDING_SELECTOR: &str = "app.kubernetes.io/component=controller";
 const CHART_LABEL: &str = "helm.sh/chart";
@@ -35,6 +40,24 @@ pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long an install counts as active after its last sign of life. Its leader
 /// may be restarting, and must not lose its place to one that waits.
 const ABSENCE_GRACE: Duration = Duration::from_secs(60);
+
+/// Record on `lease`, whose `leaseTransitions` is final, who writes it.
+pub(super) fn annotate(lease: &mut Lease, yielded: bool) {
+    let transitions = transitions(lease).to_string();
+    let annotations = lease.metadata.annotations.get_or_insert_default();
+    annotations.insert(CONTROLLER_NAME_ANNOTATION.into(), controller_name().into());
+    annotations.insert(TRANSITIONS_ANNOTATION.into(), transitions);
+    if yielded {
+        annotations.insert(YIELDED_ANNOTATION.into(), "true".into());
+    } else {
+        annotations.remove(YIELDED_ANNOTATION);
+    }
+}
+
+fn transitions(lease: &Lease) -> i32 {
+    let spec = lease.spec.as_ref();
+    spec.and_then(|s| s.lease_transitions).unwrap_or(0)
+}
 
 /// The Lease of another install with the same `controllerName`.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +73,15 @@ struct Rival {
 
 impl Rival {
     fn from_lease(namespace: &str, lease: &Lease, controller_name: &str) -> Option<Self> {
-        let annotations = lease.metadata.annotations.as_ref();
+        let current = transitions(lease).to_string();
+        let annotations = lease
+            .metadata
+            .annotations
+            .as_ref()
+            .filter(|a| a.get(TRANSITIONS_ANNOTATION) == Some(&current));
+        if annotations.is_some_and(|a| a.contains_key(YIELDED_ANNOTATION)) {
+            return None;
+        }
         let name = annotations.and_then(|a| a.get(CONTROLLER_NAME_ANNOTATION));
         if name.map_or(CONTROLLER_NAME, String::as_str) != controller_name {
             return None;
@@ -88,12 +119,19 @@ fn installed_in(bindings: &[ClusterRoleBinding], own: &str) -> BTreeSet<String> 
         .collect()
 }
 
+/// The last look at a rival's Lease.
+struct Seen {
+    renewed: Option<Timestamp>,
+    /// Until when the rival counts as active. On this node's clock, because the
+    /// clock behind `renewed` can be wrong by any amount.
+    active_until: MonotonicInstant,
+}
+
 /// What this controller has seen of the other installs.
 pub(super) struct Installs<'a> {
     elector: &'a LeaderElector,
     controller_name: &'a str,
-    /// Per namespace: the last renewal, and when it was seen to change.
-    renewals: HashMap<String, (Option<Timestamp>, Option<MonotonicInstant>)>,
+    seen: HashMap<String, Seen>,
 }
 
 impl<'a> Installs<'a> {
@@ -101,7 +139,7 @@ impl<'a> Installs<'a> {
         Self {
             elector,
             controller_name,
-            renewals: HashMap::new(),
+            seen: HashMap::new(),
         }
     }
 
@@ -133,28 +171,42 @@ impl<'a> Installs<'a> {
         Ok(rivals)
     }
 
-    /// When this rival's Lease was last seen to change. Unlike its `renewTime`,
-    /// this does not depend on the other node's clock.
-    fn last_change(&mut self, rival: &Rival) -> Option<MonotonicInstant> {
-        let now = self.elector.clock.now();
-        let seen = self
-            .renewals
-            .entry(rival.namespace.clone())
-            .or_insert((rival.renewed, None));
-        if seen.0 != rival.renewed {
-            *seen = (rival.renewed, Some(now));
+    /// Note the state of a rival's Lease. Returns whether it changed since the
+    /// last look, which proves that its controller runs.
+    fn look(&mut self, rival: &Rival) -> bool {
+        let last = self.seen.get(&rival.namespace);
+        let changed = last.is_some_and(|last| last.renewed != rival.renewed);
+        if changed || last.is_none() {
+            let idle = if changed {
+                Duration::ZERO
+            } else {
+                self.idle_time(rival)
+            };
+            let seen = Seen {
+                renewed: rival.renewed,
+                active_until: self.elector.clock.now() + ABSENCE_GRACE.saturating_sub(idle),
+            };
+            self.seen.insert(rival.namespace.clone(), seen);
         }
-        seen.1
+        changed
+    }
+
+    /// How long ago the rival renewed its Lease, if its clock is right.
+    fn idle_time(&self, rival: &Rival) -> Duration {
+        let now = self.elector.now_micro_time().0;
+        rival.renewed.map_or(Duration::MAX, |renewed| {
+            now.duration_since(renewed)
+                .try_into()
+                .unwrap_or(Duration::ZERO)
+        })
     }
 
     fn recently_active(&mut self, rival: &Rival) -> bool {
-        let last_change = self.last_change(rival);
+        self.look(rival);
         let now = self.elector.clock.now();
-        let wall_now = self.elector.now_micro_time().0;
-        last_change.is_some_and(|at| now.saturating_duration_since(at) < ABSENCE_GRACE)
-            || rival
-                .renewed
-                .is_some_and(|at| wall_now < at + ABSENCE_GRACE)
+        self.seen
+            .get(&rival.namespace)
+            .is_some_and(|seen| now < seen.active_until)
     }
 
     /// The namespace of another install that is active, or was until just now.
@@ -189,12 +241,11 @@ impl<'a> Installs<'a> {
     }
 
     async fn outranked_now(&mut self) -> Result<Option<String>, kube::Error> {
-        let now = self.elector.clock.now();
         let rivals = self.rivals().await?;
         // A Lease that changed since the last look has a running leader.
         let leaders: Vec<Rival> = rivals
             .into_iter()
-            .filter(|rival| self.last_change(rival).is_some_and(|at| at >= now) && rival.held)
+            .filter(|rival| self.look(rival) && rival.held)
             .collect();
         self.elector
             .metrics
@@ -346,10 +397,13 @@ mod tests {
         fn put_lease(&self, namespace: &str, name: Option<&str>, holder: &str, age: u64) {
             let now = self.origin + self.clock.now().as_duration();
             let renewed = (now - Duration::from_secs(age)).to_string();
-            let annotations = name.map(|name| json!({ CONTROLLER_NAME_ANNOTATION: name }));
+            let annotations = name.map(
+                |name| json!({ CONTROLLER_NAME_ANNOTATION: name, TRANSITIONS_ANNOTATION: "0" }),
+            );
             let lease = json!({
                 "metadata": { "name": LEASE, "annotations": annotations },
                 "spec": {
+                    "leaseTransitions": 0,
                     "holderIdentity": holder, "leaseDurationSeconds": 15,
                     "acquireTime": renewed, "renewTime": renewed,
                 }
@@ -407,6 +461,11 @@ mod tests {
 
         fn leads(&self) -> bool {
             self.elector.metrics.is_leader()
+        }
+
+        /// Whether it has been the leader at some time.
+        fn led(&self) -> bool {
+            self.elector.metrics.lease_transitions() > 0
         }
 
         async fn stop(self) {
@@ -471,6 +530,74 @@ mod tests {
         seconds(20).await;
         assert!(a.leads());
         a.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_leader_gives_way_to_an_install_that_was_rolled_back() {
+        let world = World::new(&["a", "b"]);
+        let a = Pod::start(&world, "a", "a-0");
+        let b = Pod::start(&world, "b", "b-0");
+        seconds(30).await;
+        let (first, second, rolled_back) = if a.leads() { (a, b, "b") } else { (b, a, "a") };
+        second.stop().await;
+
+        // 0.8.2 takes the Lease over and keeps the annotations that it finds.
+        let renew = |take: bool| {
+            let now = (world.origin + world.clock.now().as_duration()).to_string();
+            let mut cluster = world.cluster.lock().unwrap();
+            let lease = cluster.leases.get_mut(rolled_back).unwrap();
+            assert!(lease["metadata"]["annotations"].is_object());
+            lease["spec"]["holderIdentity"] = json!("old-pod");
+            lease["spec"]["renewTime"] = json!(now);
+            if take {
+                lease["spec"]["acquireTime"] = json!(now);
+                let transitions = lease["spec"]["leaseTransitions"].as_i64().unwrap();
+                lease["spec"]["leaseTransitions"] = json!(transitions + 1);
+            }
+        };
+        renew(true);
+        for _ in 0..20 {
+            seconds(2).await;
+            renew(false);
+        }
+        assert!(!first.leads());
+        first.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_winner_can_restart_right_after_the_other_one_stepped_down() {
+        let world = World::new(&["a", "b"]);
+        let a = Pod::start(&world, "a", "a-0");
+        let b = Pod::start(&world, "b", "b-0");
+        while a.leads() == b.leads() || !(a.led() && b.led()) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(world.clock.now().as_duration() < Duration::from_secs(60));
+        }
+        let (first, second, namespace) = if a.leads() { (a, b, "a") } else { (b, a, "b") };
+        first.stop().await;
+        let first = Pod::start(&world, namespace, "new-pod");
+        seconds(POLL_INTERVAL.as_secs()).await;
+        assert!(first.leads() && !second.leads());
+        seconds(120).await;
+        assert!(first.leads() && !second.leads());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_install_whose_clock_was_fast_is_waited_for_only_once() {
+        let world = World::new(&["own", "other"]);
+        world.put_lease("other", Some(CONTROLLER_NAME), "pod", 0);
+        {
+            let mut cluster = world.cluster.lock().unwrap();
+            let lease = cluster.leases.get_mut("other").unwrap();
+            lease["spec"]["renewTime"] = json!("2026-01-01T01:00:00Z");
+        }
+        let elector = world.elector("own", "own-0");
+        let mut installs = Installs::new(&elector, CONTROLLER_NAME);
+        assert_eq!(installs.active().await.as_deref(), Some("other"));
+        seconds(50).await;
+        assert_eq!(installs.active().await.as_deref(), Some("other"));
+        seconds(10).await;
+        assert_eq!(installs.active().await, None);
     }
 
     #[tokio::test(start_paused = true)]

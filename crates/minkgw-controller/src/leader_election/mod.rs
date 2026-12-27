@@ -464,6 +464,8 @@ pub struct LeaderElector {
     pub(super) wall_origin: Option<Timestamp>,
     /// Set if this controller gives way to other installs with this name.
     controller_name: Option<Arc<str>>,
+    /// Whether this leader steps down for another install.
+    outranked: Arc<AtomicBool>,
     #[cfg(all(test, not(coverage)))]
     pub(super) last_observation: Arc<std::sync::Mutex<Option<LeaseObservation>>>,
 }
@@ -510,6 +512,7 @@ impl LeaderElector {
             clock,
             wall_origin,
             controller_name: None,
+            outranked: Arc::default(),
             #[cfg(all(test, not(coverage)))]
             last_observation: Arc::new(std::sync::Mutex::new(None)),
         }
@@ -545,6 +548,7 @@ impl LeaderElector {
         let namespace = installs::Installs::new(self, controller_name)
             .outranked()
             .await;
+        self.outranked.store(true, Ordering::Relaxed);
         log::error!(
             "another minkgw install in namespace {namespace} also serves controllerName \
              {controller_name}; stepping down. {}",
@@ -595,6 +599,7 @@ impl LeaderElector {
             .controller_name
             .as_deref()
             .map(|name| installs::Installs::new(self, name));
+        self.outranked.store(false, Ordering::Relaxed);
         let mut next_look = self.clock.now();
         #[cfg(all(test, not(coverage)))]
         {
