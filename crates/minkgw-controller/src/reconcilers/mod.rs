@@ -22,7 +22,22 @@ use crate::store::{ConfigStore, NamespacedName, ReferenceGrantState};
 use dashmap::DashMap;
 use std::sync::Arc;
 
+/// The default of [`controller_name`].
 pub const CONTROLLER_NAME: &str = "github.com/minkgw/minkgw";
+
+/// The `controllerName` of the GatewayClasses that this controller serves, and
+/// of its entries in the status of routes and policies. Read once from the
+/// `CONTROLLER_NAME` variable. Two controllers in one cluster need two names.
+pub fn controller_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = std::env::var("CONTROLLER_NAME").unwrap_or_default();
+        match name.trim() {
+            "" => CONTROLLER_NAME.into(),
+            name => name.into(),
+        }
+    })
+}
 pub const FIELD_MANAGER: &str = "minkgw";
 
 /// True when the parent a route names is one of ours: a Gateway (or ListenerSet)
@@ -89,7 +104,8 @@ where
 }
 
 /// True when at least one parentRef names a Gateway or ListenerSet this
-/// controller manages. A route bound only to other implementations' (or not
+/// controller manages. A ListenerSet is managed by the controller of its parent
+/// Gateway, although the store has those of every Gateway. A route bound only to other implementations' (or not
 /// yet existing) parents is not stored: it is not ours to program or report
 /// on, and the parent's own event re-runs the route when it appears.
 pub fn any_parent_known(
@@ -109,7 +125,11 @@ pub fn parent_known(
     };
     match pref.parent_kind {
         crate::store::ParentKind::Gateway => store.gateways.contains_key(&key),
-        crate::store::ParentKind::ListenerSet => store.listener_sets.contains_key(&key),
+        crate::store::ParentKind::ListenerSet => {
+            let set = store.listener_sets.get(&key);
+            let gateway = set.map(|set| set.parent_gateway.clone());
+            gateway.is_some_and(|gateway| store.gateways.contains_key(&gateway))
+        }
     }
 }
 
@@ -791,6 +811,51 @@ mod tests {
             "Service",
             Some("other-svc"),
         ));
+    }
+
+    #[test]
+    fn the_configured_controller_name_is_used() {
+        const RERUN: &str = "MINKGW_TEST_CONTROLLER_NAME";
+        const TEST: &str = "reconcilers::tests::the_configured_controller_name_is_used";
+        const OTHER: &str = "example.com/second-install";
+        // The name is read once per process, so another one needs another process.
+        if std::env::var_os(RERUN).is_none() {
+            assert_eq!(controller_name(), CONTROLLER_NAME);
+            let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(RERUN, "1")
+                .env("CONTROLLER_NAME", OTHER)
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&rerun.stdout);
+            assert!(rerun.status.success(), "{output}");
+            assert!(output.contains("1 passed"), "{output}");
+            return;
+        }
+
+        // It serves its own classes, and leaves those of a default install alone.
+        let evaluate = super::gateway_class::evaluate_gateway_class;
+        assert!(evaluate("own", OTHER, 1).is_some());
+        assert!(evaluate("default-install", CONTROLLER_NAME, 1).is_none());
+
+        // So it does with the entries in a route's status.
+        let entry = |controller: &str| {
+            serde_json::from_value(serde_json::json!({
+                "parentRef": {"name": "gw"},
+                "controllerName": controller,
+                "conditions": []
+            }))
+            .unwrap()
+        };
+        let existing = [entry(CONTROLLER_NAME), entry(OTHER)];
+        let kept = crate::status::merge_route_parents(&existing, Vec::new());
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["controllerName"], CONTROLLER_NAME);
+        let ours = crate::status::DesiredParentStatus {
+            parent_ref: existing[0].parent_ref.clone(),
+            conditions: Vec::new(),
+        };
+        assert_eq!(ours.to_json()["controllerName"], OTHER);
     }
 
     #[test]

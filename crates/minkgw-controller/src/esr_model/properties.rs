@@ -121,7 +121,7 @@ fn check_route_parents(
                 (present, present)
             }
             ParentKind::ListenerSet => match store.listener_sets.get(&parent_key) {
-                Some(ls) => (true, ls.accepted),
+                Some(ls) => (store.gateways.contains_key(&ls.parent_gateway), ls.accepted),
                 None => (false, false),
             },
         };

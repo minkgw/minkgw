@@ -39,6 +39,8 @@ const NEVER_IDLE: Duration = Duration::ZERO;
 const SLACK: Duration = Duration::from_secs(8);
 /// How long before the limit the last reply to an active session may be.
 const MAX_SILENCE: Duration = Duration::from_secs(1);
+/// `MINKGW_MAX_REQUEST_BODY_BYTES`.
+const MAX_BODY: usize = 1024;
 /// `UDP_IDLE_TIMEOUT_SECS`: longer than any pause between two datagrams here.
 const UDP_IDLE: Duration = Duration::from_secs(3);
 const HEALTH: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 8081);
@@ -285,6 +287,7 @@ async fn spawn(
             "MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
             web_socket_idle.as_secs().to_string(),
         )
+        .env("MINKGW_MAX_REQUEST_BODY_BYTES", MAX_BODY.to_string())
         .env("UDP_IDLE_TIMEOUT_SECS", UDP_IDLE.as_secs().to_string())
         .env("RUST_LOG", "info")
         .stderr(Stdio::piped())
@@ -627,6 +630,24 @@ async fn an_idle_web_socket_is_closed_after_the_configured_timeout() {
     let closed = timeout(PATIENCE, session.closed()).await;
     closed.expect("the idle session is closed in time");
     assert!(dataplane.process.try_wait().unwrap().is_none());
+}
+
+/// The process applies `MINKGW_MAX_REQUEST_BODY_BYTES`.
+#[tokio::test]
+async fn a_request_body_over_the_configured_limit_is_refused() {
+    let _serial = ONE_AT_A_TIME.lock().await;
+    let dataplane = Dataplane::start(LONG_DRAIN, NEVER_IDLE).await;
+    for (length, status) in [(MAX_BODY, "200"), (MAX_BODY + 1, "413")] {
+        let mut stream = TcpStream::connect(dataplane.http).await.unwrap();
+        let body = "x".repeat(length);
+        let request =
+            format!("POST / HTTP/1.1\r\nhost: {HOST}\r\ncontent-length: {length}\r\n\r\n{body}");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        dataplane.backend.response.notify_one();
+        let head = timeout(PATIENCE, read_head(&mut stream)).await;
+        let head = head.expect("an answer in time").unwrap();
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+    }
 }
 
 /// Nothing is served yet, so there is nothing to drain.

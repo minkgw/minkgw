@@ -33,13 +33,23 @@ helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
 The chart creates:
 
 - the controller **Deployment** (`RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`, warm standby pods when `controller.replicas >= 2`), its optional **PodDisruptionBudget** (enabled automatically when `controller.replicas >= 2`), and its ClusterIP **Service** (selecting only the active leader Pod via `minkgw.dev/leader: "true"` when `controller.leaderSelector.enabled: true`);
-- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`), with `controllerName: github.com/minkgw/minkgw`;
+- the **GatewayClass** `controller.gatewayClassName` (default `minkgw`), with the `controllerName` `controller.controllerName` (default `github.com/minkgw/minkgw`);
 - the **ServiceAccount**, **ClusterRole** and **ClusterRoleBinding** for the controller, plus a namespaced Role for its leader-election `Lease` (`get`, `create`, `update`) and controller Pod leader labels (`get`, `list`, `patch`);
 - the TLS **Secret** for the config stream (see below), and an optional **NetworkPolicy** for the controller.
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods, or delegated when `dataplane.manageReplicas: false` / `dataplane.autoscaling.enabled: true`), a **Service** (`dataplane.service.type`, one port per listener), a **PodDisruptionBudget**, and an optional `autoscaling/v2` **HorizontalPodAutoscaler** (when `dataplane.autoscaling.enabled: true`) in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
-Install minkgw only once per cluster. The controller serves every GatewayClass with the `controllerName` above, whatever its name, so the controllers of two releases would keep overwriting each other's dataplanes, also when each release has its own `controller.gatewayClassName`.
+### Several installs in one cluster
+
+One install serves all Gateways of a cluster. If you need a second one, give it a namespace, a release name, a `controller.gatewayClassName` and a `controller.controllerName` of its own:
+
+```bash
+helm install minkgw-staging deploy/helm -n minkgw-staging --create-namespace \
+  --set controller.gatewayClassName=minkgw-staging \
+  --set controller.controllerName=example.com/minkgw-staging
+```
+
+Two installs in one namespace share the leader election Lease, so only one of them works. Two installs with the same `controllerName` both serve every GatewayClass that has it, and keep overwriting each other's dataplanes. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
 
 ### Upgrading
 
@@ -131,7 +141,8 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port of the controller Service for the config stream; the container always listens on `50051` |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
-| `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass the chart creates |
+| `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass that the chart creates |
+| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` of that GatewayClass. The controller serves every GatewayClass with it. See [Several installs in one cluster](#several-installs-in-one-cluster) |
 | `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
 | `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
@@ -145,6 +156,10 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `dataplane.drainSeconds` | `25` | Seconds to drain in-flight requests and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM` (`terminationGracePeriodSeconds` is `preStopSeconds + drainSeconds + 5`) |
 | `dataplane.backendConnectTimeoutSeconds` | `10` | Seconds for the TCP connect and TLS handshake with a backend together, on every route type (`0` = no limit); see `MINKGW_BACKEND_CONNECT_TIMEOUT_SECONDS` below |
 | `dataplane.websocketIdleTimeoutSeconds` | `3600` | Seconds after which a WebSocket that has carried no bytes in either direction is closed (`0` = never) |
+| `dataplane.l4IdleTimeoutSeconds` | `3600` | Seconds after which a `TCPRoute` or `TLSRoute` session that has carried no bytes in either direction is closed (at least `1`) |
+| `dataplane.udpIdleTimeoutSeconds` | `60` | Seconds after which a silent `UDPRoute` client is forgotten (at least `1`) |
+| `dataplane.externalAuthTimeoutMilliseconds` | `5000` | Milliseconds for the answer of an `ExternalAuth` server; then the client gets `504` (at least `1`) |
+| `dataplane.maxRequestBodyBytes` | `10485760` | Bytes of the largest request body that is forwarded; a larger one is answered with `413` (`0` = no limit) |
 | `dataplane.pdb.enabled` / `.maxUnavailable` | `true` / `1` | Per-Gateway dataplane `PodDisruptionBudget` (`maxUnavailable: 1` when `replicasPerGateway >= 2` or `autoscaling.minReplicas >= 2`) |
 | `dataplane.topologySpread.enabled` / `.whenUnsatisfiable` / `.constraints` | `true` / `ScheduleAnyway` / `[]` | Default soft zone + hostname spreading per Gateway (`constraints` overrides the default constraints) |
 | `dataplane.nodeSelector` / `.tolerations` / `.priorityClassName` | `{}` / `[]` / `""` | Optional Pod scheduling and priority overrides for per-Gateway dataplane Deployments |
@@ -154,6 +169,7 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`) |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
+| `dataplane.tracing.headersSecret` | `""` | Name of a Secret in each Gateway's namespace whose key `headers` is sent with every export. See [Tracing](#tracing) |
 | `dataplane.controllerUrl` | `""` | `host:port` the dataplanes dial; empty means the controller Service (`<release>-minkgw-controller.<namespace>:<grpcPort>`) |
 | `dataplane.service.type` | `LoadBalancer` | Type of every per-Gateway Service; `ClusterIP` on k3d and for in-cluster clients |
 | `dataplane.service.annotations` | `{}` | Annotations on every per-Gateway Service |
@@ -247,6 +263,7 @@ make clean       # alias for k3d-down
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
+| `CONTROLLER_NAME` | `github.com/minkgw/minkgw` | The controller serves every GatewayClass with this `controllerName`, whatever its name, and writes it to the status of routes and policies. |
 
 The dataplane template the provisioner uses comes from `MINKGW_DATAPLANE_*` variables plus `MINKGW_CONTROLLER_ADDR`, `MINKGW_GRPC_TLS_SECRET` and `MINKGW_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 
@@ -254,19 +271,23 @@ The controller always listens for the config stream on `[::]:50051`, or on `0.0.
 
 ### Dataplane
 
-The provisioner sets these from the `dataplane.*` values. The chart has no value yet for `L4_IDLE_TIMEOUT_SECS`, `UDP_IDLE_TIMEOUT_SECS`, `MINKGW_EXT_AUTHZ_TIMEOUT_MS` and the `OTEL_*` variables other than the endpoint and the sampler.
+The provisioner sets these from the `dataplane.*` values. The chart has no value for the `OTEL_*` variables other than the endpoint, the sampler and the headers.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. |
 | `CONTROLLER_ADDR` | `minkgw-controller:50051` | gRPC address of the controller. The Helm chart auto-generates this from the controller Service name and port. |
-| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed once neither direction has carried bytes for this long, also while a write or the final shutdown is blocked. On `TLSRoute` termination, sending bytes that the TLS stream has already accepted does not count, so a slow client must receive each buffered chunk (up to 16 KiB) within the timeout. Sessions are not limited otherwise, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. |
-| `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. |
+| `L4_IDLE_TIMEOUT_SECS` | `3600` | Idle timeout for L4 sessions (SNI mux passthrough/terminate, TCPRoute). A session is closed once neither direction has carried bytes for this long, also while a write or the final shutdown is blocked. On `TLSRoute` termination, sending bytes that the TLS stream has already accepted does not count, so a slow client must receive each buffered chunk (up to 16 KiB) within the timeout. Sessions are not limited otherwise, so long-lived protocols such as MQTT stay up as long as they exchange keepalives. Set from `dataplane.l4IdleTimeoutSeconds`. |
+| `UDP_IDLE_TIMEOUT_SECS` | `60` | Idle timeout for UDPRoute client sessions (one per client source address per listener port). A client that stays quiet this long gets a fresh backend choice on its next datagram. Set from `dataplane.udpIdleTimeoutSeconds`. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP/gRPC collector; set turns tracing on. The other standard `OTEL_*` variables apply too: see [Tracing](#tracing). |
 | `MINKGW_DRAIN_SECONDS` | `25` | How long a dataplane pod keeps serving requests already in flight and open TCP, TLS, UDP and WebSocket sessions after `SIGTERM`. The provisioner sets `terminationGracePeriodSeconds` to `preStopSeconds + drainSeconds + 5` (default `35`). |
 | `MINKGW_BACKEND_CONNECT_TIMEOUT_SECONDS` | `10` | Limit on opening a connection to a backend: the TCP connect and the TLS handshake together (`0` = no limit). Set from `dataplane.backendConnectTimeoutSeconds`. For `HTTPRoute` and `GRPCRoute` a timeout is a connect failure: it takes the endpoint out of rotation when another endpoint is ready, is retried if the rule has `retry`, and otherwise answers `502`. `timeouts.request` and `timeouts.backendRequest` still answer `504` when they end first. A `TCPRoute` or `TLSRoute` connection is closed. Connecting to a mirror takes at most 5 s in any case, and the `ExternalAuth` server has its own limit, `MINKGW_EXT_AUTHZ_TIMEOUT_MS`. With `0`, the TLS handshake with a `TLSRoute` backend in `Terminate` mode has no limit either, so a backend that accepts the connection and never answers holds one of the pod's 10,000 L4 connections for as long as it stays silent. With more than `10`, the length of a first ejection, a connect that started before the endpoint was ejected can time out after it is back in rotation. That ejects the endpoint again, and for longer (20 s the second time), even if it has recovered. |
 | `MINKGW_WEBSOCKET_IDLE_TIMEOUT_SECONDS` | `3600` | Idle timeout for WebSocket and other upgraded HTTP/1 connections. One that has carried no bytes in either direction for this long is closed on both sides, without a WebSocket close frame; ping and pong frames count as traffic. On HTTPS listeners and TLS backends, bytes count when the TLS stream accepts them. `0` turns the timeout off. The provisioner sets it from `dataplane.websocketIdleTimeoutSeconds`. |
+| `MINKGW_EXT_AUTHZ_TIMEOUT_MS` | `5000` | Limit on one call to an `ExternalAuth` server, in milliseconds. Set from `dataplane.externalAuthTimeoutMilliseconds`. |
+| `MINKGW_MAX_REQUEST_BODY_BYTES` | `10485760` | Largest request body that is forwarded (`0` = no limit). Bodies are streamed, so a higher limit does not cost memory, except for those sent to an `ExternalAuth` server, which `forwardBody.maxSize` limits too. Set from `dataplane.maxRequestBodyBytes`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
+
+The dataplane listens on `[::]`, for IPv4 and IPv6 clients, or on `0.0.0.0` on a node whose kernel has no IPv6. Backends, authorization servers and access logs see IPv4 clients under their IPv4 address.
 
 ## Health Checks
 
@@ -343,6 +364,13 @@ dataplane:
     endpoint: http://otel-collector.observability:4317
     sampler: parentbased_traceidratio
     samplerArg: "0.1"
+```
+
+A hosted collector usually wants an API key. Put it in a Secret and name that in `dataplane.tracing.headersSecret`. The dataplane pods read the Secret in their own namespace, so create it in the namespace of every Gateway. Where it is missing, the pods serve traffic but the collector refuses their spans. Pods read it when they start, so restart them after a change.
+
+```bash
+kubectl create secret generic otlp-headers -n <gateway-namespace> \
+  --from-literal=headers='authorization=Bearer <token>'
 ```
 
 - **Propagation.** A valid W3C `traceparent` from the client is continued; otherwise the span starts a new trace. The backend always receives a `traceparent` naming the gateway's span as its parent, so its own spans nest under it. A client `tracestate` passes through with the trace it belongs to and is dropped when the span starts a new trace.

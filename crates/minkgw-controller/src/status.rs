@@ -1,5 +1,5 @@
 use crate::gateway_types::RouteParentStatus;
-use crate::reconcilers::CONTROLLER_NAME;
+use crate::reconcilers::controller_name;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::Resource;
 use kube::api::{Api, Patch, PatchParams};
@@ -183,7 +183,7 @@ pub fn merge_route_parents(
     }
     existing
         .iter()
-        .filter(|p| p.controller_name != CONTROLLER_NAME)
+        .filter(|p| p.controller_name != controller_name())
         .filter_map(|p| serde_json::to_value(p).ok())
         .chain(ours)
         .collect()
@@ -267,7 +267,7 @@ pub fn listeners_need_patch(
 pub fn own_parent_conditions(existing: &[RouteParentStatus]) -> Vec<Condition> {
     existing
         .iter()
-        .filter(|p| p.controller_name == CONTROLLER_NAME)
+        .filter(|p| p.controller_name == controller_name())
         .flat_map(|p| p.conditions.iter().cloned())
         .collect()
 }
@@ -339,7 +339,7 @@ impl DesiredParentStatus {
         let conditions_json = conditions_to_json(&self.conditions);
         serde_json::json!({
             "parentRef": parent_ref_json,
-            "controllerName": CONTROLLER_NAME,
+            "controllerName": controller_name(),
             "conditions": conditions_json,
         })
     }
@@ -382,7 +382,7 @@ pub fn own_parent_statuses_equal(
 ) -> bool {
     let existing_own: Vec<&RouteParentStatus> = existing
         .iter()
-        .filter(|p| p.controller_name == CONTROLLER_NAME)
+        .filter(|p| p.controller_name == controller_name())
         .collect();
     if existing_own.len() != desired.len() {
         return false;
@@ -454,7 +454,7 @@ where
         let existing = existing_parents(current);
         let existing_own: Vec<&RouteParentStatus> = existing
             .iter()
-            .filter(|p| p.controller_name == CONTROLLER_NAME)
+            .filter(|p| p.controller_name == controller_name())
             .collect();
 
         if desired.is_empty() {
@@ -680,6 +680,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconcilers::CONTROLLER_NAME;
 
     #[test]
     fn merge_route_parents_keeps_other_controllers_entries_and_replaces_ours() {
