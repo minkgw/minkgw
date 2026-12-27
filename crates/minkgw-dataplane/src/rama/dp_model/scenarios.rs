@@ -41,6 +41,7 @@ fn moved() -> Requests {
         max_states: 5_000,
         names_user: false,
         hosts: &[&[HOST]],
+        claims_origin: false,
         open_wildcard: false,
     }
 }
@@ -74,6 +75,18 @@ fn named_user() -> Requests {
         name: "a client that names the authorization server's header",
         auth: [BOTH, NONE],
         names_user: true,
+        ..moved()
+    }
+}
+
+/// The first request arrives over TLS and the second does not. Each client
+/// sends the other scheme and another host, and the route rewrites the host.
+/// A asks at its listener and its route, B nowhere.
+fn claimed_origin() -> Requests {
+    Requests {
+        name: "clients that send another origin",
+        auth: [BOTH, NONE],
+        claims_origin: true,
         ..moved()
     }
 }
@@ -167,6 +180,33 @@ fn a_client_cannot_name_away_what_an_authorization_server_set() {
         !kinds.iter().any(|kind| kind.contains("client")),
         "{kinds:?}"
     );
+}
+
+/// The backend is told the scheme and the host that the request names, and those
+/// of the connection where a request over TLS names none (Portus#7). That holds
+/// on the first attempt and on a retry, under both configs, and for the
+/// authorization servers of the listener and the route.
+#[test]
+fn a_backend_is_told_the_origin_that_the_client_used() {
+    let found = assert_holds(&claimed_origin());
+    let kinds = kinds(&found);
+    let first = "from [\"https\"] [\"public.example\"]";
+    let second = "from [\"https\"] [\"app.example.com\"]";
+    for (sent, origin) in [
+        ("10.0.0.1 by a", first),
+        ("10.0.0.2 by a", first),
+        ("10.0.0.3 by b", first),
+        ("10.0.0.1 by a", second),
+        ("10.0.0.2 by a", second),
+        ("10.0.0.4 by b", second),
+    ] {
+        let kind = format!("sent to {sent} {origin}");
+        assert!(kinds.contains(&kind), "{kind} is not in {kinds:?}");
+    }
+    for origin in [first, second] {
+        let kind = format!("checked by 10.0.1.1 {origin}");
+        assert!(kinds.contains(&kind), "{kind} is not in {kinds:?}");
+    }
 }
 
 #[test]
@@ -286,6 +326,24 @@ fn faulty_handlers_are_found_with_their_trace() {
             named_user(),
             vec![Arrive, Allow(0), Allow(0)],
             "r0 sent to 10.0.0.1 by a\"",
+        ),
+        (
+            Mutation::ReplaceForwardedOrigin,
+            claimed_origin(),
+            vec![Arrive],
+            "from [\\\"https\\\"] [\\\"app.example.com\\\"]",
+        ),
+        (
+            Mutation::SetOriginAfterAuth,
+            claimed_origin(),
+            vec![Arrive],
+            "from [] [",
+        ),
+        (
+            Mutation::ForwardRewrittenHost,
+            claimed_origin(),
+            vec![Publish, Arrive],
+            "rewritten.internal",
         ),
         (
             Mutation::OutliveListenerAuth,
@@ -435,6 +493,24 @@ fn deep_a_client_cannot_name_away_what_an_authorization_server_set() {
             cancellations: 2,
             max_states: 100_000,
             ..named_user()
+        });
+    }
+}
+
+/// Every order of auth on both sides, with a rollback, failures and
+/// cancellations.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_backend_is_told_the_origin_that_the_client_used() {
+    for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+        assert_holds(&Requests {
+            name: "claimed origin, rollback",
+            auth,
+            publications: 2,
+            failures: 2,
+            cancellations: 2,
+            max_states: 100_000,
+            ..claimed_origin()
         });
     }
 }

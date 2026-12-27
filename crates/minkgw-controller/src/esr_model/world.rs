@@ -961,6 +961,113 @@ impl World {
     }
 }
 
+/// The slices of [`World::named_target_port`]: pods from before and after a
+/// rollout that moves the container port behind the name `web`.
+pub(crate) const OLD_SLICE: &str = "backend-old";
+pub(crate) const NEW_SLICE: &str = "backend-new";
+/// Edit label: the pods of a slice are not ready.
+pub(crate) const EDIT_EPS_NOT_READY: &str = "eps-not-ready";
+/// Edit label: they are ready again.
+pub(crate) const EDIT_EPS_READY: &str = "eps-ready";
+/// Edit label: the two ports of a slice swap their names.
+pub(crate) const EDIT_EPS_SWAP_NAMES: &str = "eps-swap-names";
+/// Edit label: the pods of a slice have no port named `web`.
+pub(crate) const EDIT_EPS_WITHOUT_NAME: &str = "eps-without-name";
+/// Edit label: the Service gives the number of the old pods' `web` port.
+pub(crate) const EDIT_SVC_NUMERIC: &str = "svc-numeric";
+/// Edit label: the Service port has another name, which no slice has yet.
+pub(crate) const EDIT_SVC_RENAME: &str = "svc-rename";
+
+pub(crate) fn slice_key(name: &str) -> ObjKey {
+    ("endpointslices".into(), "apps".into(), name.into())
+}
+
+impl World {
+    /// One HTTPRoute to both ports of a Service, `http` (80) with the named
+    /// `targetPort: web` and `admin` (81) with number 80, so that a name taken
+    /// for the Service port's number dials the wrong port. Its two slices
+    /// disagree on the number of `web`. The slices are manual: no modelled pod
+    /// stands behind the Service. Nobody deletes the Service: its slices have no
+    /// owner and would stay, and a fresh controller takes a Service that has
+    /// endpoints for an existing one, while a running one remembers the deletion.
+    pub(crate) fn named_target_port() -> Self {
+        let mut route = http_route_object(
+            json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+            json!(["app.example.com"]),
+            None,
+        );
+        route["spec"]["rules"][0]["backendRefs"] =
+            json!([{"name": "backend", "port": 80}, {"name": "backend", "port": 81}]);
+        let service_ports = |name: &str, target: Value| {
+            json!([
+                {"name": name, "port": 80, "targetPort": target, "protocol": "TCP"},
+                {"name": "admin", "port": 81, "targetPort": 80, "protocol": "TCP"}
+            ])
+        };
+        let mut service = service_object();
+        service["spec"]["ports"] = service_ports("http", json!("web"));
+        let slice_ports = |http: u16, admin: u16| {
+            json!([
+                {"name": "http", "port": http, "protocol": "TCP"},
+                {"name": "admin", "port": admin, "protocol": "TCP"}
+            ])
+        };
+        let slice = |name: &str, address: &str, http: u16| {
+            let mut slice = backend_endpoint_slice_object(address);
+            slice["metadata"]["name"] = json!(name);
+            slice["ports"] = slice_ports(http, 80);
+            slice
+        };
+        let endpoints = |address: &str, ready: bool| json!({"endpoints": [{"addresses": [address], "conditions": {"ready": ready}}]});
+        let mut edits = BTreeMap::new();
+        for (name, address, http) in [
+            (OLD_SLICE, "10.244.0.10", 9292),
+            (NEW_SLICE, "10.244.0.20", 9393),
+        ] {
+            let without = json!({"ports": [{"name": "admin", "port": 80, "protocol": "TCP"}]});
+            for (label, patch) in [
+                (EDIT_EPS_NOT_READY, endpoints(address, false)),
+                (EDIT_EPS_READY, endpoints(address, true)),
+                (EDIT_EPS_SWAP_NAMES, json!({"ports": slice_ports(80, http)})),
+                (EDIT_EPS_WITHOUT_NAME, without),
+            ] {
+                edits.insert((slice_key(name), Arc::from(label)), patch);
+            }
+        }
+        for (label, ports) in [
+            (EDIT_SVC_NUMERIC, service_ports("http", json!(9292))),
+            (EDIT_SVC_RENAME, service_ports("web", json!("web"))),
+        ] {
+            let patch = json!({"spec": {"ports": ports}});
+            edits.insert((svc_key(), Arc::from(label)), patch);
+        }
+        let mut actions: Vec<_> = edits
+            .keys()
+            .map(|(key, label)| UserAction::edit(key.clone(), label))
+            .collect();
+        for key in [slice_key(OLD_SLICE), slice_key(NEW_SLICE)] {
+            actions.extend([UserAction::create(key.clone()), UserAction::delete(key)]);
+        }
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::Service,
+                Kind::EndpointSlice,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (http_route_key(), route),
+                (svc_key(), service),
+                (slice_key(OLD_SLICE), slice(OLD_SLICE, "10.244.0.10", 9292)),
+                (slice_key(NEW_SLICE), slice(NEW_SLICE, "10.244.0.20", 9393)),
+            ]),
+            edits,
+            actions,
+        }
+    }
+}
+
 pub(crate) const EDIT_SECRET_MALFORMED_KEY: &str = "secret-malformed-key";
 pub(crate) const EDIT_SECRET_MISMATCHED_KEY: &str = "secret-mismatched-key";
 pub(crate) const EDIT_SECRET_VALID_KEY: &str = "secret-valid-key";

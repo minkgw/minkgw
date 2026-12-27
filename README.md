@@ -36,7 +36,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, TLS certificate for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.1 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
   --namespace minkgw --create-namespace
 ```
 
@@ -46,7 +46,7 @@ overwrite the Gateway API CRDs.
 Images are published to `ghcr.io/minkgw/controller` and `ghcr.io/minkgw/dataplane` for
 `linux/amd64` and `linux/arm64`; the chart pins the tag matching its version.
 
-A Gateway and an HTTPRoute:
+A Gateway and an HTTPRoute. Replace `my-service` with a Service of yours in the same namespace:
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -132,7 +132,7 @@ See [`docs/`](docs/) for detailed design and operational guides:
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.1 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
@@ -141,10 +141,9 @@ helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.1
 |-----|---------|-------------|
 | `controller.image.repository` / `.tag` | `ghcr.io/minkgw/controller` / chart `appVersion` | Controller image |
 | `controller.replicas` | `1` | Leader election via a Lease; extra replicas stand by |
-| `controller.grpcPort` | `50051` | Config stream gRPC port |
+| `controller.grpcPort` | `50051` | Config stream port of the controller Service |
 | `controller.logLevel` | `info` | `RUST_LOG` |
-| `controller.gatewayClassName` | `minkgw` | GatewayClass this controller accepts |
-| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
+| `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass the chart creates |
 | `controller.resources` | 100m / 256Mi requests, 512Mi limit | No CPU limit |
 | `dataplane.image.repository` / `.tag` | `ghcr.io/minkgw/dataplane` / chart `appVersion` | Dataplane image (the controller provisions the Deployments) |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway |

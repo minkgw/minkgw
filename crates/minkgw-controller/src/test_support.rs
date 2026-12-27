@@ -203,6 +203,13 @@ pub(crate) async fn http_request(addr: SocketAddr, raw_req: &str) -> (String, St
     (status_line, head.to_string(), body.to_string())
 }
 
+/// A listener on a free loopback port, for a server under test.
+pub(crate) async fn local_listener() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback port")
+}
+
 pub(crate) async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     let (status, _head, body) = http_request(addr, &req).await;

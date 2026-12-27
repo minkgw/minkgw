@@ -140,6 +140,13 @@ pub(crate) fn check_step_properties(
         properties::check_condition_transition_times(step, before, after, writes)?;
         properties::check_mounted_key_kept(before, after)?;
     }
+    // Compiling is most of the cost of a step, so only for the kinds that
+    // decide the endpoints.
+    if let Step::Watch(Kind::Service | Kind::EndpointSlice)
+    | Step::Reconcile(Kind::Service | Kind::EndpointSlice, _) = step
+    {
+        properties::check_compiler_woken(&before.store, &after.store)?;
+    }
     Ok(())
 }
 
