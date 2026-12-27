@@ -611,8 +611,10 @@ impl ProxyService {
 
         let snap = &self.snapshot.load();
         let active_policy_key = snap.backend_tls_policy_key();
-        self.client.sync_policy(active_policy_key);
-        self.ext_authz.evict_superseded_policy(active_policy_key);
+        self.client
+            .sync_policy_at(active_policy_key, snap.policy_generation);
+        self.ext_authz
+            .evict_superseded_policy_at(active_policy_key, snap.policy_generation);
 
         // 1. Resolve listener + enforce SNI/Host 421 Misdirected Request FIRST
         // (before running any pre-routing ExternalAuth filter).

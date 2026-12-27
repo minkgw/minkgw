@@ -997,6 +997,21 @@ fn check_handshake_scheme_and_spki(
     }
 }
 
+fn chain_valid_with_policy(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+    anchors: &[TrustAnchor<'static>],
+    algs: &[&dyn rustls::pki_types::SignatureVerificationAlgorithm],
+    usage: impl webpki::ExtendedKeyUsageValidator,
+) -> bool {
+    let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
+        return false;
+    };
+    ee.verify_for_usage(algs, anchors, intermediates, now, usage, None, None)
+        .is_ok()
+}
+
 fn chain_valid_without_policy(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -1004,14 +1019,10 @@ fn chain_valid_without_policy(
     anchors: &[TrustAnchor<'static>],
     usage: impl webpki::ExtendedKeyUsageValidator,
 ) -> bool {
-    let Ok(ee) = webpki::EndEntityCert::try_from(end_entity) else {
-        return false;
-    };
     let all_algs = crate::tls::crypto_provider()
         .signature_verification_algorithms
         .all;
-    ee.verify_for_usage(all_algs, anchors, intermediates, now, usage, None, None)
-        .is_ok()
+    chain_valid_with_policy(end_entity, intermediates, now, anchors, all_algs, usage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1381,9 +1392,19 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                 ) {
                     // 1. Blocked leaf/intermediate SPKIs are always policy rejections.
                     check_chain_spkis_only(end_entity, intermediates, &self.enforce)?;
-                    // 2. A chain that validates without policy (e.g. blocked root
-                    //    anchor excluded from `inner`) is also a policy rejection.
-                    if chain_valid_without_policy(
+                    // 2. A chain that fails under compliant anchors/algs yet
+                    //    validates without policy (e.g. blocked root anchor
+                    //    excluded from `inner`) is a policy rejection. Compliant
+                    //    chains that fail solely due to hostname or required-SAN
+                    //    mismatches stay ordinary non-policy errors.
+                    if !chain_valid_with_policy(
+                        end_entity,
+                        intermediates,
+                        now,
+                        compliant_anchors,
+                        self.enforce.webpki_algs.all,
+                        webpki::KeyUsage::server_auth(),
+                    ) && chain_valid_without_policy(
                         end_entity,
                         intermediates,
                         now,
@@ -1394,7 +1415,7 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                             "certificate chain rejected by TLS crypto policy: {inner_err}"
                         )));
                     }
-                    // 3. Ordinary trust/expiry/hostname errors stay non-policy errors.
+                    // 3. Ordinary trust/expiry/hostname/SAN errors stay non-policy errors.
                     return Err(inner_err);
                 }
                 verify_path_policy(
@@ -3155,6 +3176,84 @@ mod tests {
         assert!(
             invalid.is_err(),
             "truly invalid audit rule set (min_rsa_bits: 1024) must return Err"
+        );
+    }
+
+    #[test]
+    fn hostname_and_san_mismatch_on_compliant_cert_are_not_policy_rejections() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let mut ca_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_p.distinguished_name.push(DnType::CommonName, "ca-p384");
+        let ca_k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca_c = ca_p.self_signed(&ca_k).unwrap();
+        let mut lf_p = CertificateParams::new(vec!["expected.example.com".to_string()]).unwrap();
+        lf_p.distinguished_name
+            .push(DnType::CommonName, "expected.example.com");
+        lf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let lf_k = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let lf_c = lf_p.signed_by(&lf_k, &Issuer::new(ca_p, &ca_k)).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_c.der().to_vec()))
+            .unwrap();
+        let leaf_chain: Vec<CertificateDer<'static>> =
+            vec![CertificateDer::from(lf_c.der().to_vec())];
+        let enforce = Arc::new(
+            CompiledRuleSet::compile(&TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let webpki_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            Arc::clone(&enforce.provider),
+        )
+        .build()
+        .unwrap();
+        let san_verifier = Arc::new(crate::tls::SanCheckingVerifier::new(
+            Arc::clone(&webpki_verifier),
+            Arc::new(vec![(
+                "Hostname".to_string(),
+                "required-san.example.com".to_string(),
+            )]),
+        ));
+
+        // 1. Hostname mismatch on compliant P-384 chain must NOT be a TlsPolicyRejection.
+        let v_host =
+            PolicyServerCertVerifier::verified(webpki_verifier, &roots, Arc::clone(&enforce));
+        let err_host = v_host
+            .verify_server_cert(
+                &leaf_chain[0],
+                &leaf_chain[1..],
+                &ServerName::try_from("wrong-host.example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("wrong hostname must fail verification");
+        assert!(
+            extract_tls_policy_rejection(&err_host).is_none(),
+            "hostname mismatch on compliant P-384 cert must not be classified as TlsPolicyRejection: {err_host}"
+        );
+
+        // 2. SanCheckingVerifier mismatch on compliant P-384 chain must NOT be a TlsPolicyRejection.
+        let v_san = PolicyServerCertVerifier::verified(san_verifier, &roots, enforce);
+        let err_san = v_san
+            .verify_server_cert(
+                &leaf_chain[0],
+                &leaf_chain[1..],
+                &ServerName::try_from("expected.example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect_err("missing required SAN must fail verification");
+        assert!(
+            extract_tls_policy_rejection(&err_san).is_none(),
+            "SAN mismatch on compliant P-384 cert must not be classified as TlsPolicyRejection: {err_san}"
         );
     }
 }

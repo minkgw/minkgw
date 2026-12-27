@@ -2222,10 +2222,12 @@ mod tests {
         // Mirror target TLS ClientConfig is prebuilt once per snapshot and reused via Arc::ptr_eq.
         let cfg1 = snap
             .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
-            .expect("apply_config must prebuild mirror TLS ClientConfig");
+            .expect("apply_config must prebuild mirror TLS ClientConfig")
+            .expect("valid mirror TLS config");
         let cfg2 = snap
             .lookup_mirror_tls_config("ns-mirror", "shadow", 8443)
-            .expect("second lookup must hit snapshot cache");
+            .expect("second lookup must hit snapshot cache")
+            .expect("valid mirror TLS config");
         let (raw1, _) = cfg1.for_dial();
         let (raw2, _) = cfg2.for_dial();
         assert!(

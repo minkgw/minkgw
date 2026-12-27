@@ -283,6 +283,8 @@ pub struct ExtAuthzClient {
     channels: DashMap<(SocketAddr, u64), CachedChannel>,
     default_timeout: Duration,
     active_policy_key: std::sync::atomic::AtomicU64,
+    active_policy_generation: std::sync::atomic::AtomicU64,
+    policy_transition_lock: std::sync::Mutex<()>,
 }
 
 impl Default for ExtAuthzClient {
@@ -306,6 +308,8 @@ impl ExtAuthzClient {
             channels: DashMap::new(),
             default_timeout: default_timeout.max(Duration::from_millis(1)),
             active_policy_key: std::sync::atomic::AtomicU64::new(0),
+            active_policy_generation: std::sync::atomic::AtomicU64::new(0),
+            policy_transition_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -313,20 +317,55 @@ impl ExtAuthzClient {
     /// TLS policy key. Plaintext channels are unaffected.
     #[inline]
     pub fn evict_superseded_policy(&self, policy_key: u64) {
-        if self
+        self.evict_superseded_policy_at(policy_key, 0);
+    }
+
+    /// Monotonic variant of [`Self::evict_superseded_policy`] that ignores
+    /// stale snapshots whose non-zero `generation` is older than the currently
+    /// applied generation, preventing in-flight requests on an older snapshot
+    /// from rolling `active_policy_key` backwards or evicting newer channels.
+    #[inline]
+    pub fn evict_superseded_policy_at(&self, policy_key: u64, generation: u64) {
+        let cur_key = self
             .active_policy_key
-            .load(std::sync::atomic::Ordering::Relaxed)
-            == policy_key
-        {
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cur_gen = self
+            .active_policy_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cur_key == policy_key && (generation == 0 || cur_gen >= generation) {
             return;
         }
-        let prev = self
-            .active_policy_key
-            .swap(policy_key, std::sync::atomic::Ordering::AcqRel);
-        if prev != policy_key {
-            self.channels
-                .retain(|_, v| !v.is_tls || v.policy_key == policy_key);
+        if generation != 0 && cur_gen != 0 && generation < cur_gen {
+            return;
         }
+        let _guard = self
+            .policy_transition_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur_key = self
+            .active_policy_key
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let cur_gen = self
+            .active_policy_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if generation != 0 && cur_gen != 0 && generation < cur_gen {
+            return;
+        }
+        if cur_key == policy_key {
+            if generation > cur_gen {
+                self.active_policy_generation
+                    .store(generation, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
+        self.active_policy_key
+            .store(policy_key, std::sync::atomic::Ordering::Release);
+        if generation != 0 && generation > cur_gen {
+            self.active_policy_generation
+                .store(generation, std::sync::atomic::Ordering::Release);
+        }
+        self.channels
+            .retain(|_, v| !v.is_tls || v.policy_key == policy_key);
     }
 
     /// Use `channel`, which is already open, for the plaintext authorization
@@ -428,7 +467,7 @@ impl ExtAuthzClient {
             None => None,
         };
         let policy_key = snap.backend_tls_policy_key();
-        self.evict_superseded_policy(policy_key);
+        self.evict_superseded_policy_at(policy_key, snap.policy_generation);
 
         if tls_info.is_some() && snap.backend_client_cert_blocked {
             warn!(
@@ -599,8 +638,11 @@ impl ExtAuthzClient {
             self.channels.remove(&cache_key);
         }
         if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
+            let active_key = self
+                .active_policy_key
+                .load(std::sync::atomic::Ordering::Acquire);
             self.channels.retain(|_, v| {
-                (!v.is_tls || v.policy_key == policy_key)
+                (!v.is_tls || v.policy_key == active_key)
                     && now.saturating_duration_since(v.last_used) <= CHANNEL_IDLE_TTL
             });
         }
@@ -656,15 +698,24 @@ impl ExtAuthzClient {
                 .map_err(|e| format!("gRPC plaintext connect error: {e}"))?,
         };
 
-        self.channels.insert(
-            cache_key,
-            CachedChannel {
-                channel: channel.clone(),
-                last_used: tokio::time::Instant::now(),
-                is_tls,
-                policy_key,
-            },
-        );
+        // Do not cache a TLS channel whose policy key was superseded while the
+        // dial was in flight; still return it for the caller's request.
+        if !is_tls
+            || policy_key
+                == self
+                    .active_policy_key
+                    .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.channels.insert(
+                cache_key,
+                CachedChannel {
+                    channel: channel.clone(),
+                    last_used: tokio::time::Instant::now(),
+                    is_tls,
+                    policy_key,
+                },
+            );
+        }
         Ok(channel)
     }
 }
@@ -1104,6 +1155,7 @@ mod tests {
             backend_client_cert: None,
             tls_policy: None,
             backend_client_cert_blocked: false,
+            policy_generation: 0,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }
@@ -2676,6 +2728,190 @@ mod tests {
             received_bytes.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "zero gRPC bytes may reach ext_authz server when client_identity_withheld fires on dial 1 or dial 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_snapshot_does_not_rollback_policy_or_insert_stale_tls_channel() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, PKCS_ECDSA_P384_SHA384,
+        };
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::PrivateKeyDer;
+        use rustls::pki_types::pem::PemObject;
+        use std::sync::atomic::Ordering;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // Mint a compliant P-384 CA + server cert for "auth.test".
+        let mut ca_p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_p.distinguished_name.push(DnType::CommonName, "ca");
+        let ca_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca_c = ca_p.self_signed(&ca_k).unwrap();
+        let mut lf_p = CertificateParams::new(vec!["auth.test".to_string()]).unwrap();
+        lf_p.distinguished_name
+            .push(DnType::CommonName, "auth.test");
+        lf_p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let lf_k = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let lf_c = lf_p.signed_by(&lf_k, &Issuer::new(ca_p, &ca_k)).unwrap();
+
+        let btls = Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_c.der().to_vec()]),
+            hostname: Arc::from("auth.test"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        });
+        let compile = |digest: &str, blocked: &[&str]| {
+            Arc::new(
+                crate::tls_policy::CompiledTlsPolicy::compile_from_proto(
+                    &minkgw_types::GatewayTlsCryptoPolicy {
+                        gateway_namespace: "ns".into(),
+                        gateway_name: "gw".into(),
+                        enforce_policy_digest: digest.into(),
+                        enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                            min_tls_version: "TLS1_2".into(),
+                            blocked_key_algorithms: blocked.iter().map(|s| s.to_string()).collect(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let pol_a = compile("enf-a", &[]);
+        let pol_b = compile("enf-b", &["P-256"]);
+
+        // (a) Stale snapshot (gen 1 < gen 2) must NOT roll back active_policy_key
+        //     and must NOT evict policy-B's cached TLS channel.
+        let client = ExtAuthzClient::with_timeout(Duration::from_millis(500));
+        let mut snap_a = snapshot_with_backend(
+            "ns",
+            "auth",
+            50051,
+            Some("127.0.0.1:50051".parse().unwrap()),
+            Some(BackendTlsEntry::Valid(Arc::clone(&btls))),
+        );
+        snap_a.tls_policy = Some(Arc::clone(&pol_a));
+        snap_a.policy_generation = 1;
+        let key_a = snap_a.backend_tls_policy_key();
+
+        let mut snap_b = snapshot_with_backend(
+            "ns",
+            "auth",
+            50051,
+            Some("127.0.0.1:50051".parse().unwrap()),
+            Some(BackendTlsEntry::Valid(Arc::clone(&btls))),
+        );
+        snap_b.tls_policy = Some(Arc::clone(&pol_b));
+        snap_b.policy_generation = 2;
+        let key_b = snap_b.backend_tls_policy_key();
+
+        client.evict_superseded_policy_at(key_a, snap_a.policy_generation);
+        client.evict_superseded_policy_at(key_b, snap_b.policy_generation);
+        let cache_b = (
+            "127.0.0.1:50051".parse().unwrap(),
+            tls_fingerprint(Some(&btls), None, Some("enf-b"), false),
+        );
+        client.channels.insert(
+            cache_b,
+            CachedChannel {
+                channel: Endpoint::from_static("http://auth").connect_lazy(),
+                last_used: tokio::time::Instant::now(),
+                is_tls: true,
+                policy_key: key_b,
+            },
+        );
+        // Directly invoke stale eviction AND check_with_deadline on stale snap_a.
+        client.evict_superseded_policy_at(key_a, snap_a.policy_generation);
+        assert_eq!(client.active_policy_key.load(Ordering::Acquire), key_b);
+        assert_eq!(client.active_policy_generation.load(Ordering::Acquire), 2);
+        assert!(client.channels.contains_key(&cache_b));
+
+        let filter = ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("ns"),
+            service_name: Arc::from("auth"),
+            port: 50051,
+            allow_all_request_headers: false,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        };
+        let headers = TestHeaders(Vec::new());
+        let input = base_input(&headers);
+        let _ = client
+            .check(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap_a,
+                test_metrics(),
+            )
+            .await;
+        assert_eq!(client.active_policy_key.load(Ordering::Acquire), key_b);
+        assert!(client.channels.contains_key(&cache_b));
+
+        // (b) A TLS dial started under policy A finishing after A -> B must NOT
+        //     be inserted into `client.channels`.
+        let mut srv_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(lf_c.der().to_vec())],
+                    PrivateKeyDer::from_pem_slice(lf_k.serialize_pem().as_bytes()).unwrap(),
+                )
+                .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let proceed = Arc::new(tokio::sync::Notify::new());
+        let proceed_srv = Arc::clone(&proceed);
+        let srv_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            accepted_srv.notify_one();
+            proceed_srv.notified().await;
+            let _tls = acceptor.accept(sock).await;
+        });
+
+        let race_client = Arc::new(ExtAuthzClient::with_timeout(Duration::from_secs(5)));
+        race_client.evict_superseded_policy_at(key_a, 1);
+        let cache_a = (
+            tls_addr,
+            tls_fingerprint(Some(&btls), None, Some("enf-a"), false),
+        );
+        let dial_client = Arc::clone(&race_client);
+        let dial_btls = Arc::clone(&btls);
+        let dial_pol_a = Arc::clone(&pol_a);
+        let dial_task = tokio::spawn(async move {
+            dial_client
+                .get_or_connect_channel(
+                    tls_addr,
+                    cache_a,
+                    key_a,
+                    Some(&dial_btls),
+                    None,
+                    dial_pol_a.enforce_backend.as_ref(),
+                )
+                .await
+        });
+
+        accepted.notified().await;
+        // Rotate A -> B while A's TLS handshake is blocked mid-flight.
+        race_client.evict_superseded_policy_at(key_b, 2);
+        proceed.notify_one();
+        let _ = dial_task.await.unwrap();
+        let _ = srv_task.await;
+        assert!(
+            !race_client.channels.contains_key(&cache_a),
+            "stale policy-A dial finishing after A -> B must not insert into self.channels"
         );
     }
 }

@@ -747,11 +747,13 @@ pub struct ProxySnapshot {
     /// BackendTLSPolicy: per-backend TLS state keyed by `(namespace, service, port)`.
     /// Absence means no policy targets the backend; `Invalid` fails closed.
     pub backend_tls: HashMap<NamespacedBackendKey, BackendTlsEntry>,
-    /// Prebuilt HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s for `RequestMirror`
-    /// targets governed by a valid `BackendTLSPolicy`, built once per snapshot in
-    /// `apply_config` to avoid rebuilding trust roots and client credentials
-    /// on the primary request path.
-    pub mirror_tls_configs: HashMap<NamespacedBackendKey, crate::tls::CachedBackendTlsConfig>,
+    /// Prebuilt HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s (or cached
+    /// prebuild failure reasons under `enforce`) for `RequestMirror` targets
+    /// governed by a valid `BackendTLSPolicy`, built once per snapshot in
+    /// `apply_config` to avoid rebuilding trust roots, client credentials, or
+    /// re-parsing blocked bundles on the primary request path.
+    pub mirror_tls_configs:
+        HashMap<NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
@@ -761,6 +763,10 @@ pub struct ProxySnapshot {
     /// outbound backend TLS dials fail closed across HTTP, `RequestMirror`,
     /// and `ext_authz`.
     pub backend_client_cert_blocked: bool,
+    /// Monotonically increasing snapshot publication counter assigned by
+    /// `publish_config` (`0` for hand-built test snapshots). Used to stop
+    /// stale in-flight snapshots from rolling `active_policy_key` backwards.
+    pub policy_generation: u64,
     /// Fingerprint of the endpoint set each `Pool` was built from.
     /// `apply_config` reuses the existing `Pool` (and its health state) when
     /// the signature is unchanged.
@@ -800,13 +806,13 @@ impl ProxySnapshot {
     }
 
     /// Look up a snapshot-cached HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]
-    /// for a `RequestMirror` target.
+    /// (or cached prebuild failure reason) for a `RequestMirror` target.
     pub fn lookup_mirror_tls_config(
         &self,
         namespace: &str,
         service: &str,
         port: u16,
-    ) -> Option<crate::tls::CachedBackendTlsConfig> {
+    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, String>> {
         if !namespace.is_empty() {
             return self
                 .mirror_tls_configs
@@ -885,6 +891,7 @@ impl Default for ProxySnapshot {
             backend_client_cert: None,
             tls_policy: None,
             backend_client_cert_blocked: false,
+            policy_generation: 0,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }

@@ -303,10 +303,12 @@ fn resolve(target: &MirrorTarget, snap: &ProxySnapshot) -> Result<Destination, F
         .tls_policy
         .as_deref()
         .and_then(|p| p.enforce_backend.as_ref());
-    // `apply_config` prebuilds the client config once per snapshot. Only
-    // hand-made snapshots in tests lack it.
+    // `apply_config` prebuilds the client config (or caches a prebuild error
+    // under `enforce`) once per snapshot. Only hand-made snapshots in tests
+    // lack an entry.
     let config = match snap.lookup_mirror_tls_config(namespace, service, port) {
-        Some(cached) => cached,
+        Some(Ok(cached)) => cached,
+        Some(Err(reason)) => return Err(Failure::InvalidTls(reason)),
         None => crate::tls::build_mirror_tls_client_config_for_policy(
             info,
             snap.backend_client_cert.as_deref(),
@@ -1124,7 +1126,7 @@ mod tests {
         );
         snap_withheld.mirror_tls_configs.insert(
             (Arc::from("ns"), Arc::from("shadow-policy"), 8443),
-            cached_mirror,
+            Ok(cached_mirror),
         );
         snap_withheld.tls_policy = Some(p384_sig_only);
 

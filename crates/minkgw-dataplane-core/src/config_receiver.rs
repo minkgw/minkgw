@@ -1070,13 +1070,27 @@ pub fn build_backend_tls_map_from_proto(
 /// for every unique `RequestMirror` target governed by a valid `BackendTLSPolicy`,
 /// so mirrored requests reuse the cached config instead of rebuilding trust roots
 /// and client credentials on the primary request path.
+/// Monotonic snapshot publication counter preventing stale in-flight snapshots
+/// from rolling `active_policy_key` backwards across workers.
+fn next_policy_generation() -> u64 {
+    static NEXT_POLICY_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    NEXT_POLICY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Prebuild HTTP/1.1 [`crate::tls::CachedBackendTlsConfig`]s (or cache prebuild
+/// errors under `enforce`) once per snapshot for every unique `RequestMirror`
+/// target governed by a valid `BackendTLSPolicy`, so mirrored requests reuse
+/// the cached result instead of rebuilding trust roots, client credentials, or
+/// re-parsing blocked bundles on the primary request path.
 pub fn build_mirror_tls_configs_from_proto(
     routes: &[minkgw_types::RouteConfig],
     backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
     client_cert_blocked: bool,
-) -> HashMap<crate::router::NamespacedBackendKey, crate::tls::CachedBackendTlsConfig> {
+) -> HashMap<crate::router::NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>
+{
     use crate::router::BackendTlsEntry;
 
     if client_cert_blocked {
@@ -1116,13 +1130,14 @@ pub fn build_mirror_tls_configs_from_proto(
                 enforce,
             ) {
                 Ok(cfg) => {
-                    configs.insert(key, cfg);
+                    configs.insert(key, Ok(cfg));
                 }
                 Err(e) => {
                     warn!(
                         "failed to prebuild TLS config for mirror {}/{}:{}: {}",
                         mb.service_namespace, mb.service_name, port, e
                     );
+                    configs.insert(key, Err(e));
                 }
             }
         }
@@ -2028,6 +2043,7 @@ fn publish_config(
         backend_client_cert: new_backend_client_cert,
         tls_policy: gateway_tls_policy,
         backend_client_cert_blocked: new_backend_client_cert_blocked,
+        policy_generation: next_policy_generation(),
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));

@@ -190,6 +190,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for UpstreamTlsIo<S> {
         Pin::new(&mut self.0).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.0).poll_flush(cx)
     }
@@ -823,6 +835,8 @@ pub struct Upstream {
     tcp: TcpDialer,
     tls_configs: Arc<DashMap<(u64, bool), CachedBackendTlsConfig>>,
     active_policy_key: Arc<AtomicU64>,
+    active_policy_generation: Arc<AtomicU64>,
+    policy_transition_lock: Arc<std::sync::Mutex<()>>,
     has_superseded_h2: Arc<AtomicBool>,
     #[cfg(test)]
     sync_policy_scans: AtomicUsize,
@@ -850,11 +864,14 @@ impl Upstream {
 
     fn new_inner(exec: Executor, snapshot: Option<SnapshotSlot>) -> Self {
         let tcp = TcpConnector::new().with_connector(NoDelayConnector);
-        let initial_policy_key = snapshot
-            .as_ref()
-            .map_or(0, |s| s.load().backend_tls_policy_key());
+        let (initial_policy_key, initial_policy_gen) = snapshot.as_ref().map_or((0, 0), |s| {
+            let snap = s.load();
+            (snap.backend_tls_policy_key(), snap.policy_generation)
+        });
         let tls_configs = Arc::new(DashMap::new());
         let active_policy_key = Arc::new(AtomicU64::new(initial_policy_key));
+        let active_policy_generation = Arc::new(AtomicU64::new(initial_policy_gen));
+        let policy_transition_lock = Arc::new(std::sync::Mutex::new(()));
         let has_superseded_h2 = Arc::new(AtomicBool::new(false));
         let pool = Arc::new(Pool::new(Arc::clone(&active_policy_key)));
         let h2 = Arc::new(H2Sets::new());
@@ -882,17 +899,27 @@ impl Upstream {
             let h2_sets = Arc::clone(&h2);
             let tls_configs = Arc::clone(&tls_configs);
             let active_key = Arc::clone(&active_policy_key);
+            let active_gen = Arc::clone(&active_policy_generation);
+            let transition_lock = Arc::clone(&policy_transition_lock);
             let draining = Arc::clone(&has_superseded_h2);
             exec.spawn_task(async move {
                 let mut tick = tokio::time::interval(POLICY_CHECK_INTERVAL);
                 loop {
                     tick.tick().await;
-                    let key = slot.load().backend_tls_policy_key();
+                    let s = slot.load();
+                    let key = s.backend_tls_policy_key();
+                    let pol_gen = s.policy_generation;
                     let prev = active_key.load(Ordering::Relaxed);
-                    if key != prev || draining.load(Ordering::Relaxed) {
+                    let prev_gen = active_gen.load(Ordering::Relaxed);
+                    if (key != prev && !(pol_gen != 0 && prev_gen != 0 && pol_gen < prev_gen))
+                        || draining.load(Ordering::Relaxed)
+                    {
                         retire_policy_state(
                             key,
+                            pol_gen,
                             &active_key,
+                            &active_gen,
+                            &transition_lock,
                             &draining,
                             &pool,
                             &h2_sets,
@@ -906,6 +933,8 @@ impl Upstream {
             tcp,
             tls_configs,
             active_policy_key,
+            active_policy_generation,
+            policy_transition_lock,
             has_superseded_h2,
             #[cfg(test)]
             sync_policy_scans: AtomicUsize::new(0),
@@ -923,20 +952,43 @@ impl Upstream {
     /// for in-flight superseded HTTP/2 streams are handled solely by the
     /// background policy watcher so requests never scan the pool on steady
     /// state.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub fn sync_policy(&self, policy_key: u64) {
-        if self.active_policy_key.load(Ordering::Relaxed) != policy_key {
-            #[cfg(test)]
-            self.sync_policy_scans.fetch_add(1, Ordering::Relaxed);
-            retire_policy_state(
-                policy_key,
-                &self.active_policy_key,
-                &self.has_superseded_h2,
-                &self.pool,
-                &self.h2,
-                &self.tls_configs,
-            );
+        self.sync_policy_at(policy_key, 0);
+    }
+
+    /// Monotonic variant of [`Self::sync_policy`] that ignores stale snapshots
+    /// whose non-zero `generation` is older than the currently applied
+    /// generation, preventing in-flight requests from rolling
+    /// `active_policy_key` backwards.
+    #[inline]
+    pub fn sync_policy_at(&self, policy_key: u64, generation: u64) {
+        let cur_key = self.active_policy_key.load(Ordering::Relaxed);
+        let cur_gen = self.active_policy_generation.load(Ordering::Relaxed);
+        if cur_key == policy_key && (generation == 0 || cur_gen >= generation) {
+            return;
         }
+        if generation != 0 && cur_gen != 0 && generation < cur_gen {
+            return;
+        }
+        let changed = retire_policy_state(
+            policy_key,
+            generation,
+            &self.active_policy_key,
+            &self.active_policy_generation,
+            &self.policy_transition_lock,
+            &self.has_superseded_h2,
+            &self.pool,
+            &self.h2,
+            &self.tls_configs,
+        );
+        #[cfg(test)]
+        if changed {
+            self.sync_policy_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(test))]
+        let _ = changed;
     }
 
     fn resolve_tls_config(
@@ -1077,13 +1129,31 @@ impl Upstream {
     }
 
     fn h2_add(&self, target: UpstreamTarget, conn: &Arc<Conn>) {
-        let mut set = self
-            .h2
-            .entry(target)
-            .or_insert_with(|| H2Set::new(conn.policy_key));
-        set.mark_asked();
-        if set.conns.len() < H2_CONNS_PER_TARGET {
-            set.conns.push(Arc::clone(conn));
+        use dashmap::mapref::entry::Entry;
+        match self.h2.entry(target) {
+            Entry::Occupied(mut occupied) => {
+                if target.tls && conn.policy_key != self.active_policy_key.load(Ordering::Acquire) {
+                    drop(occupied);
+                    self.pool.event("h2_insert_dropped_policy_retired");
+                    return;
+                }
+                let set = occupied.get_mut();
+                set.mark_asked();
+                if set.conns.len() < H2_CONNS_PER_TARGET {
+                    set.conns.push(Arc::clone(conn));
+                }
+            }
+            Entry::Vacant(vacant) => {
+                if target.tls && conn.policy_key != self.active_policy_key.load(Ordering::Acquire) {
+                    drop(vacant);
+                    self.pool.event("h2_insert_dropped_policy_retired");
+                    return;
+                }
+                let mut set = H2Set::new(conn.policy_key);
+                set.mark_asked();
+                set.conns.push(Arc::clone(conn));
+                vacant.insert(set);
+            }
         }
     }
 
@@ -1133,21 +1203,41 @@ impl Upstream {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retire_policy_state(
     new_key: u64,
+    new_gen: u64,
     active_key: &AtomicU64,
+    active_gen: &AtomicU64,
+    transition_lock: &std::sync::Mutex<()>,
     draining: &AtomicBool,
     pool: &Pool,
     h2: &H2Sets,
     tls_configs: &DashMap<(u64, bool), CachedBackendTlsConfig>,
-) {
-    let prev = active_key.swap(new_key, Ordering::AcqRel);
-    if prev != new_key {
+) -> bool {
+    let _guard = transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_key = active_key.load(Ordering::Relaxed);
+    let cur_gen = active_gen.load(Ordering::Relaxed);
+    if new_gen != 0 && cur_gen != 0 && new_gen < cur_gen {
+        return false;
+    }
+    let key_changed = cur_key != new_key;
+    if key_changed {
+        active_key.store(new_key, Ordering::Release);
+        if new_gen != 0 && new_gen > cur_gen {
+            active_gen.store(new_gen, Ordering::Release);
+        }
         tls_configs.clear();
         pool.evict_superseded_policy(new_key);
+    } else if new_gen > cur_gen {
+        active_gen.store(new_gen, Ordering::Release);
     }
-    let still_draining = retire_superseded_h2(h2, &pool.events, new_key);
-    draining.store(still_draining, Ordering::Release);
+    let effective_key = if key_changed { new_key } else { cur_key };
+    if key_changed || draining.load(Ordering::Relaxed) {
+        let still_draining = retire_superseded_h2(h2, &pool.events, effective_key);
+        draining.store(still_draining, Ordering::Release);
+    }
+    key_changed
 }
 
 impl Upstream {
@@ -3441,6 +3531,95 @@ mod tests {
             bytes_received.load(Ordering::SeqCst),
             0,
             "zero HTTP bytes may reach backend when client_identity_withheld fires on dial 1 or dial 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_sync_policy_at_and_stale_h2_add_are_ignored() {
+        let upstream = Upstream::new(Executor::default());
+        let (key_a, key_b) = (101_u64, 202_u64);
+        upstream.sync_policy_at(key_a, 1);
+        upstream.sync_policy_at(key_b, 2);
+        let scans_after_b = upstream.sync_policy_scans.load(Ordering::Relaxed);
+
+        let (near, _far) = tokio::io::duplex(4096);
+        let near = TestIo(near, Extensions::new());
+        let conn_b = handshake(near, true, &upstream.exec, &upstream.pool.events, key_b)
+            .await
+            .unwrap();
+        let t_b = UpstreamTarget {
+            addr: "127.0.0.1:8443".parse().unwrap(),
+            tls: true,
+            tls_key: key_b | (1 << 63),
+            h2: true,
+        };
+        upstream.h2_add(t_b, &conn_b);
+        assert!(upstream.h2.contains_key(&t_b));
+
+        let t_h1_b = UpstreamTarget {
+            addr: "127.0.0.1:8444".parse().unwrap(),
+            tls: true,
+            tls_key: key_b | (1 << 63),
+            h2: false,
+        };
+        let (near_h1, _far_h1) = tokio::io::duplex(4096);
+        let conn_h1_b = handshake(
+            TestIo(near_h1, Extensions::new()),
+            false,
+            &upstream.exec,
+            &upstream.pool.events,
+            key_b,
+        )
+        .await
+        .unwrap();
+        upstream.pool.put(t_h1_b, conn_h1_b);
+        assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 1);
+
+        // Stale snapshot (gen 1 < gen 2) must NOT roll active_policy_key back,
+        // must NOT increment sync_policy_scans, and must NOT evict key_b conns.
+        upstream.sync_policy_at(key_a, 1);
+        assert_eq!(upstream.active_policy_key.load(Ordering::Acquire), key_b);
+        assert_eq!(upstream.active_policy_generation.load(Ordering::Acquire), 2);
+        assert_eq!(
+            upstream.sync_policy_scans.load(Ordering::Relaxed),
+            scans_after_b
+        );
+        assert_eq!(upstream.pool.idle_total.load(Ordering::Relaxed), 1);
+        assert!(upstream.h2.contains_key(&t_b));
+
+        // Stale h2_add (both Vacant and Occupied) must be dropped without inserting.
+        let (near_a, _far_a) = tokio::io::duplex(4096);
+        let conn_a = handshake(
+            TestIo(near_a, Extensions::new()),
+            true,
+            &upstream.exec,
+            &upstream.pool.events,
+            key_a,
+        )
+        .await
+        .unwrap();
+        let t_a_vacant = UpstreamTarget {
+            addr: "127.0.0.1:9443".parse().unwrap(),
+            tls: true,
+            tls_key: key_a | (1 << 63),
+            h2: true,
+        };
+        let dropped_before = upstream
+            .pool
+            .events
+            .with_label_values(&["h2_insert_dropped_policy_retired"])
+            .get();
+        upstream.h2_add(t_a_vacant, &conn_a);
+        assert!(!upstream.h2.contains_key(&t_a_vacant));
+        upstream.h2_add(t_b, &conn_a);
+        assert_eq!(upstream.h2.get(&t_b).unwrap().conns.len(), 1);
+        assert_eq!(
+            upstream
+                .pool
+                .events
+                .with_label_values(&["h2_insert_dropped_policy_retired"])
+                .get(),
+            dropped_before + 2
         );
     }
 }

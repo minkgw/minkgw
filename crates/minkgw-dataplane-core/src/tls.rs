@@ -1372,8 +1372,10 @@ pub fn build_backend_tls_client_config(
 /// - `client_identity` is pre-classified via `CertKeyInfo::from_chain_der` and
 ///   wrapped in [`PolicySigningKey`], using a fresh per-dial `AtomicBool` in
 ///   [`CachedBackendTlsConfig::for_dial`].
-/// - Session resumption is disabled so subsequent dials re-run certificate and
-///   client-identity policy checks.
+/// - TLS 1.2 session resumption is disabled, and when a client identity is
+///   configured TLS 1.3 resumption is also disabled so subsequent dials re-run
+///   client-identity policy checks (without one, TLS 1.3 tickets stay within
+///   the config built for the same policy).
 pub fn build_backend_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
