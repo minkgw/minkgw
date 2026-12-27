@@ -349,6 +349,7 @@ pub fn evaluate_tls_crypto_policy_support(
                     if minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(audit).is_ok()
                     {
                         has_valid_audit = true;
+                        None
                     } else {
                         return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
                             "invalid audit TLS policy for {}/{}: {err}",
