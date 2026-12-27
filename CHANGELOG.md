@@ -9,10 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Chart values for dataplane settings that had none: `dataplane.maxRequestBodyBytes` (the limit was fixed at 10 MiB), `dataplane.l4IdleTimeoutSeconds`, `dataplane.udpIdleTimeoutSeconds`, `dataplane.externalAuthTimeoutMilliseconds`, and `dataplane.tracing.headersSecret` for trace collectors that need an API key ([#133](https://github.com/minkgw/minkgw/issues/133)).
-- The chart value `controller.controllerName` is back, and now the controller uses it. Two installs in one cluster work side by side if each has a name of its own. `0.8.2` had removed the value because the controller ignored it ([#133](https://github.com/minkgw/minkgw/issues/133)).
+- The chart value `controller.controllerName` is back, and now the controller uses it. Two installs in one cluster work side by side if each has a name and a namespace of its own. `0.8.2` had removed the value because the controller ignored it ([#133](https://github.com/minkgw/minkgw/issues/133)).
 
 ### Fixed
 
+- The controller no longer writes the status of a `ListenerSet` whose parent Gateway belongs to another controller. It reported `parent Gateway not found`, and overwrote the status from the Gateway's own controller.
 - The dataplane accepts IPv6 clients. Its listeners and its health and metrics ports listened on `0.0.0.0` only, so it could not work in IPv6-only clusters ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A malformed or cut-off request body is answered with `400` instead of `502`, so it no longer counts as a backend error. A streamed body over the size limit is answered with `413` also if the backend speaks HTTP/2, where it was `502` ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A deleted Service stays deleted for a controller that starts later, also if an EndpointSlice without an owner outlives it. The new controller took such a slice for the Service: routes went from `BackendNotFound` back to `ResolvedRefs=True`, and requests could go to the slice's endpoints. Endpoints are now used only once their Service has been seen ([#130](https://github.com/minkgw/minkgw/issues/130)).

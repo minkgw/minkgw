@@ -30,7 +30,8 @@ controller:
   # Name of the GatewayClass that the chart creates.
   gatewayClassName: minkgw
   # The controller serves every GatewayClass with this controllerName. A second
-  # install in the cluster needs another one. It cannot be changed later.
+  # install in the cluster needs another one, and a namespace of its own. The
+  # name cannot be changed later.
   controllerName: "github.com/minkgw/minkgw"
   # Optional GatewayClass.spec.parametersRef pointing at a core ConfigMap
   # containing a tlsPolicy.yaml key (MIP-0002). Empty/disabled by default so

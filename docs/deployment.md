@@ -41,7 +41,7 @@ Dataplanes are not chart objects. For every accepted Gateway the controller prov
 
 ### Several installs in one cluster
 
-One install serves all Gateways of a cluster. If you need a second one, give it a release name, a `controller.gatewayClassName` and a `controller.controllerName` of its own:
+One install serves all Gateways of a cluster. If you need a second one, give it a namespace, a release name, a `controller.gatewayClassName` and a `controller.controllerName` of its own:
 
 ```bash
 helm install minkgw-staging deploy/helm -n minkgw-staging --create-namespace \
@@ -49,7 +49,7 @@ helm install minkgw-staging deploy/helm -n minkgw-staging --create-namespace \
   --set controller.controllerName=example.com/minkgw-staging
 ```
 
-Two installs with the same `controllerName` both serve every GatewayClass that has it, and keep overwriting each other's dataplanes. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
+Two installs in one namespace share the leader election Lease, so only one of them works. Two installs with the same `controllerName` both serve every GatewayClass that has it, and keep overwriting each other's dataplanes. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
 
 ### Upgrading
 

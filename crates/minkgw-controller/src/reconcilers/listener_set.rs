@@ -11,7 +11,7 @@
 //! for the compiler and HTTPRoute reconciler to consult when resolving
 //! parent refs with kind=ListenerSet.
 
-use crate::gateway_types::ListenerSet;
+use crate::gateway_types::{Gateway, ListenerSet};
 use crate::reconcilers::http_route::{label_selector_matches, selector_has_constraints};
 use crate::reconcilers::listener_certs::{
     CertificateRefError, ListenerCertificates, resolve_listener_certificates,
@@ -759,7 +759,17 @@ pub async fn reconcile_listener_set(
                 ctx.store.publish(Event::AuthBackends(changed));
             }
         }
-        ctx.store.publish(Event::ListenerSet { key, parent });
+        ctx.store.publish(Event::ListenerSet {
+            key,
+            parent: parent.clone(),
+        });
+    }
+
+    if !ctx.store.gateways.contains_key(&parent) && gateway_exists(&ctx.client, &parent).await? {
+        // Another controller serves the parent, and the status is that
+        // controller's. If the parent is ours but not cached yet, its event
+        // re-runs this ListenerSet.
+        return Ok(Action::await_change());
     }
 
     // Write status. AttachedRoutes count is intentionally computed from the
@@ -802,6 +812,13 @@ pub async fn reconcile_listener_set(
     } else {
         Ok(Action::await_change())
     }
+}
+
+/// Whether the API server has the Gateway, and it is not being deleted.
+async fn gateway_exists(client: &kube::Client, key: &NamespacedName) -> Result<bool, kube::Error> {
+    let api: Api<Gateway> = Api::namespaced(client.clone(), &key.namespace);
+    let gateway = api.get_metadata_opt(&key.name).await?;
+    Ok(gateway.is_some_and(|gw| gw.metadata.deletion_timestamp.is_none()))
 }
 
 /// Count the TLSRoutes, or HTTPRoutes and GRPCRoutes, attached to `listener` of
@@ -2145,5 +2162,103 @@ mod tests {
         };
         assert_eq!(ts_of("Accepted"), t1.to_string());
         assert_eq!(ts_of("Programmed"), t2.to_string());
+    }
+
+    /// The status of a ListenerSet has no part per controller, so only the one
+    /// that serves the parent Gateway may write it.
+    #[tokio::test]
+    async fn the_status_is_left_to_the_controller_of_the_parent_gateway() {
+        let gateway = |metadata: serde_json::Value| {
+            let mut gateway = json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "Gateway",
+                "metadata": { "name": "gw", "namespace": "infra", "uid": "gw-1" },
+                "spec": { "gatewayClassName": "of-another-install", "listeners": [] }
+            });
+            let extra = metadata.as_object().unwrap().clone();
+            gateway["metadata"].as_object_mut().unwrap().extend(extra);
+            gateway
+        };
+        let deleting = json!({ "deletionTimestamp": "2026-01-01T00:00:00Z" });
+        for (parent, writes) in [
+            (Some(gateway(json!({}))), false),
+            (Some(gateway(deleting)), true),
+            (None, true),
+        ] {
+            assert_eq!(
+                writes_status_for_uncached_parent(&parent).await,
+                writes,
+                "{parent:?}"
+            );
+        }
+    }
+
+    /// Whether a controller that has not cached the Gateway `parent`, which the
+    /// API server has if it is `Some`, writes the status of its ListenerSet.
+    async fn writes_status_for_uncached_parent(parent: &Option<serde_json::Value>) -> bool {
+        use kube::client::Body;
+
+        let listener_set = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "ListenerSet",
+            "metadata": {
+                "name": "ls", "namespace": "apps", "uid": "ls-1",
+                "generation": 1, "resourceVersion": "1"
+            },
+            "spec": {
+                "parentRef": { "name": "gw", "namespace": "infra" },
+                "listeners": [{ "name": "http", "port": 80, "protocol": "HTTP" }]
+            }
+        });
+        let patches = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (parent, seen, served) = (parent.clone(), patches.clone(), listener_set.clone());
+        let api = tower::service_fn(move |req: http::Request<Body>| {
+            let (parent, seen, served) = (parent.clone(), seen.clone(), served.clone());
+            async move {
+                let is_parent = req.uri().path().ends_with("/namespaces/infra/gateways/gw");
+                let (code, body) = if req.method() == http::Method::PATCH {
+                    let bytes = req.into_body().collect_bytes().await.unwrap();
+                    let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    seen.lock().unwrap().push(patch);
+                    (200, served)
+                } else if !is_parent {
+                    (200, served)
+                } else if let Some(gateway) = parent {
+                    (200, gateway)
+                } else {
+                    let missing = json!({
+                        "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                        "reason": "NotFound", "message": "not found", "code": 404
+                    });
+                    (404, missing)
+                };
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        let ctx = Arc::new(ReconcileContext {
+            client: kube::Client::new(api, "default"),
+            store: Arc::new(ConfigStore::new()),
+        });
+        let listener_set = serde_json::from_value(listener_set).unwrap();
+        reconcile_listener_set(Arc::new(listener_set), ctx.clone())
+            .await
+            .unwrap();
+
+        let key = NamespacedName {
+            namespace: "apps".into(),
+            name: "ls".into(),
+        };
+        assert!(!ctx.store.listener_sets.get(&key).unwrap().accepted);
+        let patches = patches.lock().unwrap();
+        for patch in patches.iter() {
+            assert_eq!(patch["status"]["conditions"][0]["reason"], "Invalid");
+        }
+        !patches.is_empty()
     }
 }

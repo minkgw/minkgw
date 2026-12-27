@@ -573,7 +573,8 @@ pub(crate) mod tests {
             .recv()
             .await
             .expect("connection reaches the HTTP stack");
-        assert_eq!(served.peer_addr().unwrap(), client.local_addr().unwrap());
+        let peer = crate::listen::canonical(served.peer_addr().unwrap());
+        assert_eq!(peer, client.local_addr().unwrap());
     }
 
     #[tokio::test]
