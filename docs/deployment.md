@@ -39,6 +39,18 @@ The chart creates:
 
 Dataplanes are not chart objects. For every accepted Gateway the controller provisions a dataplane **Deployment** (`dataplane.replicasPerGateway` pods, or delegated when `dataplane.manageReplicas: false` / `dataplane.autoscaling.enabled: true`), a **Service** (`dataplane.service.type`, one port per listener), a **PodDisruptionBudget**, and an optional `autoscaling/v2` **HorizontalPodAutoscaler** (when `dataplane.autoscaling.enabled: true`) in the Gateway's namespace, all owned by the Gateway and garbage-collected with it. The `dataplane.*` values are the template for those objects. Provisioned object names are `minkgw-<gateway>-<first 8 alnum chars of uid>` (truncated to 63 characters, with RFC 1035 DNS-label sanitization for Services). Objects are labelled `gateway.minkgw.dev/name`, `gateway.minkgw.dev/namespace`, and `gateway.networking.k8s.io/gateway-name`, and carry the Gateway's `spec.infrastructure.labels` / `.annotations`. For Gateway names up to 63 characters both `gateway.minkgw.dev/name` (also used in the pod selector) and `gateway.networking.k8s.io/gateway-name` carry the verbatim name; for names over 63 characters both use `<first <=46 chars>_<16-hex FNV-1a-64>` (with a `gw_` fallback prefix if the truncated prefix has no alphanumeric characters), so `-l gateway.networking.k8s.io/gateway-name=<name>` and `-l gateway.minkgw.dev/name=<name>` will not match objects of Gateways with names over 63 characters. Each dataplane receives only its Gateway's config over the gRPC stream and has no Kubernetes API access. The Gateway's `status.addresses` is the Service's address (the LoadBalancer ingress once assigned, the ClusterIP otherwise), published once the controller can reach a ready dataplane through it.
 
+### Several installs in one cluster
+
+One install serves all Gateways of a cluster. If you need a second one, give it a release name, a `controller.gatewayClassName` and a `controller.controllerName` of its own:
+
+```bash
+helm install minkgw-staging deploy/helm -n minkgw-staging --create-namespace \
+  --set controller.gatewayClassName=minkgw-staging \
+  --set controller.controllerName=example.com/minkgw-staging
+```
+
+Two installs with the same `controllerName` both serve every GatewayClass that has it, and keep overwriting each other's dataplanes. Kubernetes does not let you change the `controllerName` of a GatewayClass, so choose it at the first install.
+
 ### Upgrading
 
 `helm upgrade` upgrades the controller and the chart's objects; the controller then rolls every Gateway's dataplane. Pass your values with `-f` on every upgrade rather than `--reuse-values`, which ignores new chart defaults. For production HA, set `controller.replicas: 2`.
@@ -108,8 +120,8 @@ The stream between controller and dataplanes carries the compiled routing config
 | `controller.resources` | 100m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `controller.grpcPort` | `50051` | Port the controller exposes for the config stream |
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
-| `controller.gatewayClassName` | `minkgw` | GatewayClass the chart creates and the controller accepts |
-| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
+| `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass that the chart creates |
+| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` of that GatewayClass. The controller serves every GatewayClass with it. See [Several installs in one cluster](#several-installs-in-one-cluster) |
 | `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
 | `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
@@ -230,8 +242,8 @@ make clean       # alias for k3d-down
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Log level. Supports `env_logger` filter syntax. |
-| `GATEWAY_CLASS_NAME` | `minkgw` | Name of the GatewayClass this controller manages. Only Gateways referencing this class are reconciled. |
-| `CONTROLLER_NAME` | `github.com/minkgw/minkgw` | Controller name string set in the GatewayClass spec. |
+| `GATEWAY_CLASS_NAME` | `minkgw` | Not used: `CONTROLLER_NAME` decides which GatewayClasses are served. |
+| `CONTROLLER_NAME` | `github.com/minkgw/minkgw` | The controller serves every GatewayClass with this `controllerName`, whatever its name, and writes it to the status of routes and policies. |
 
 The dataplane template the provisioner uses comes from `MINKGW_DATAPLANE_*` variables plus `MINKGW_CONTROLLER_ADDR`, `MINKGW_GRPC_TLS_SECRET` and `MINKGW_NAMESPACE` (downward API), all rendered by the chart from the `dataplane.*` and `grpcTls.*` values; they are not meant to be set by hand.
 

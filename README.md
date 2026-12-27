@@ -143,8 +143,8 @@ helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.1
 | `controller.replicas` | `1` | Leader election via a Lease; extra replicas stand by |
 | `controller.grpcPort` | `50051` | Config stream gRPC port |
 | `controller.logLevel` | `info` | `RUST_LOG` |
-| `controller.gatewayClassName` | `minkgw` | GatewayClass this controller accepts |
-| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` on the GatewayClass |
+| `controller.gatewayClassName` | `minkgw` | GatewayClass that the chart creates |
+| `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` of the GatewayClasses that this install serves |
 | `controller.resources` | 100m / 256Mi requests, 512Mi limit | No CPU limit |
 | `dataplane.image.repository` / `.tag` | `ghcr.io/minkgw/dataplane` / chart `appVersion` | Dataplane image (the controller provisions the Deployments) |
 | `dataplane.replicasPerGateway` | `2` | Pods per Gateway |

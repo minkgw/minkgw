@@ -1,5 +1,5 @@
 use crate::gateway_types::{GatewayClass, GatewayClassStatus, SupportedFeature};
-use crate::reconcilers::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
+use crate::reconcilers::{ReconcileContext, ReconcileError, controller_name};
 use crate::status;
 use crate::store::{
     ConfigStore, Event, GatewayClassPolicyState, GatewayClassState, NamespacedName,
@@ -174,7 +174,7 @@ pub fn evaluate_gateway_class_with_support(
     lkg_ns: &str,
     supports_enforce: bool,
 ) -> Option<GatewayClassEvaluation> {
-    if gc.spec.controller_name != CONTROLLER_NAME {
+    if gc.spec.controller_name != controller_name() {
         return None;
     }
 
@@ -591,7 +591,7 @@ pub fn evaluate_gateway_class_with_support(
 
 /// Convenience helper for simple unit checks without ConfigMap/LKG inputs.
 #[cfg(test)]
-fn evaluate_gateway_class(
+pub(crate) fn evaluate_gateway_class(
     name: &str,
     controller_name: &str,
     generation: i64,
@@ -1092,7 +1092,7 @@ where
         }
     };
     if let Some(ref gc) = live_gc
-        && gc.spec.controller_name == CONTROLLER_NAME
+        && gc.spec.controller_name == controller_name()
     {
         clear_pending_if_current(store, class_name, req);
         return Ok(LkgCleanupOutcome::Aborted);
@@ -1305,6 +1305,7 @@ pub async fn reconcile_gateway_class(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reconcilers::CONTROLLER_NAME;
     use crate::store::ConfigStore;
     use std::sync::Arc;
 

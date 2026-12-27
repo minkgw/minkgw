@@ -6,7 +6,7 @@
 //! detection via GEP-713 rules, and sets Accepted + ResolvedRefs conditions.
 
 use super::policy_common::find_winner;
-use super::{CONTROLLER_NAME, ReconcileContext, ReconcileError};
+use super::{ReconcileContext, ReconcileError, controller_name};
 use crate::gateway_types::{BackendTLSPolicy, PolicyAncestorStatus};
 use crate::status;
 use crate::store::{
@@ -592,12 +592,12 @@ fn plan_ancestor_status<'a>(
 ) -> AncestorStatusPlan<'a> {
     let foreign: Vec<&PolicyAncestorStatus> = existing_ancestors
         .iter()
-        .filter(|a| a.controller_name != CONTROLLER_NAME)
+        .filter(|a| a.controller_name != controller_name())
         .take(MAX_POLICY_ANCESTORS)
         .collect();
     let existing_ours: Vec<&PolicyAncestorStatus> = existing_ancestors
         .iter()
-        .filter(|a| a.controller_name == CONTROLLER_NAME)
+        .filter(|a| a.controller_name == controller_name())
         .collect();
     let available = MAX_POLICY_ANCESTORS.saturating_sub(foreign.len());
     let split = desired_ancestors.len().min(available);
@@ -632,7 +632,7 @@ fn build_status_payload(
                 "name": gw_name,
                 "namespace": gw_ns,
             },
-            "controllerName": CONTROLLER_NAME,
+            "controllerName": controller_name(),
             "conditions": conditions_json,
         })
     });
@@ -660,7 +660,7 @@ fn own_ancestor_conditions(
 ) -> Vec<Condition> {
     let existing_ours: Vec<&PolicyAncestorStatus> = existing_ancestors
         .iter()
-        .filter(|a| a.controller_name == CONTROLLER_NAME)
+        .filter(|a| a.controller_name == controller_name())
         .collect();
 
     if publishable_ancestors.is_empty() && existing_ours.is_empty() {
@@ -726,9 +726,9 @@ fn build_unrepresentable_ancestor_event(
         "message": format!(
             "BackendTLSPolicy {policy_namespace}/{policy_name} cannot add Gateway {gw_namespace}/{gw_name} to status.ancestors (limit {MAX_POLICY_ANCESTORS} reached); policy is unimplementable for this ancestor"
         ),
-        "reportingComponent": CONTROLLER_NAME,
+        "reportingComponent": controller_name(),
         "source": {
-            "component": CONTROLLER_NAME,
+            "component": controller_name(),
         },
     });
     (event_name, payload)
@@ -885,6 +885,7 @@ mod tests {
         BackendTLSPolicySpec, BackendTLSPolicySubjectAltName, BackendTLSPolicyTargetRef,
         BackendTLSPolicyValidation, LocalObjectReference,
     };
+    use crate::reconcilers::CONTROLLER_NAME;
     use crate::store::{
         AllowedRoutesState, BackendRefState, ConfigStore, GatewayState, HTTPRouteRuleState,
         HTTPRouteState, ListenerState, ParentKind, ParentRefState, SecretState,
