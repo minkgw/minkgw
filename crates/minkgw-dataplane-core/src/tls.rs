@@ -898,7 +898,8 @@ fn build_port_config(
     let resolver = Arc::new(SniCertResolver::new_with_entries(fallback, listeners));
     let handshake = match &tls.client_validation {
         Some(spec) => {
-            let (verifier, fallback_strict) = build_client_cert_verifiers_with_policy(spec, enforce);
+            let (verifier, fallback_strict) =
+                build_client_cert_verifiers_with_policy(spec, enforce);
             #[cfg(any(test, feature = "test-support"))]
             let observed = Arc::clone(&verifier);
             let config = Arc::new(build_client_auth_tls_config_with_policy(
@@ -3608,5 +3609,104 @@ pub(crate) mod port_config_tests {
             !Arc::ptr_eq(&flag1, &flag2),
             "each for_dial call must allocate an isolated withheld flag"
         );
+    }
+
+    #[test]
+    fn port_handshake_client_cert_validates_enforces_policy_under_allow_insecure_fallback() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair,
+        };
+
+        let (_, server_cert, server_key) = typed_ca_and_leaf(
+            "localhost",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            false,
+            false,
+        );
+
+        let mint_ca = |cn: &str, alg: &'static rcgen::SignatureAlgorithm| {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.distinguished_name.push(DnType::CommonName, cn);
+            let key = KeyPair::generate_for(alg).unwrap();
+            let pem = params.self_signed(&key).unwrap().pem();
+            (pem, Issuer::new(params, key))
+        };
+        let sign_client =
+            |cn: &str, alg: &'static rcgen::SignatureAlgorithm, issuer: &Issuer<'_, KeyPair>| {
+                let mut params = CertificateParams::new(vec![cn.to_string()]).unwrap();
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+                let key = KeyPair::generate_for(alg).unwrap();
+                let pem = params.signed_by(&key, issuer).unwrap().pem();
+                CertificateDer::pem_slice_iter(pem.as_bytes())
+                    .map(|r| r.unwrap())
+                    .collect::<Vec<_>>()
+            };
+
+        let (p384_ca_pem, p384_issuer) =
+            mint_ca("Compliant P-384 CA", &rcgen::PKCS_ECDSA_P384_SHA384);
+        let (p256_ca_pem, p256_issuer) =
+            mint_ca("Blocked P-256 CA", &rcgen::PKCS_ECDSA_P256_SHA256);
+        let (_, untrusted_p384_issuer) =
+            mint_ca("Untrusted P-384 CA", &rcgen::PKCS_ECDSA_P384_SHA384);
+
+        let compliant_p384_chain = sign_client("ok", &rcgen::PKCS_ECDSA_P384_SHA384, &p384_issuer);
+        let untrusted_p384_chain = sign_client(
+            "forged",
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            &untrusted_p384_issuer,
+        );
+        let p256_under_p384_chain =
+            sign_client("p256-leaf", &rcgen::PKCS_ECDSA_P256_SHA256, &p384_issuer);
+        let p384_under_p256_chain =
+            sign_client("under-p256", &rcgen::PKCS_ECDSA_P384_SHA384, &p256_issuer);
+
+        let policy = compiled_policy(Some(block_alg_rule("P-256")), None, "d-ph", "none");
+        let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+        table
+            .install(BTreeMap::from([
+                (
+                    443,
+                    PortTls {
+                        tls_policy: Some(Arc::clone(&policy)),
+                        ..port_tls(
+                            Some((&server_cert, &server_key)),
+                            Some(spec(
+                                443,
+                                vec![p384_ca_pem.clone(), p256_ca_pem.clone()],
+                                ClientValidationMode::AllowInsecureFallback,
+                            )),
+                        )
+                    },
+                ),
+                (
+                    8443,
+                    PortTls {
+                        tls_policy: Some(policy),
+                        ..port_tls(
+                            Some((&server_cert, &server_key)),
+                            Some(spec(
+                                8443,
+                                vec![p384_ca_pem, p256_ca_pem],
+                                ClientValidationMode::AllowValidOnly,
+                            )),
+                        )
+                    },
+                ),
+            ]))
+            .unwrap();
+
+        let fallback = table.handshake_for_port(443).unwrap();
+        assert!(fallback.client_cert_validates(&compliant_p384_chain));
+        assert!(!fallback.client_cert_validates(&untrusted_p384_chain));
+        assert!(!fallback.client_cert_validates(&p256_under_p384_chain));
+        assert!(!fallback.client_cert_validates(&p384_under_p256_chain));
+        assert!(!fallback.client_cert_validates(&[]));
+
+        let strict = table.handshake_for_port(8443).unwrap();
+        assert!(strict.client_cert_validates(&[]));
+        assert!(strict.client_cert_validates(&compliant_p384_chain));
     }
 }

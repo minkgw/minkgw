@@ -1902,10 +1902,28 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
 /// On success everything the config asks for is installed, frontend TLS
 /// included, so the caller may report it. On error nothing changed.
 pub fn apply_config(
-    mut config: minkgw_types::CompiledConfig,
+    config: minkgw_types::CompiledConfig,
     state: &ProxyState,
 ) -> Result<(), String> {
-    let result = publish_config(&config, state);
+    let (gw_ns, gw_name) = gateway_identity();
+    apply_config_inner(config, state, (&gw_ns, &gw_name))
+}
+
+#[cfg(test)]
+pub(crate) fn apply_config_for_gateway(
+    config: minkgw_types::CompiledConfig,
+    state: &ProxyState,
+    gateway: (&str, &str),
+) -> Result<(), String> {
+    apply_config_inner(config, state, gateway)
+}
+
+fn apply_config_inner(
+    mut config: minkgw_types::CompiledConfig,
+    state: &ProxyState,
+    gateway: (&str, &str),
+) -> Result<(), String> {
+    let result = publish_config_for_gateway(&config, state, gateway);
 
     // SEC F-11: Zeroize credential fields in proto before dropping, so
     // sensitive material does not linger in freed memory.
@@ -1923,7 +1941,17 @@ pub fn apply_config(
     result
 }
 
+#[allow(dead_code)]
 fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> Result<(), String> {
+    let (gw_ns, gw_name) = gateway_identity();
+    publish_config_for_gateway(config, state, (&gw_ns, &gw_name))
+}
+
+fn publish_config_for_gateway(
+    config: &minkgw_types::CompiledConfig,
+    state: &ProxyState,
+    gateway: (&str, &str),
+) -> Result<(), String> {
     let current_snap = state.snapshot.load();
 
     // Shadow-build: construct new listener buckets.
@@ -1966,10 +1994,8 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
     // map for the L4 proxy thread. Reuse the backend TLS map already parsed
     // for L4Config and attach the Gateway's backend client cert to both.
     let new_backend_tls = new_l4.backend_tls.clone();
-    let (gw_ns, gw_name) = gateway_identity();
-    let new_backend_client_cert = build_backend_client_cert_from_proto(config, (&gw_ns, &gw_name));
-    let new_backend_client_cert_blocked =
-        is_backend_client_cert_blocked(config, (&gw_ns, &gw_name));
+    let new_backend_client_cert = build_backend_client_cert_from_proto(config, gateway);
+    let new_backend_client_cert_blocked = is_backend_client_cert_blocked(config, gateway);
     let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
         &config.routes,
         &new_backend_tls,
@@ -1977,7 +2003,7 @@ fn publish_config(config: &minkgw_types::CompiledConfig, state: &ProxyState) -> 
     );
     new_l4.client_identity = new_backend_client_cert.clone();
     new_l4.client_cert_blocked = new_backend_client_cert_blocked;
-    new_l4.tls_policy = lookup_gateway_policy(&tls_policies, &gw_ns, &gw_name).cloned();
+    new_l4.tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
     state.lbs.store(Arc::new(new_lbs.clone()));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::Lbs);
@@ -8510,39 +8536,9 @@ mod tests {
         assert!(parse_client_cert_key(&cert_pem, "garbage").is_err());
     }
 
-    static GATEWAY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct GatewayEnvGuard<'a> {
-        _lock: std::sync::MutexGuard<'a, ()>,
-    }
-
-    impl<'a> GatewayEnvGuard<'a> {
-        fn set(namespace: &str, name: &str) -> Self {
-            let lock = GATEWAY_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            unsafe {
-                std::env::set_var("GATEWAY_NAMESPACE", namespace);
-                std::env::set_var("GATEWAY_NAME", name);
-            }
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for GatewayEnvGuard<'_> {
-        fn drop(&mut self) {
-            unsafe {
-                std::env::remove_var("GATEWAY_NAMESPACE");
-                std::env::remove_var("GATEWAY_NAME");
-            }
-        }
-    }
-
     #[test]
     fn test_apply_config_populates_backend_client_cert_snapshot() {
         let (cert_pem, key_pem) = crate::tls::generate_self_signed_cert().unwrap();
-        // apply_config resolves the Gateway from the environment.
-        let _env = GatewayEnvGuard::set("ns", "gw");
         let state = empty_proxy_state();
         let config = CompiledConfig {
             schema_version: "1.0.0".to_string(),
@@ -8557,7 +8553,7 @@ mod tests {
             gateway_backend_tls: vec![client_cert_entry("gw", &cert_pem, &key_pem)],
             ..Default::default()
         };
-        apply_config(config, &state).unwrap();
+        apply_config_for_gateway(config, &state, ("ns", "gw")).unwrap();
         assert!(state.snapshot.load().backend_client_cert.is_some());
     }
 
@@ -8588,7 +8584,6 @@ mod tests {
         let (p384_ca, p384_cert, p384_key) = mint(&rcgen::PKCS_ECDSA_P384_SHA384);
         let (client_cert_pem, client_key_pem) = crate::tls::generate_self_signed_cert().unwrap();
 
-        let _env = GatewayEnvGuard::set("ns", "gw");
         let state = empty_proxy_state();
         let make_config = |cert_pem: &str, key_pem: &str| CompiledConfig {
             schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
@@ -8651,7 +8646,7 @@ mod tests {
         };
 
         // 1. P-256 HTTPS listener is denied under enforce blocking P-256.
-        apply_config(make_config(&p256_cert, &p256_key), &state).unwrap();
+        apply_config_for_gateway(make_config(&p256_cert, &p256_key), &state, ("ns", "gw")).unwrap();
         let sc_p256 = state.frontend_tls.config_for_port(443).unwrap();
         let (srv_ok, cli_ok) = duplex_tls(sc_p256, p256_ca).await;
         assert!(!srv_ok && !cli_ok, "P-256 listener must fail handshake");
@@ -8667,7 +8662,7 @@ mod tests {
         assert!(state.snapshot.load().backend_client_cert.is_none());
 
         // 2. Follow-up config with P-384 HTTPS listener succeeds over real TLS.
-        apply_config(make_config(&p384_cert, &p384_key), &state).unwrap();
+        apply_config_for_gateway(make_config(&p384_cert, &p384_key), &state, ("ns", "gw")).unwrap();
         let sc_p384 = state.frontend_tls.config_for_port(443).unwrap();
         let (srv_ok, cli_ok) = duplex_tls(sc_p384, p384_ca).await;
         assert!(srv_ok && cli_ok, "P-384 listener must succeed handshake");
