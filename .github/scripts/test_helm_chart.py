@@ -624,7 +624,7 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             docs = self._template_full_docs("--set", "controller.gatewayClassName=edge", *args)
             gateway_class = _find_doc_by_source(docs, "gatewayclass.yaml")
             self.assertIn("\n  name: edge\n", gateway_class)
-            self.assertIn(f"controllerName: {name}\n", gateway_class)
+            self.assertIn(f"  controllerName: {name}", gateway_class.splitlines())
             self.assertEqual(self._template_controller_env(*args)["CONTROLLER_NAME"], name)
         for invalid in ("", "example.com", "Example.com/x"):
             error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")
