@@ -104,7 +104,8 @@ where
 }
 
 /// True when at least one parentRef names a Gateway or ListenerSet this
-/// controller manages. A route bound only to other implementations' (or not
+/// controller manages. A ListenerSet is managed by the controller of its parent
+/// Gateway, although the store has those of every Gateway. A route bound only to other implementations' (or not
 /// yet existing) parents is not stored: it is not ours to program or report
 /// on, and the parent's own event re-runs the route when it appears.
 pub fn any_parent_known(
@@ -124,7 +125,11 @@ pub fn parent_known(
     };
     match pref.parent_kind {
         crate::store::ParentKind::Gateway => store.gateways.contains_key(&key),
-        crate::store::ParentKind::ListenerSet => store.listener_sets.contains_key(&key),
+        crate::store::ParentKind::ListenerSet => {
+            let set = store.listener_sets.get(&key);
+            let gateway = set.map(|set| set.parent_gateway.clone());
+            gateway.is_some_and(|gateway| store.gateways.contains_key(&gateway))
+        }
     }
 }
 

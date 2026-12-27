@@ -2185,17 +2185,40 @@ mod tests {
             (Some(gateway(deleting)), true),
             (None, true),
         ] {
-            assert_eq!(
-                writes_status_for_uncached_parent(&parent).await,
-                writes,
-                "{parent:?}"
-            );
+            let (written, store) = reconcile_with_uncached_parent(&parent).await;
+            assert_eq!(written, writes, "{parent:?}");
+
+            // Nor does it report on the routes of that ListenerSet, or touch
+            // what the other controller reported.
+            let route = json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": { "name": "route", "namespace": "apps", "generation": 1 },
+                "spec": { "parentRefs": [{ "kind": "ListenerSet", "name": "ls" }], "rules": [] },
+                "status": { "parents": [{
+                    "parentRef": { "kind": "ListenerSet", "name": "ls" },
+                    "controllerName": "example.com/another-install",
+                    "conditions": []
+                }] }
+            });
+            let ctx = Arc::new(ReconcileContext {
+                store,
+                client: crate::test_support::forbid_api_client(),
+            });
+            let route = Arc::new(serde_json::from_value(route).unwrap());
+            crate::reconcilers::http_route::reconcile_http_route(route, ctx.clone())
+                .await
+                .unwrap();
+            assert!(ctx.store.http_routes.is_empty());
         }
     }
 
-    /// Whether a controller that has not cached the Gateway `parent`, which the
-    /// API server has if it is `Some`, writes the status of its ListenerSet.
-    async fn writes_status_for_uncached_parent(parent: &Option<serde_json::Value>) -> bool {
+    /// Reconcile a ListenerSet of the Gateway `parent`, which is not cached, and
+    /// which the API server has if it is `Some`. Returns whether the status was
+    /// written, and the store.
+    async fn reconcile_with_uncached_parent(
+        parent: &Option<serde_json::Value>,
+    ) -> (bool, Arc<ConfigStore>) {
         use kube::client::Body;
 
         let listener_set = json!({
@@ -2259,6 +2282,6 @@ mod tests {
         for patch in patches.iter() {
             assert_eq!(patch["status"]["conditions"][0]["reason"], "Invalid");
         }
-        !patches.is_empty()
+        (!patches.is_empty(), ctx.store.clone())
     }
 }
