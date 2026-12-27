@@ -224,9 +224,8 @@ impl<'a> Installs<'a> {
     /// The namespace of another install that is active, or was until just now.
     ///
     /// While the API server cannot be asked, the last answer stays valid, and
-    /// without one this is an error. Only a refusal, for example for want of
-    /// permissions, counts as no other install: it must not keep the only one
-    /// from working.
+    /// without one this is an error. Only missing permissions count as no other
+    /// install: they must not keep the only one from working.
     pub(super) async fn active(&mut self) -> Result<Option<String>, kube::Error> {
         match self.rivals().await {
             Ok(rivals) => {
@@ -237,7 +236,7 @@ impl<'a> Installs<'a> {
                     .next();
             }
             Err(e) => {
-                let refused = api_code(&e).is_some_and(|code| code < 500 && code != 429);
+                let refused = api_code(&e) == Some(403);
                 if self.last_active.is_none() && !refused {
                     return Err(e);
                 }
@@ -326,6 +325,8 @@ mod tests {
         installed: BTreeSet<String>,
         forbid_bindings: bool,
         down: bool,
+        /// The next list of the bindings times out.
+        slow_list: bool,
         version: u64,
     }
 
@@ -335,6 +336,9 @@ mod tests {
                 return (503, status_error(503, "ServiceUnavailable", "down"));
             }
             if path.ends_with("/clusterrolebindings") {
+                if std::mem::take(&mut self.slow_list) {
+                    return (408, status_error(408, "Timeout", "slow"));
+                }
                 if self.forbid_bindings {
                     return (403, status_error(403, "Forbidden", "no"));
                 }
@@ -685,6 +689,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_install_looks_again_after_a_timeout() {
+        let world = World::new(&["a", "b"]);
+        let a = Pod::start(&world, "a", "a-0");
+        seconds(15).await;
+        world.cluster.lock().unwrap().slow_list = true;
+        let b = Pod::start(&world, "b", "b-0");
+        seconds(60).await;
+        assert!(!world.cluster.lock().unwrap().slow_list);
+        assert!(a.leads() && !b.led());
+        a.stop().await;
+        b.stop().await;
     }
 
     #[tokio::test(start_paused = true)]
