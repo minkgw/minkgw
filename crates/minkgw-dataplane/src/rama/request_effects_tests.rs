@@ -460,7 +460,7 @@ async fn a_mirror_receives_the_payload_of_the_primary() {
                 assert_eq!(request.target(), "POST /submit?q=1", "{case}");
                 assert_eq!(request.header("host"), Some(HOST), "{case}");
                 assert_eq!(request.header("x-case"), Some("1"), "{case}");
-                assert_eq!(request.header("x-forwarded-proto"), Some("http"), "{case}");
+                assert_eq!(request.header("x-forwarded-proto"), None, "{case}");
                 assert_eq!(request.header("x-forwarded-host"), Some(HOST), "{case}");
                 assert_eq!(
                     request.header("x-auth-user"),

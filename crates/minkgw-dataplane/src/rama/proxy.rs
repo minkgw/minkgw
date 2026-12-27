@@ -587,13 +587,16 @@ impl ProxyService {
         // mirrors and the backend are all told the same origin, and what a
         // filter sets stays.
         #[cfg(all(test, not(coverage)))]
-        let set_origin = !(Mutation::SetOriginAfterAuth.is_active()
-            || Mutation::KeepClaimedOrigin.is_active()
-                && req.headers().contains_key(X_FORWARDED_PROTO));
+        if Mutation::ReplaceClaimedOrigin.is_active() {
+            req.headers_mut().remove(X_FORWARDED_PROTO);
+            req.headers_mut().remove(X_FORWARDED_HOST);
+        }
+        #[cfg(all(test, not(coverage)))]
+        let set_origin = !Mutation::SetOriginAfterAuth.is_active();
         #[cfg(not(all(test, not(coverage))))]
         let set_origin = true;
         if set_origin {
-            set_forwarded_origin(req.headers_mut(), socket_is_tls, &raw_host_owned);
+            add_forwarded_origin(req.headers_mut(), socket_is_tls, &raw_host_owned);
         }
 
         // HTTP/2 carries the authority in `:authority`, not a `Host` header;
@@ -1010,17 +1013,14 @@ impl ProxyService {
         if Mutation::SetOriginAfterAuth.is_active()
             && let Some((_, ctx)) = &auth_ctx
         {
-            set_forwarded_origin(&mut headers, ctx.socket_is_tls, &ctx.raw_host);
+            add_forwarded_origin(&mut headers, ctx.socket_is_tls, &ctx.raw_host);
         }
         #[cfg(all(test, not(coverage)))]
         if Mutation::ForwardRewrittenHost.is_active()
             && let Some(rewritten) = &plan.rewrite_hostname
+            && let Ok(rewritten) = HeaderValue::from_str(rewritten)
         {
-            set_forwarded_origin(
-                &mut headers,
-                parts.extensions.contains::<SecureTransport>(),
-                rewritten,
-            );
+            headers.insert(X_FORWARDED_HOST, rewritten);
         }
         if let Some(new_host) = &plan.rewrite_hostname
             && let Ok(v) = HeaderValue::from_str(new_host)
@@ -1490,18 +1490,18 @@ fn ip_text(ip: IpAddr) -> arrayvec::ArrayString<45> {
 }
 
 /// Name the scheme and the host that the client used in `X-Forwarded-Proto` and
-/// `X-Forwarded-Host`. They replace the values that the client sent, so that it
-/// cannot claim HTTPS over plain HTTP, or another host.
-fn set_forwarded_origin(headers: &mut HeaderMap, is_tls: bool, host: &str) {
-    let scheme = HeaderValue::from_static(if is_tls { "https" } else { "http" });
-    headers.insert(X_FORWARDED_PROTO, scheme);
-    match HeaderValue::from_str(host) {
-        Ok(host) if !host.is_empty() => {
-            headers.insert(X_FORWARDED_HOST, host);
-        }
-        _ => {
-            headers.remove(X_FORWARDED_HOST);
-        }
+/// `X-Forwarded-Host`, unless the request has these headers: they may be those
+/// of a load balancer in front of the Gateway. For the same reason a request
+/// that came over plain HTTP gets no scheme: TLS may have ended before.
+fn add_forwarded_origin(headers: &mut HeaderMap, is_tls: bool, host: &str) {
+    if is_tls && !headers.contains_key(X_FORWARDED_PROTO) {
+        headers.insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+    }
+    if !host.is_empty()
+        && !headers.contains_key(X_FORWARDED_HOST)
+        && let Ok(host) = HeaderValue::from_str(host)
+    {
+        headers.insert(X_FORWARDED_HOST, host);
     }
 }
 
@@ -3911,10 +3911,10 @@ mod tests {
     }
 
     /// Portus#7: a backend behind an HTTPS listener saw no `X-Forwarded-Proto`,
-    /// so it built `http://` links for HTTPS clients. A client's own values are
-    /// replaced: over plain HTTP it cannot claim HTTPS, or another host.
+    /// so it built `http://` links for HTTPS clients. Values that a request
+    /// already has stay: they may be those of a load balancer.
     #[tokio::test]
-    async fn backend_learns_the_scheme_and_host_of_the_connection_not_the_clients_claims() {
+    async fn backend_learns_the_scheme_and_host_unless_the_request_names_them() {
         use minkgw_dataplane_core::router::UrlRewriteConfig;
 
         let (addr, _hits, captured) = spawn_http_capture_backend().await;
@@ -3926,17 +3926,52 @@ mod tests {
                 path_type: String::new(),
             });
         });
-        for (is_tls, claim, expected) in [(true, "http", "https"), (false, "https", "http")] {
-            for claims in [None, Some(claim)] {
-                let resp = proxy.handle(origin_request(is_tls, claims)).await;
-                assert_eq!(resp.status(), StatusCode::OK);
-                let got = captured.lock().await.pop().expect("one backend request");
-                let told = |name| values(&got.headers, name);
-                assert_eq!(told("x-forwarded-proto"), [expected], "{claims:?}");
-                assert_eq!(told("x-forwarded-host"), ["broker.example.test:8443"]);
-                assert_eq!(got.host.as_deref(), Some("backend.internal"));
-            }
+        let own_host: &[&str] = &["broker.example.test:8443"];
+        let claimed_host: &[&str] = &["bank.example", "bank.example"];
+        for (is_tls, claims, schemes, hosts) in [
+            (true, None, &["https"][..], own_host),
+            (true, Some("http"), &["http", "gopher"], claimed_host),
+            // Whoever sent plain HTTP may have terminated TLS: nobody guesses.
+            (false, None, &[], own_host),
+            (false, Some("https"), &["https", "gopher"], claimed_host),
+        ] {
+            let resp = proxy.handle(origin_request(is_tls, claims)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let got = captured.lock().await.pop().expect("one backend request");
+            let told = |name| values(&got.headers, name);
+            assert_eq!(told("x-forwarded-proto"), schemes, "{is_tls} {claims:?}");
+            assert_eq!(told("x-forwarded-host"), hosts, "{is_tls} {claims:?}");
+            assert_eq!(got.host.as_deref(), Some("backend.internal"));
         }
+    }
+
+    /// Behind a load balancer that terminates TLS, a route that matches its
+    /// `X-Forwarded-Proto` keeps matching, and the backend is told HTTPS.
+    #[tokio::test]
+    async fn the_scheme_of_a_load_balancer_reaches_route_matches_and_the_backend() {
+        use minkgw_dataplane_core::router::{HeaderMatchEntry, HeaderMatchType};
+
+        let (addr, _hits, captured) = spawn_http_capture_backend().await;
+        let proxy = proxy_for_origin_tests(addr, addr, |route, _| {
+            route.header_matches = vec![HeaderMatchEntry {
+                name: http::HeaderName::from_static("x-forwarded-proto"),
+                value: "https".to_string(),
+                match_type: HeaderMatchType::Exact,
+            }];
+        });
+        let mut request = origin_request(false, None);
+        request
+            .headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let resp = proxy.handle(request).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let got = captured.lock().await.pop().expect("one backend request");
+        assert_eq!(values(&got.headers, "x-forwarded-proto"), ["https"]);
+        let host = values(&got.headers, "x-forwarded-host");
+        assert_eq!(host, ["broker.example.test:8443"]);
+
+        let resp = proxy.handle(origin_request(false, None)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
@@ -3972,9 +4007,9 @@ mod tests {
     }
 
     /// The authorization server decides about the origin that the backend is
-    /// told, not about the one that the client claims, and may replace it.
+    /// told, whether the Gateway or the request names it, and may replace it.
     #[tokio::test]
-    async fn an_authorization_server_is_told_the_origin_of_the_connection_and_can_replace_it() {
+    async fn an_authorization_server_is_told_the_origin_that_the_backend_is_and_can_replace_it() {
         use minkgw_dataplane_core::ext_authz::ExternalAuthFilter;
         use minkgw_types::proto::envoy::service::auth::v3::{
             CheckResponse, OkHttpResponse, check_response::HttpResponse,
@@ -4023,18 +4058,34 @@ mod tests {
                     }
                 });
 
-                let resp = proxy.handle(origin_request(false, Some("https"))).await;
-                assert_eq!(resp.status(), StatusCode::OK);
-                let check = checks.lock().unwrap().pop().expect("one check");
-                assert_eq!(check["x-forwarded-proto"], "http", "{at_listener}");
-                assert_eq!(check["x-forwarded-host"], "broker.example.test:8443");
-                let got = captured.lock().await.pop().expect("one backend request");
-                let (scheme, host) = match replaces {
-                    true => ("wss", "public.example"),
-                    false => ("http", "broker.example.test:8443"),
-                };
-                assert_eq!(values(&got.headers, "x-forwarded-proto"), [scheme]);
-                assert_eq!(values(&got.headers, "x-forwarded-host"), [host]);
+                for (is_tls, claims, schemes, hosts) in [
+                    (
+                        true,
+                        None,
+                        &["https"][..],
+                        &["broker.example.test:8443"][..],
+                    ),
+                    (
+                        false,
+                        Some("https"),
+                        &["https", "gopher"],
+                        &["bank.example", "bank.example"],
+                    ),
+                ] {
+                    let resp = proxy.handle(origin_request(is_tls, claims)).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let check = checks.lock().unwrap().pop().expect("one check");
+                    assert_eq!(check["x-forwarded-proto"], schemes.join(","));
+                    assert_eq!(check["x-forwarded-host"], hosts.join(","));
+                    let got = captured.lock().await.pop().expect("one backend request");
+                    let (schemes, hosts) = match replaces {
+                        true => (&["wss"][..], &["public.example"][..]),
+                        false => (schemes, hosts),
+                    };
+                    let told = |name| values(&got.headers, name);
+                    assert_eq!(told("x-forwarded-proto"), schemes, "{at_listener}");
+                    assert_eq!(told("x-forwarded-host"), hosts, "{at_listener}");
+                }
             }
         }
     }

@@ -44,8 +44,9 @@ pub(super) enum Mutation {
     /// Drop the headers that the client's `Connection` names when the request
     /// is sent, after the filters have run, as up to `0.8.0`.
     DropNamedHeadersLast,
-    /// Keep the `X-Forwarded-Proto` and `X-Forwarded-Host` that a client sent.
-    KeepClaimedOrigin,
+    /// Replace the `X-Forwarded-Proto` and `X-Forwarded-Host` that a request
+    /// came with, which may be those of a load balancer.
+    ReplaceClaimedOrigin,
     /// Set the two headers when the request is sent, after the authorization
     /// servers have read what the client claims.
     SetOriginAfterAuth,

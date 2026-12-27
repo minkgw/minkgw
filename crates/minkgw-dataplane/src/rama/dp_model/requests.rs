@@ -11,9 +11,9 @@
 //! Where the authorization servers set a header, the backend gets it as they
 //! set it, although each client sends one of that name and lists it in
 //! `Connection`; without an authorization server, the backend gets none.
-//! Where clients claim another origin, each backend is told the scheme and the
-//! host of the client's own request, whatever it claims, whoever asks for auth
-//! and whatever host the route rewrites to.
+//! Where clients claim another origin, each backend and authorization server is
+//! told that one if the claim arrives. Otherwise it is told HTTPS if the request
+//! arrived over TLS, and the client's own host, whatever the route rewrites it to.
 //! However a client spells the host, its request is accounted for alike, and one
 //! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
 //! open route for a wildcard of the host that a config may have beside it.
@@ -136,10 +136,10 @@ pub(super) struct Requests {
     /// The `Host` fields of each request, in turn.
     pub(super) hosts: &'static [&'static [&'static str]],
     /// Every other request, from the first on, arrives over TLS. Each client
-    /// claims the other scheme and another host in `ORIGIN`, twice, and every
-    /// other one, from the second on, names both headers in `Connection`. The
-    /// route of both configs rewrites the host.
-    pub(super) claims_origin: bool,
+    /// claims the other scheme and another host in `ORIGIN`, twice, but the
+    /// requests of this parity name both headers in `Connection`, so that they
+    /// arrive without. The route of both configs rewrites the host.
+    pub(super) claims_origin: Option<usize>,
     /// Both configs have a second route, for a wildcard of the host, without
     /// auth and mirrors.
     pub(super) open_wildcard: bool,
@@ -159,13 +159,36 @@ impl Requests {
         self.hosts[n % self.hosts.len()]
     }
 
-    /// How the events of request `n` name the origin that the authorization
-    /// servers and the backend were told.
-    fn origin(&self, n: usize) -> String {
-        if !self.claims_origin {
-            return String::new();
+    /// Whether the values that client `n` claims in `ORIGIN` arrive.
+    fn keeps_claims(&self, n: usize) -> bool {
+        self.claims_origin.is_some_and(|dropped| n % 2 != dropped)
+    }
+
+    /// Every value of the two `ORIGIN` headers of request `n`: what it came
+    /// with, or else `https` if it arrived over TLS, and its own host.
+    fn told(&self, n: usize) -> [Vec<&'static str>; 2] {
+        if self.keeps_claims(n) {
+            return claims(n).map(|value| vec![value; 2]);
         }
-        origin([&[scheme(is_tls(n))], self.hosts(n)])
+        let scheme = is_tls(n).then_some("https");
+        [Vec::from_iter(scheme), self.hosts(n).to_vec()]
+    }
+
+    /// How the event of request `n` names the origin that the backend was told.
+    fn origin(&self, n: usize) -> String {
+        match self.claims_origin {
+            Some(_) => origin(&self.told(n)),
+            None => String::new(),
+        }
+    }
+
+    /// The same for an authorization server, which gets a header with several
+    /// values as one, joined by commas.
+    fn checked_origin(&self, n: usize) -> String {
+        match self.claims_origin {
+            Some(_) => origin(&self.told(n).map(joined_by_commas)),
+            None => String::new(),
+        }
     }
 
     fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
@@ -246,7 +269,7 @@ impl Requests {
                 denominator: 100,
             }],
             external_auth_filters: filters(auth.route),
-            url_rewrite: self.claims_origin.then(|| UrlRewriteFilter {
+            url_rewrite: self.claims_origin.map(|_| UrlRewriteFilter {
                 hostname: "rewritten.internal".into(),
                 ..Default::default()
             }),
@@ -422,7 +445,7 @@ impl Account {
                 self.requests.push(Some(InFlight { kind, pool, phase }));
                 let n = self.requests.len() - 1;
                 if world.auth(kind).listener {
-                    return vec![checked(n, kind.auth(), &world.origin(n))];
+                    return vec![checked(n, kind.auth(), &world.checked_origin(n))];
                 }
                 (n, step)
             }
@@ -440,7 +463,7 @@ impl Account {
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
                     let phase = Phase::RouteAuth;
                     *self.in_flight(n) = Some(InFlight { phase, ..request });
-                    return vec![checked(n, request.kind.auth(), &world.origin(n))];
+                    return vec![checked(n, request.kind.auth(), &world.checked_origin(n))];
                 }
                 let mirrored = format!("mirrored to {}", ip(request.kind.mirror()));
                 vec![mirrored, self.send(world, n, request, false)]
@@ -532,21 +555,16 @@ fn auth_server(
     answers: Waiting<oneshot::Sender<bool>>,
     world: &Requests,
 ) -> AuthHandler {
-    let (sets_user, claims_origin) = (world.names_user, world.claims_origin);
+    let (sets_user, claims_origin) = (world.names_user, world.claims_origin.is_some());
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
         Box::pin(async move {
             let attributes = check.into_inner().attributes.unwrap_or_default();
             let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
             let request = http.headers[REQUEST].parse().expect("a number");
-            // A header with several values arrives as one, joined by commas.
+            let told = ORIGIN.map(|name| Vec::from_iter(http.headers.get(name)));
             let origin = match claims_origin {
-                true => origin(
-                    ORIGIN
-                        .map(|name| http.headers.get(name).map(String::as_str))
-                        .each_ref()
-                        .map(Option::as_slice),
-                ),
+                true => origin(&told),
                 false => String::new(),
             };
             record(checked(request, kind.auth(), &origin));
@@ -585,7 +603,7 @@ fn users(values: &[&str]) -> String {
     }
 }
 
-/// Whether request `n` arrives over TLS, where clients claim an origin.
+/// Whether request `n` arrives over TLS, where the world is about origins.
 fn is_tls(n: usize) -> bool {
     n.is_multiple_of(2)
 }
@@ -594,8 +612,18 @@ fn scheme(is_tls: bool) -> &'static str {
     if is_tls { "https" } else { "http" }
 }
 
+/// The scheme and the host that client `n` claims.
+fn claims(n: usize) -> [&'static str; 2] {
+    [scheme(!is_tls(n)), "bank.example"]
+}
+
+fn joined_by_commas(values: Vec<&str>) -> Vec<String> {
+    let joined = (!values.is_empty()).then(|| values.join(","));
+    Vec::from_iter(joined)
+}
+
 /// How a request's event names every value of the two `ORIGIN` headers.
-fn origin(values: [&[&str]; 2]) -> String {
+fn origin<T: fmt::Debug>(values: &[Vec<T>; 2]) -> String {
     let [schemes, hosts] = values;
     format!(" from {schemes:?} {hosts:?}")
 }
@@ -631,7 +659,7 @@ async fn backend(
                 let config = field(CONFIG);
                 let told = ORIGIN.map(|name| fields(&head, name));
                 let origin = match claims_origin {
-                    true => origin([&told[0], &told[1]]),
+                    true => origin(&told),
                     false => String::new(),
                 };
                 record(format!("r{request} sent to {} by {config}{user}{origin}", ip(address)));
@@ -674,16 +702,16 @@ async fn client(proxy: Arc<ProxyService>, n: usize, world: Requests) {
     if world.names_user {
         request = request.header("connection", USER).header(USER, "client");
     }
-    if world.claims_origin {
-        for (name, value) in ORIGIN.into_iter().zip([scheme(!is_tls(n)), "bank.example"]) {
+    if world.claims_origin.is_some() {
+        for (name, value) in ORIGIN.into_iter().zip(claims(n)) {
             request = request.header(name, value).header(name, value);
-            if !n.is_multiple_of(2) {
+            if !world.keeps_claims(n) {
                 request = request.header("connection", name);
             }
         }
     }
     let request = request.body(Body::empty()).expect("a valid request");
-    if world.claims_origin && is_tls(n) {
+    if world.claims_origin.is_some() && is_tls(n) {
         request.extensions().insert(SecureTransport::default());
     }
     let mut script = Script(Some(ROLL));
@@ -779,7 +807,12 @@ impl RequestHarness {
                 for _ in 0..world.requests {
                     let (near, far) = tokio::io::duplex(1 << 12);
                     let exchanges = Arc::clone(&exchanges);
-                    tokio::spawn(backend(far, address, exchanges, world.claims_origin));
+                    tokio::spawn(backend(
+                        far,
+                        address,
+                        exchanges,
+                        world.claims_origin.is_some(),
+                    ));
                     client
                         .add_idle(SocketAddr::from((address, PORT)), near)
                         .await;
