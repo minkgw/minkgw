@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 
 /// Bind `port` on every interface: on `[::]`, or on `0.0.0.0` when the node's
 /// kernel has no IPv6 (for example `ipv6.disable=1`). `[::]` accepts IPv4 too
-/// unless the node sets `net.ipv6.bindv6only=1`.
+/// unless its network namespace sets `net.ipv6.bindv6only=1`.
 pub async fn bind_all_interfaces(port: u16) -> io::Result<TcpListener> {
     bind_with(port, TcpListener::bind).await
 }
