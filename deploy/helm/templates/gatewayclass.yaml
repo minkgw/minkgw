@@ -5,4 +5,4 @@ metadata:
   labels:
     {{- include "minkgw.labels" . | nindent 4 }}
 spec:
-  controllerName: {{ .Values.controller.controllerName }}
+  controllerName: github.com/minkgw/minkgw

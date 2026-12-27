@@ -24,10 +24,13 @@ controller:
       memory: 256Mi
     limits:
       memory: 512Mi
+  # Port of the controller Service; the container always listens on 50051.
   grpcPort: 50051
   logLevel: info
+  # Name of the GatewayClass that the chart creates. The controller serves every
+  # GatewayClass with controllerName github.com/minkgw/minkgw, so install minkgw
+  # only once per cluster.
   gatewayClassName: minkgw
-  controllerName: "github.com/minkgw/minkgw"
   # Route controller Service traffic strictly to the active leader Pod once
   # all Gateways run Phase 1+ dataplanes. Stage 2 defaults to true; set to
   # false for Stage 1 upgrades from v0.5.0 (automatically selects Recreate).
