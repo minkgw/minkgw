@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-27
+
 > **Upgrade notes:** a bug-fix release without security fixes. The config stream schema is unchanged from `0.8.0`. Update both images, because one fix is in the dataplane and the others are in the controller and the chart. If your values set `controller.controllerName` to something other than `github.com/minkgw/minkgw`, remove it: the upgrade now fails, where before no Gateway worked. From `0.8.0` or earlier, also follow the upgrade notes of `0.8.1` and of the releases before it.
 
 ### Removed
