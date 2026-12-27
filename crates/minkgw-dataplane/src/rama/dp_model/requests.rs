@@ -159,7 +159,8 @@ impl Requests {
         self.hosts[n % self.hosts.len()]
     }
 
-    /// How the event of request `n` names the origin that the backend was told.
+    /// How the events of request `n` name the origin that the authorization
+    /// servers and the backend were told.
     fn origin(&self, n: usize) -> String {
         if !self.claims_origin {
             return String::new();
@@ -421,7 +422,7 @@ impl Account {
                 self.requests.push(Some(InFlight { kind, pool, phase }));
                 let n = self.requests.len() - 1;
                 if world.auth(kind).listener {
-                    return vec![format!("r{n} checked by {}", ip(kind.auth()))];
+                    return vec![checked(n, kind.auth(), &world.origin(n))];
                 }
                 (n, step)
             }
@@ -439,7 +440,7 @@ impl Account {
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
                     let phase = Phase::RouteAuth;
                     *self.in_flight(n) = Some(InFlight { phase, ..request });
-                    return vec![format!("r{n} checked by {}", ip(request.kind.auth()))];
+                    return vec![checked(n, request.kind.auth(), &world.origin(n))];
                 }
                 let mirrored = format!("mirrored to {}", ip(request.kind.mirror()));
                 vec![mirrored, self.send(world, n, request, false)]
@@ -524,20 +525,31 @@ impl Drop for Unfinished {
 }
 
 /// An authorization server that answers when the script says so, and sets
-/// `x-auth-user` on what it allows if `sets_user`. It reports a check that the
+/// `x-auth-user` on what it allows if the world's `names_user`. It reports a check that the
 /// dataplane gives up.
 fn auth_server(
     kind: Kind,
     answers: Waiting<oneshot::Sender<bool>>,
-    sets_user: bool,
+    world: &Requests,
 ) -> AuthHandler {
+    let (sets_user, claims_origin) = (world.names_user, world.claims_origin);
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
         Box::pin(async move {
             let attributes = check.into_inner().attributes.unwrap_or_default();
             let http = attributes.request.and_then(|r| r.http).unwrap_or_default();
             let request = http.headers[REQUEST].parse().expect("a number");
-            record(format!("r{request} checked by {}", ip(kind.auth())));
+            // A header with several values arrives as one, joined by commas.
+            let origin = match claims_origin {
+                true => origin(
+                    ORIGIN
+                        .map(|name| http.headers.get(name).map(String::as_str))
+                        .each_ref()
+                        .map(Option::as_slice),
+                ),
+                false => String::new(),
+            };
+            record(checked(request, kind.auth(), &origin));
             let (answer, answered) = oneshot::channel();
             put(&answers, request, answer);
             let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
@@ -586,6 +598,11 @@ fn scheme(is_tls: bool) -> &'static str {
 fn origin(values: [&[&str]; 2]) -> String {
     let [schemes, hosts] = values;
     format!(" from {schemes:?} {hosts:?}")
+}
+
+/// The event of an authorization server that gets a check.
+fn checked(n: usize, server: [u8; 4], origin: &str) -> String {
+    format!("r{n} checked by {}{origin}", ip(server))
 }
 
 /// One connection of a backend. It reports each request and the end, and sends
@@ -747,7 +764,7 @@ impl RequestHarness {
         let proxy = runtime.block_on(async {
             let mut auth = ExtAuthzClient::with_timeout(Duration::from_secs(60));
             for kind in [Kind::A, Kind::B] {
-                let server = auth_server(kind, Arc::clone(&checks), world.names_user);
+                let server = auth_server(kind, Arc::clone(&checks), world);
                 let channel = auth_in_memory(server).await;
                 auth = auth.with_channel((kind.auth(), 9001).into(), channel);
             }
