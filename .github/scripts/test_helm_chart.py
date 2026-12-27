@@ -620,11 +620,14 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         )
         default = re.search(r'pub const CONTROLLER_NAME: &str = "([^"]+)";', mod_rs).group(1)
         other = "example.com/second-install"
-        for args, name in (([], default), (["--set", f"controller.controllerName={other}"], other)):
+        # `--reuse-values` from a chart without the value leaves it out.
+        cases = {None: default, "null": default, other: other, "example.com/a:": "example.com/a:"}
+        for value, name in cases.items():
+            args = [] if value is None else ["--set", f"controller.controllerName={value}"]
             docs = self._template_full_docs("--set", "controller.gatewayClassName=edge", *args)
             gateway_class = _find_doc_by_source(docs, "gatewayclass.yaml")
             self.assertIn("\n  name: edge\n", gateway_class)
-            self.assertIn(f"  controllerName: {name}", gateway_class.splitlines())
+            self.assertIn(f'  controllerName: "{name}"', gateway_class.splitlines())
             self.assertEqual(self._template_controller_env(*args)["CONTROLLER_NAME"], name)
         for invalid in ("", "example.com", "Example.com/x"):
             error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")

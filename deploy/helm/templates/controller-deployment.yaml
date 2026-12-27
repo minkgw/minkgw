@@ -53,7 +53,7 @@ spec:
             - name: RUST_LOG
               value: {{ .Values.controller.logLevel }}
             - name: CONTROLLER_NAME
-              value: {{ .Values.controller.controllerName }}
+              value: {{ .Values.controller.controllerName | default "github.com/minkgw/minkgw" | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
