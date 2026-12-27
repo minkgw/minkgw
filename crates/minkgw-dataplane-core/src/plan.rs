@@ -3310,6 +3310,118 @@ mod tests {
         }
     }
 
+    /// A listener claims its hostname whether or not it has a route: requests
+    /// for it must not reach the routes of a less specific listener on the port
+    /// (GatewayHTTPListenerIsolation).
+    #[tokio::test]
+    async fn a_listener_without_routes_keeps_its_hostname_from_less_specific_listeners() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, Listener, PathRule, RouteConfig,
+        };
+
+        let listener = |name: &str, hostname: &str, protocol: &str, port: u32| Listener {
+            name: name.into(),
+            hostname: hostname.into(),
+            protocol: protocol.into(),
+            port,
+            ..Default::default()
+        };
+        // A route of the wildcard listener, for a hostname that the route and
+        // that listener have in common.
+        let route = |host: &str, port: u32| RouteConfig {
+            host: host.into(),
+            route_hostname: host.into(),
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: "Prefix".into(),
+            }],
+            service_namespace: "tenant".into(),
+            service_name: "tenant-svc".into(),
+            port: 8080,
+            protocol: "HTTP".into(),
+            listener_name: "wildcard".into(),
+            listener_port: port,
+            listener_hostname: "*.example.com".into(),
+            ..Default::default()
+        };
+        let config = CompiledConfig {
+            listeners: vec![
+                listener("owner", "app.example.com", "HTTP", 80),
+                listener("wildcard", "*.example.com", "HTTP", 80),
+                listener("owner", "app.example.com", "HTTPS", 443),
+                listener("wildcard", "*.example.com", "HTTPS", 443),
+            ],
+            routes: vec![
+                route("app.example.com", 80),
+                route("*.example.com", 80),
+                route("app.example.com", 443),
+                route("*.example.com", 443),
+            ],
+            backends: vec![BackendGroup {
+                service_namespace: "tenant".into(),
+                service_name: "tenant-svc".into(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.1".into(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state).unwrap();
+        let snap = state.snapshot.load();
+        let headers = HeaderMap::new();
+
+        // `Ok(service)` for a forwarded request, `Err(status)` for a reply.
+        let outcome = async |host: &'static str, port: u16, sni: Option<&'static str>| {
+            let facts = RequestFacts {
+                host,
+                path: "/",
+                path_and_query: "/",
+                query: None,
+                method: "GET",
+                headers: &headers,
+                local_port: port,
+                socket_is_tls: port == 443,
+                sni,
+                peer_ip: None,
+            };
+            match plan_request(&snap, facts, metrics()).await {
+                Plan::Forward(forward) => Ok(forward.service_name.to_string()),
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => Err(reply.status),
+            }
+        };
+        let tenant = Ok("tenant-svc".to_string());
+
+        // The wildcard listener serves the other names of its domain.
+        assert_eq!(outcome("other.example.com", 80, None).await, tenant);
+        assert_eq!(
+            outcome("other.example.com", 443, Some("other.example.com")).await,
+            tenant
+        );
+        // The owner's hostname stays with its listener, which has no route.
+        assert_eq!(outcome("app.example.com", 80, None).await, Err(404));
+        assert_eq!(
+            outcome("app.example.com", 443, Some("app.example.com")).await,
+            Err(404)
+        );
+        // A handshake for the wildcard listener does not open the owner's hostname.
+        assert_eq!(
+            outcome("app.example.com", 443, Some("other.example.com")).await,
+            Err(421)
+        );
+    }
+
     #[tokio::test]
     async fn backend_ref_url_rewrite_applies_full_prefix_hostname_split_and_fallback() {
         use crate::choice::reset_position;

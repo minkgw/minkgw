@@ -5,6 +5,9 @@
 //! until all tasks wait. The harness then compares what the authorization
 //! servers, the mirrors, the backends and the clients saw with its own account.
 //! The account gives each request the config that was current when it arrived.
+//! In a config whose host is claimed by a listener without routes, the route
+//! belongs to a listener for a wildcard of the host, and a request gets 404
+//! without reaching the authorization server, the mirror or a backend.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -41,6 +44,8 @@ pub(super) const NAMESPACE: &str = "ns";
 pub(super) const WEB: &str = "web";
 pub(super) const PORT: u16 = 80;
 const HOST: &str = "app.example.com";
+/// The hostname of the listener that has the route when another claims `HOST`.
+const WILDCARD: &str = "*.example.com";
 const REQUEST: &str = "x-request";
 const CONFIG: &str = "x-config";
 /// Selects the mirror of both configs, which sample different fractions.
@@ -94,6 +99,10 @@ pub(super) struct Requests {
     pub(super) name: &'static str,
     /// The auth filters of A and of B.
     pub(super) auth: [Auth; 2],
+    /// Whether a listener without routes claims the host in A and in B. The
+    /// route, and the listener's auth filter, then belong to a listener for
+    /// `*.example.com` on the same port.
+    pub(super) claimed: [bool; 2],
     /// Both configs name the same endpoints, so they must share a pool.
     pub(super) same_endpoints: bool,
     pub(super) requests: usize,
@@ -107,6 +116,10 @@ pub(super) struct Requests {
 impl Requests {
     fn auth(&self, kind: Kind) -> Auth {
         self.auth[kind as usize]
+    }
+
+    fn claimed(&self, kind: Kind) -> bool {
+        self.claimed[kind as usize]
     }
 
     fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
@@ -147,17 +160,29 @@ impl Requests {
             })
         };
         let auth = self.auth(kind);
+        let listener = |name: &str, hostname: &str, wanted: bool| Listener {
+            name: name.into(),
+            hostname: hostname.into(),
+            port: PORT.into(),
+            protocol: "HTTP".into(),
+            external_auth_filters: filters(wanted),
+            ..Default::default()
+        };
+        let (listeners, listener_hostname) = if self.claimed(kind) {
+            let listeners = vec![
+                listener("wildcard", WILDCARD, auth.listener),
+                listener("claims", HOST, false),
+            ];
+            (listeners, WILDCARD)
+        } else {
+            (vec![listener("http", "", auth.listener)], "")
+        };
         CompiledConfig {
-            listeners: vec![Listener {
-                name: "http".into(),
-                port: PORT.into(),
-                protocol: "HTTP".into(),
-                external_auth_filters: filters(auth.listener),
-                ..Default::default()
-            }],
+            listeners,
             routes: vec![RouteConfig {
                 host: HOST.into(),
                 listener_port: PORT.into(),
+                listener_hostname: listener_hostname.into(),
                 paths: vec![PathRule {
                     path: "/".into(),
                     match_type: "Prefix".into(),
@@ -318,6 +343,11 @@ impl Account {
             }
             RequestStep::Arrive => {
                 let (kind, pool) = self.current;
+                if world.claimed(kind) {
+                    self.requests.push(None);
+                    let n = self.requests.len() - 1;
+                    return vec![format!("r{n} got 404"), format!("r{n} is complete")];
+                }
                 let phase = Phase::ListenerAuth;
                 self.requests.push(Some(InFlight { kind, pool, phase }));
                 let n = self.requests.len() - 1;
@@ -511,8 +541,9 @@ async fn client(proxy: Arc<ProxyService>, n: usize) {
     let config = config.map(|v| format!(" by {}", v.to_str().expect("text")));
     let status = response.status().as_u16();
     record(format!("r{n} got {status}{}", config.unwrap_or_default()));
-    // A denied request draws nothing.
-    assert_eq!(script.0.is_some(), status == 403, "the roll of r{n}");
+    // A request that is denied or has no route draws nothing.
+    let drawn = !matches!(status, 403 | 404);
+    assert_eq!(script.0.is_none(), drawn, "the roll of r{n}");
     let whole = response.into_body().collect().await.is_ok();
     record(format!(
         "r{n} is {}",
@@ -530,6 +561,17 @@ fn empty_state() -> ProxyState {
         l4_config: Default::default(),
         frontend_tls: Arc::clone(TLS.get_or_init(table)),
     }
+}
+
+/// The config of `kind` as the controller sends it.
+fn published(world: &Requests, kind: Kind) -> CompiledConfig {
+    let mut config = world.config(kind);
+    if Mutation::ForgetListenersWithoutRoutes.is_active() {
+        let routes = &config.routes;
+        let has_route = |l: &Listener| routes.iter().any(|r| r.listener_hostname == l.hostname);
+        config.listeners.retain(has_route);
+    }
+    config
 }
 
 pub(super) struct RequestHarness {
@@ -563,7 +605,7 @@ impl RequestHarness {
         LOG.set(Some(Vec::new()));
         effect_log::take();
         let state = empty_state();
-        apply_config(world.config(Kind::A), &state).map_err(|e| failed("no config", &e))?;
+        apply_config(published(world, Kind::A), &state).map_err(|e| failed("no config", &e))?;
         let pool = pool_of(&state.snapshot.load());
         let pool = pool.ok_or_else(|| Inconclusive("no pool".into()))?;
         let (checks, exchanges) = (Waiting::default(), Waiting::default());
@@ -612,7 +654,7 @@ impl RequestHarness {
     /// Publish the config that is current in the account.
     fn publish(&mut self) -> Result<Option<String>, Inconclusive> {
         let (kind, pool) = self.account.current;
-        let config = self.world.config(kind);
+        let config = published(&self.world, kind);
         let applied = if Mutation::RebuildPools.is_active() {
             let fresh = empty_state();
             let applied = apply_config(config, &fresh);
@@ -708,12 +750,13 @@ impl World for Requests {
 
     fn bounds(&self) -> String {
         format!(
-            "requests={} publications={} failures={} cancellations={} same_endpoints={}",
+            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?}",
             self.requests,
             self.publications,
             self.failures,
             self.cancellations,
-            self.same_endpoints
+            self.same_endpoints,
+            self.claimed
         )
     }
 

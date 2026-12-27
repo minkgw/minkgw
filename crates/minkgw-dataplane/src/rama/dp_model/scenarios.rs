@@ -32,6 +32,7 @@ fn moved() -> Requests {
     Requests {
         name: "reload to other endpoints",
         auth: [LISTENER, ROUTE],
+        claimed: [false, false],
         same_endpoints: false,
         requests: 2,
         publications: 1,
@@ -48,6 +49,17 @@ fn shared() -> Requests {
         auth: [ROUTE, NONE],
         same_endpoints: true,
         cancellations: 0,
+        ..moved()
+    }
+}
+
+/// In B another listener, which has no route, claims the host: B's route
+/// belongs to a listener for a wildcard of the host. No listener of B asks an
+/// authorization server, which up to `0.8.0` was what kept the two apart.
+fn claimed() -> Requests {
+    Requests {
+        name: "reload to a host that a listener without routes claims",
+        claimed: [false, true],
         ..moved()
     }
 }
@@ -95,6 +107,26 @@ fn requests_of_both_configs_share_the_rotation_of_unchanged_endpoints() {
             assert!(kinds.contains(&format!("sent to {endpoint} by {config}")));
         }
     }
+}
+
+/// A listener keeps its hostname from less specific listeners of its port also
+/// when it has no route (GatewayHTTPListenerIsolation): a request that arrives
+/// under B gets 404 and reaches nobody, while one that arrived under A goes on
+/// as A has it.
+#[test]
+fn a_host_that_a_listener_without_routes_claims_reaches_no_other_listener() {
+    let found = assert_holds(&claimed());
+    let kinds = kinds(&found);
+    for kind in [
+        "got 404",
+        "checked by 10.0.1.1",
+        "sent to 10.0.0.1 by a",
+        "got 200 by a",
+    ] {
+        assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
+    }
+    let of_b = |kind: &&String| kind.ends_with("by b") || kind.ends_with(".2");
+    assert_eq!(kinds.iter().filter(of_b).count(), 0, "{kinds:?}");
 }
 
 #[test]
@@ -163,6 +195,12 @@ fn faulty_handlers_are_found_with_their_trace() {
             vec![Publish],
             "got pool None",
         ),
+        (
+            Mutation::ForgetListenersWithoutRoutes,
+            claimed(),
+            vec![Publish, Arrive],
+            "checked by 10.0.1.2",
+        ),
     ] {
         // One request is enough for each, and keeps the search small.
         let world = Requests {
@@ -194,6 +232,26 @@ fn deep_requests_keep_their_config_through_a_rollback() {
                 name: "rollback",
                 auth,
                 same_endpoints,
+                publications: 2,
+                failures: 2,
+                cancellations: 2,
+                max_states: 100_000,
+                ..moved()
+            });
+        }
+    }
+}
+
+/// The claim comes and goes, in either order, with every order of auth.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_claimed_host_reaches_no_other_listener_through_a_rollback() {
+    for claimed in [[false, true], [true, false], [true, true]] {
+        for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [NONE, NONE]] {
+            assert_holds(&Requests {
+                name: "claimed host, rollback",
+                auth,
+                claimed,
                 publications: 2,
                 failures: 2,
                 cancellations: 2,

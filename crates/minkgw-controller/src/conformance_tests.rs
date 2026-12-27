@@ -82,10 +82,17 @@ mod tests {
             return None;
         }
 
-        // Distinct listener hostnames present in the config for this port.
+        // Distinct listener hostnames present in the config for this port: an
+        // HTTP/HTTPS listener claims its hostname with or without routes.
+        let routeless_listeners = config.listeners.iter().filter(|l| {
+            listener_port != 0
+                && l.port == u32::from(listener_port)
+                && matches!(l.protocol.as_str(), "HTTP" | "HTTPS")
+        });
         let mut listener_hostnames: Vec<&str> = port_scoped
             .iter()
             .map(|r| r.listener_hostname.as_str())
+            .chain(routeless_listeners.map(|l| l.hostname.as_str()))
             .collect();
         listener_hostnames.sort();
         listener_hostnames.dedup();
@@ -4985,6 +4992,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GatewayHTTPListenerIsolation — a listener without routes
+    // -----------------------------------------------------------------------
+    // The isolation does not depend on the more specific listener having a
+    // route: `app.example.com` belongs to its listener, so a route of the
+    // wildcard listener that names it must not answer for it.
+    #[test]
+    fn test_e2e_listener_isolation_holds_for_a_listener_without_routes() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let gw = "http-listener-isolation";
+
+        setup_gateway_with_multiple_listeners(
+            &store,
+            ns,
+            gw,
+            80,
+            &[
+                ("app-example-com", Some("app.example.com")),
+                ("wildcard-example-com", Some("*.example.com")),
+            ],
+        );
+        insert_simple_http_route(
+            &store,
+            ns,
+            "attaches-to-wildcard-example-com",
+            parent_ref_section(ns, gw, "wildcard-example-com"),
+            &["app.example.com", "other.example.com"],
+            "/",
+            "infra-backend-v1",
+            8080,
+        );
+        add_endpoints(&store, ns, "infra-backend-v1", 8080, &["10.0.0.1"]);
+
+        let config = compile_config(&store);
+
+        let matched = |host: &str| {
+            match_request_on_port(&config, host, "/", "GET", &[], 80)
+                .map(|m| m.service_name().to_string())
+        };
+        assert_eq!(
+            matched("other.example.com").as_deref(),
+            Some("infra-backend-v1")
+        );
+        assert_eq!(matched("app.example.com"), None);
     }
 
     // -----------------------------------------------------------------------

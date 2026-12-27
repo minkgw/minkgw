@@ -43,6 +43,9 @@ pub(super) enum Mutation {
     OutliveExchange,
     /// Build new pools for every config, even for unchanged endpoints.
     RebuildPools,
+    /// Give a listener without routes no place among the listeners of its
+    /// port, as up to `0.8.0` unless one of them asked an authorization server.
+    ForgetListenersWithoutRoutes,
     /// Check the idle budget before a connection is inserted, but count the
     /// connection only then, as before §5.1.
     ReserveAfterInsert,
