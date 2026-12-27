@@ -10,7 +10,7 @@ use crate::tls_policy::{
     CanonicalTlsPolicy, PolicyWarningEvent, TLS_POLICY_METRICS, audit_ca_bundle_pem,
     emit_policy_warning_events, first_blocked_cert_in_pem,
 };
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::api::Api;
 use kube::runtime::controller::Action;
 use rustls::pki_types::pem::PemObject;
@@ -638,7 +638,7 @@ pub(crate) fn evaluate_gateway(
     listeners: &[crate::gateway_types::Listener],
     gateway_tls: &GatewayTlsState,
     allowed_listener_namespaces_from: Option<String>,
-    allowed_listener_match_labels: Vec<(String, String)>,
+    allowed_listener_selector: Option<LabelSelector>,
     store: &ConfigStore,
 ) -> (GatewayState, super::PerListenerConditions, bool) {
     let (gc_accepted, policy) = store
@@ -657,7 +657,7 @@ pub(crate) fn evaluate_gateway(
         listeners,
         gateway_tls,
         allowed_listener_namespaces_from,
-        allowed_listener_match_labels,
+        allowed_listener_selector,
         store,
         &mut audit,
     )
@@ -675,7 +675,7 @@ pub(crate) fn evaluate_gateway_with_policy(
     listeners: &[crate::gateway_types::Listener],
     gateway_tls: &GatewayTlsState,
     allowed_listener_namespaces_from: Option<String>,
-    allowed_listener_match_labels: Vec<(String, String)>,
+    allowed_listener_selector: Option<LabelSelector>,
     store: &ConfigStore,
     audit_report: &mut GatewayTlsPolicyAudit,
 ) -> (GatewayState, super::PerListenerConditions, bool) {
@@ -1093,7 +1093,7 @@ pub(crate) fn evaluate_gateway_with_policy(
         listeners: listener_states,
         generation,
         allowed_listener_namespaces_from,
-        allowed_listener_match_labels,
+        allowed_listener_selector,
         tls: gateway_tls.clone(),
     };
 
@@ -1377,15 +1377,12 @@ pub(crate) fn reconcile_gateway_pre(
         .and_then(|al| al.namespaces.as_ref())
         .and_then(|n| n.from.clone());
 
-    let allowed_listener_match_labels: Vec<(String, String)> = gw
+    let allowed_listener_selector = gw
         .spec
         .allowed_listeners
         .as_ref()
         .and_then(|al| al.namespaces.as_ref())
-        .and_then(|n| n.selector.as_ref())
-        .and_then(|s| s.match_labels.as_ref())
-        .map(|ml| ml.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
+        .and_then(|n| n.selector.clone());
 
     let policy = gc_state.policy_state.effective_policy();
     let mut audit = GatewayTlsPolicyAudit::default();
@@ -1412,7 +1409,7 @@ pub(crate) fn reconcile_gateway_pre(
         &gw.spec.listeners,
         &gateway_tls,
         allowed_listener_namespaces_from,
-        allowed_listener_match_labels,
+        allowed_listener_selector,
         store,
         &mut audit,
     );
@@ -3088,7 +3085,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3115,7 +3112,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3142,7 +3139,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3170,7 +3167,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3202,7 +3199,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
         let (_, conds, _) = &conditions[0];
@@ -3251,7 +3248,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3278,7 +3275,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3301,7 +3298,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3331,7 +3328,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3356,7 +3353,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3386,7 +3383,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3428,7 +3425,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[listener],
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3470,7 +3467,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[listener],
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3520,7 +3517,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[listener],
             &GatewayTlsState::default(),
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -3632,7 +3629,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 listeners: vec![listener1.clone(), listener2.clone(), listener3.clone()],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -3794,7 +3791,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 listeners: vec![listener.clone()],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -3893,7 +3890,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 listeners: vec![listener_terminate.clone(), listener_passthrough.clone()],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -4240,7 +4237,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gateway_tls,
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -4310,7 +4307,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gateway_tls,
             None,
-            Vec::new(),
+            None,
             &store,
         );
         assert!(
@@ -4372,7 +4369,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gateway_tls,
             None,
-            Vec::new(),
+            None,
             &store,
         );
 
@@ -4419,7 +4416,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gateway_tls,
             None,
-            Vec::new(),
+            None,
             &store,
         );
         assert!(
@@ -4841,7 +4838,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mk_ea_listener("ok", "HTTP", Some(valid_ea.clone()))],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(state.listeners[0].accepted);
@@ -4877,7 +4874,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 &[mk_ea_listener("bad", "HTTP", Some(bad))],
                 &GatewayTlsState::default(),
                 None,
-                vec![],
+                None,
                 &store,
             );
             assert!(!st.listeners[0].accepted);
@@ -4902,7 +4899,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[tcp_bad],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(!st_tcp.listeners[0].accepted);
@@ -4932,7 +4929,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[ext_ref_l],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(st_ext.listeners[0].accepted);
@@ -4964,7 +4961,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[unk_l],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(!st_unk.listeners[0].accepted);
@@ -4988,7 +4985,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mk_ea_listener("bad", "HTTP", Some(http_ea))],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert_eq!(
@@ -5013,7 +5010,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea.clone()))],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(st_no_grant.listeners[0].accepted);
@@ -5056,7 +5053,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea.clone()))],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(!st_missing_svc.listeners[0].resolved_refs);
@@ -5087,7 +5084,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mk_ea_listener("xns", "HTTP", Some(cross_ns_ea))],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
         );
         assert!(st_ok.listeners[0].accepted);
@@ -8151,7 +8148,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &[mismatched],
             &GatewayTlsState::default(),
             None,
-            vec![],
+            None,
             &store,
             &mut GatewayTlsPolicyAudit::default(),
         );
@@ -8195,7 +8192,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gw_tls_enf,
             None,
-            vec![],
+            None,
             &store,
             &mut audit_enf,
         );
@@ -8275,7 +8272,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &listeners,
             &gw_tls_aud,
             None,
-            vec![],
+            None,
             &store,
             &mut audit_aud,
         );

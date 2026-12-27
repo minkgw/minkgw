@@ -82,10 +82,17 @@ mod tests {
             return None;
         }
 
-        // Distinct listener hostnames present in the config for this port.
+        // Distinct listener hostnames present in the config for this port: an
+        // HTTP/HTTPS listener claims its hostname with or without routes.
+        let routeless_listeners = config.listeners.iter().filter(|l| {
+            listener_port != 0
+                && l.port == u32::from(listener_port)
+                && matches!(l.protocol.as_str(), "HTTP" | "HTTPS")
+        });
         let mut listener_hostnames: Vec<&str> = port_scoped
             .iter()
             .map(|r| r.listener_hostname.as_str())
+            .chain(routeless_listeners.map(|l| l.hostname.as_str()))
             .collect();
         listener_hostnames.sort();
         listener_hostnames.dedup();
@@ -318,7 +325,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -372,7 +379,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -435,7 +442,7 @@ mod tests {
                 listeners: listener_states,
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1950,7 +1957,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2237,7 +2244,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2423,7 +2430,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2709,7 +2716,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -3330,7 +3337,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -3570,8 +3577,6 @@ mod tests {
     /// Helper: create a PolicyTargetKey targeting a whole Service.
     fn service_target(ns: &str, name: &str) -> PolicyTargetKey {
         PolicyTargetKey {
-            group: "".to_string(),
-            kind: "Service".to_string(),
             namespace: ns.to_string(),
             name: name.to_string(),
             section_name: None,
@@ -3581,8 +3586,6 @@ mod tests {
     /// Helper: create a PolicyTargetKey targeting a specific Service port (sectionName).
     fn service_target_with_section(ns: &str, name: &str, section: &str) -> PolicyTargetKey {
         PolicyTargetKey {
-            group: "".to_string(),
-            kind: "Service".to_string(),
             namespace: ns.to_string(),
             name: name.to_string(),
             section_name: Some(section.to_string()),
@@ -3788,14 +3791,18 @@ mod tests {
                 name: "normative-test".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4089,18 +4096,18 @@ mod tests {
                 name: "host-mismatch".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(
+                targets: vec![service_target_with_section(
                     ns,
                     "backendtlspolicy-host-mismatch-test",
                     "btls",
-                ),
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "mismatch.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4181,13 +4188,15 @@ mod tests {
                 name: "nonexistent-ca".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "backendtlspolicy-nonexistent-test"),
-                ca_cert_pem: String::new(), // no cert resolved
+                targets: vec![service_target(ns, "backendtlspolicy-nonexistent-test")],
+                refs_resolved: false,
+                ca_cert_pem: String::new(),
+                // no cert resolved
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false, // NOT accepted
+                // NOT accepted
             },
         );
 
@@ -4266,13 +4275,14 @@ mod tests {
                 name: "invalid-kind".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "backendtlspolicy-invalid-kind-test"),
+                targets: vec![service_target(ns, "backendtlspolicy-invalid-kind-test")],
+                refs_resolved: false,
                 ca_cert_pem: String::new(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: false, // rejected by controller
+                // rejected by controller
             },
         );
 
@@ -4327,7 +4337,8 @@ mod tests {
                 name: "conflicted-without-section-name-1".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA1\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "other.example.com".to_string(),
@@ -4336,7 +4347,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4347,7 +4357,8 @@ mod tests {
                 name: "conflicted-without-section-name-2".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "-----BEGIN CERTIFICATE-----\nCA2\n-----END CERTIFICATE-----"
                     .to_string(),
                 hostname: "abc.example.com".to_string(),
@@ -4356,7 +4367,7 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(2000).unwrap(),
                 )),
-                accepted: true, // controller hasn't marked it conflicted yet; compiler resolves conflict
+                // controller hasn't marked it conflicted yet; compiler resolves conflict
             },
         );
 
@@ -4410,7 +4421,8 @@ mod tests {
                 name: "conflicted-with-section-name-1".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA1".to_string(),
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
@@ -4418,7 +4430,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(1000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4429,7 +4440,8 @@ mod tests {
                 name: "conflicted-with-section-name-2".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA2".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
@@ -4437,7 +4449,6 @@ mod tests {
                 creation_timestamp: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                     k8s_openapi::jiff::Timestamp::from_second(2000).unwrap(),
                 )),
-                accepted: true,
             },
         );
 
@@ -4507,13 +4518,13 @@ mod tests {
                 name: "not-conflicted-with-section-name".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, svc, "https-1"),
+                targets: vec![service_target_with_section(ns, svc, "https-1")],
+                refs_resolved: true,
                 ca_cert_pem: "CA-section".to_string(),
                 hostname: "other.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4524,13 +4535,13 @@ mod tests {
                 name: "not-conflicted-without-section-name".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, svc),
+                targets: vec![service_target(ns, svc)],
+                refs_resolved: true,
                 ca_cert_pem: "CA-all".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4596,7 +4607,12 @@ mod tests {
                 name: "san-dns".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-san-dns-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-san-dns-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
@@ -4605,7 +4621,6 @@ mod tests {
                 }],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4655,7 +4670,12 @@ mod tests {
                 name: "san-uri".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backendtlspolicy-san-uri-test", "btls"),
+                targets: vec![service_target_with_section(
+                    ns,
+                    "backendtlspolicy-san-uri-test",
+                    "btls",
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![SubjectAltNameState {
@@ -4664,7 +4684,6 @@ mod tests {
                 }],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4722,11 +4741,12 @@ mod tests {
                 name: "multiple-sans".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(
+                targets: vec![service_target_with_section(
                     ns,
                     "backendtlspolicy-multiple-sans-test",
                     "btls",
-                ),
+                )],
+                refs_resolved: true,
                 ca_cert_pem: "CA-PEM".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![
@@ -4741,7 +4761,6 @@ mod tests {
                 ],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4781,13 +4800,13 @@ mod tests {
                 name: "wrong-target".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target(ns, "other-service"),
+                targets: vec![service_target(ns, "other-service")],
+                refs_resolved: true,
                 ca_cert_pem: "CA".to_string(),
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4834,13 +4853,13 @@ mod tests {
                 name: "wrong-section".to_string(),
             },
             BackendTLSPolicyState {
-                target: service_target_with_section(ns, "backend-svc", "grpc"),
+                targets: vec![service_target_with_section(ns, "backend-svc", "grpc")],
+                refs_resolved: true,
                 ca_cert_pem: "CA".to_string(),
                 hostname: "example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
 
@@ -4985,6 +5004,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // TEST: GatewayHTTPListenerIsolation — a listener without routes
+    // -----------------------------------------------------------------------
+    // The isolation does not depend on the more specific listener having a
+    // route: `app.example.com` belongs to its listener, so a route of the
+    // wildcard listener that names it must not answer for it.
+    #[test]
+    fn test_e2e_listener_isolation_holds_for_a_listener_without_routes() {
+        let store = empty_store();
+        let ns = "gateway-conformance-infra";
+        let gw = "http-listener-isolation";
+
+        setup_gateway_with_multiple_listeners(
+            &store,
+            ns,
+            gw,
+            80,
+            &[
+                ("app-example-com", Some("app.example.com")),
+                ("wildcard-example-com", Some("*.example.com")),
+            ],
+        );
+        insert_simple_http_route(
+            &store,
+            ns,
+            "attaches-to-wildcard-example-com",
+            parent_ref_section(ns, gw, "wildcard-example-com"),
+            &["app.example.com", "other.example.com"],
+            "/",
+            "infra-backend-v1",
+            8080,
+        );
+        add_endpoints(&store, ns, "infra-backend-v1", 8080, &["10.0.0.1"]);
+
+        let config = compile_config(&store);
+
+        let matched = |host: &str| {
+            match_request_on_port(&config, host, "/", "GET", &[], 80)
+                .map(|m| m.service_name().to_string())
+        };
+        assert_eq!(
+            matched("other.example.com").as_deref(),
+            Some("infra-backend-v1")
+        );
+        assert_eq!(matched("app.example.com"), None);
     }
 
     // -----------------------------------------------------------------------
@@ -5181,7 +5247,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5558,7 +5624,7 @@ mod tests {
                 listeners: vec![make_http_listener("gw-l", 80, Some("gw.example.com"))],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5645,7 +5711,7 @@ mod tests {
                 )],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5893,7 +5959,7 @@ mod tests {
                 listeners: misdirected_gateway_listeners(),
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -6281,7 +6347,7 @@ mod tests {
             &serde_json::from_value::<Vec<_>>(listeners(&["gw.com"])).unwrap(),
             &crate::store::GatewayTlsState::default(),
             Some("Same".to_string()),
-            vec![],
+            None,
             &store,
         );
         store.gateways.insert(key("gw"), gw);
@@ -6296,8 +6362,7 @@ mod tests {
                 "spec": { "parentRef": { "name": "gw" }, "listeners": listeners(hostnames) },
             }))
             .unwrap();
-            let (state, _, _) =
-                listener_set::evaluate_listener_set(&set, &store, &Default::default());
+            let (state, _, _) = listener_set::evaluate_listener_set(&set, &store, None);
             assert!(state.accepted, "{name}");
             store.listener_sets.insert(key(name), state);
         }
@@ -6385,7 +6450,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -6607,19 +6672,17 @@ mod tests {
                 name: format!("{gw}-test"),
             },
             crate::store::BackendTLSPolicyState {
-                target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".to_string(),
+                targets: vec![crate::store::PolicyTargetKey {
                     namespace: ns.to_string(),
                     name: "tls-backend-with-client-cert-validation".to_string(),
                     section_name: None,
-                },
+                }],
+                refs_resolved: true,
                 ca_cert_pem: "BACKEND-CA".to_string(),
                 hostname: "abc.example.com".to_string(),
                 subject_alt_names: vec![],
                 generation: 1,
                 creation_timestamp: None,
-                accepted: true,
             },
         );
         store.secrets.insert(
@@ -7703,7 +7766,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },
@@ -8032,7 +8095,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },
@@ -8169,7 +8232,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },

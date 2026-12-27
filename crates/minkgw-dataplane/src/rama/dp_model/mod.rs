@@ -1,14 +1,20 @@
-//! Bounded model check of the request handler while configs change, and of the
-//! idle connection budget (MIP-0004 §4.2, §4.3, §5.1 and §7).
+//! Bounded model check of the request handler while configs change, of the
+//! idle connection budget (MIP-0004 §4.2, §4.3, §5.1 and §7), and of the limit
+//! on a connection's first request.
 //!
 //! [`requests`] drives the production [`ProxyService`] between scripted
 //! authorization servers and backends, with configs published by the
 //! production `apply_config`. [`budget`] returns connections to the production
-//! HTTP/1 pool from several worker threads. [`scenarios`] and
-//! [`budget_scenarios`] hold the named worlds and their deliberate faults. The search is the one of `minkgw-model-check`.
+//! HTTP/1 pool from several worker threads. [`arrival`] serves in-memory
+//! connections with the production HTTP server while time passes.
+//! [`scenarios`], [`budget_scenarios`] and [`arrival_scenarios`] hold the named
+//! worlds and their deliberate faults. The search is the one of
+//! `minkgw-model-check`.
 //!
 //! [`ProxyService`]: super::proxy::ProxyService
 
+mod arrival;
+mod arrival_scenarios;
 mod budget;
 mod budget_scenarios;
 mod requests;
@@ -35,6 +41,9 @@ pub(super) enum Mutation {
     RetryInNewestSnapshot,
     /// Mirror each attempt instead of each request.
     MirrorEveryAttempt,
+    /// Drop the headers that the client's `Connection` names when the request
+    /// is sent, after the filters have run, as up to `0.8.0`.
+    DropNamedHeadersLast,
     /// Go on with a request whose client has left during listener auth.
     OutliveListenerAuth,
     /// The same during route auth.
@@ -43,6 +52,17 @@ pub(super) enum Mutation {
     OutliveExchange,
     /// Build new pools for every config, even for unchanged endpoints.
     RebuildPools,
+    /// Give a listener without routes no place among the listeners of its
+    /// port, as up to `0.8.0` unless one of them asked an authorization server.
+    ForgetListenersWithoutRoutes,
+    /// Match listeners and routes by the host as the client spelled it, as up to
+    /// `0.8.0`.
+    RouteHostAsSpelled,
+    /// Read `Host` as a URI authority, which may have user information.
+    ReadHostAsAuthority,
+    /// Serve a request with several `Host` fields by the first, as up to
+    /// `0.8.0`.
+    TakeFirstHost,
     /// Check the idle budget before a connection is inserted, but count the
     /// connection only then, as before §5.1.
     ReserveAfterInsert,
@@ -53,6 +73,10 @@ pub(super) enum Mutation {
     EvictOnce,
     /// Keep the place of a connection that a full target rejects.
     LeakRejectedPlace,
+    /// Wait for a connection's first request without a limit, as up to `0.8.0`.
+    NoFirstRequestLimit,
+    /// Close a connection at the limit although its first request arrived.
+    LimitAfterFirstRequest,
 }
 
 /// What one event was seen to do.

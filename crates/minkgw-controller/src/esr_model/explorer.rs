@@ -884,8 +884,6 @@ mod tests {
                 kind: "BackendTLSPolicy",
                 key: nn.clone(),
                 target: crate::store::PolicyTargetKey {
-                    group: String::new(),
-                    kind: "Service".into(),
                     namespace: "infra".into(),
                     name: "gw".into(),
                     section_name: None,

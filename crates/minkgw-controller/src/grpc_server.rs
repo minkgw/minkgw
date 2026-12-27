@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistribution;
+use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
+    ConfigDistribution, ConfigDistributionServer,
+};
 use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
 use std::pin::Pin;
 use tokio::sync::watch;
@@ -30,6 +32,35 @@ pub struct ConfigServer {
     pub store: Arc<ConfigStore>,
     pub shutdown: CancellationToken,
     pub auth: Arc<DataPlaneAuthenticator>,
+}
+
+/// The largest config sent to a data plane; it can include TLS certificates.
+const MAX_CONFIG_BYTES: usize = 64 * 1024 * 1024;
+
+/// The largest request read from a caller. A request is a few names and
+/// digests, and it is read before its caller is authenticated.
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// The most calls that one connection may have open. A data plane has its
+/// config stream and reports on the same connection, one report at a time.
+const MAX_STREAMS_PER_CONNECTION: u32 = 16;
+
+impl ConfigServer {
+    /// The gRPC service, with the size limits of its messages.
+    pub fn into_service(self) -> ConfigDistributionServer<Self> {
+        ConfigDistributionServer::new(self)
+            .max_encoding_message_size(MAX_CONFIG_BYTES)
+            .max_decoding_message_size(MAX_REQUEST_BYTES)
+    }
+
+    /// The transport settings that the config stream is served with.
+    pub fn transport() -> tonic::transport::Server {
+        tonic::transport::Server::builder()
+            .http2_keepalive_interval(Some(Duration::from_secs(15)))
+            .http2_keepalive_timeout(Some(Duration::from_secs(60)))
+            .http2_adaptive_window(Some(true))
+            .max_concurrent_streams(MAX_STREAMS_PER_CONNECTION)
+    }
 }
 
 /// How often the token of an open stream is reviewed again.
@@ -363,6 +394,82 @@ impl ConfigDistribution for ConfigServer {
 mod tests {
     use super::*;
     use crate::dataplane_auth::{fake, gateway_audience};
+
+    /// A message whose `node_id` is padded so that it encodes to `bytes`.
+    fn padded_to<M: prost::Message>(bytes: usize, with_node_id: impl Fn(String) -> M) -> M {
+        (0..=bytes)
+            .rev()
+            .map(|len| with_node_id("a".repeat(len)))
+            .find(|message| message.encoded_len() == bytes)
+            .expect("a node_id of some length encodes to this size")
+    }
+
+    /// A request's size is checked before its caller is authenticated, so the
+    /// limit is what anyone who reaches the port can make the server buffer
+    /// for one call.
+    #[tokio::test]
+    async fn a_request_larger_than_any_data_plane_sends_is_refused_unread() {
+        use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+
+        let (tx, _rx) = watch::channel(CompiledConfig::default());
+        let shutdown = CancellationToken::new();
+        let (addr, _done) = crate::test_support::spawn_test_config_server(
+            tx,
+            Arc::new(ConfigStore::new()),
+            shutdown.clone(),
+            None,
+        )
+        .await;
+        let mut client = ConfigDistributionClient::connect(format!("http://{addr}"))
+            .await
+            .unwrap();
+        let request = |bytes| {
+            padded_to(bytes, |node_id| ConfigRequest {
+                node_id,
+                ..Default::default()
+            })
+        };
+        let report = |bytes| {
+            padded_to(bytes, |node_id| AppliedReport {
+                node_id,
+                ..Default::default()
+            })
+        };
+
+        // One byte over the limit is refused before a handler sees it.
+        let refused = client
+            .stream_config(request(MAX_REQUEST_BYTES + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::OutOfRange, "{refused:?}");
+        let refused = client
+            .report_applied(report(MAX_REQUEST_BYTES + 1))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::OutOfRange, "{refused:?}");
+
+        // A request of exactly the limit reaches its handler, which refuses
+        // these two for what they leave out.
+        let handled = client
+            .stream_config(request(MAX_REQUEST_BYTES))
+            .await
+            .unwrap_err();
+        assert_eq!(handled.code(), tonic::Code::InvalidArgument, "{handled:?}");
+        assert!(
+            handled.message().contains("must name the Gateway"),
+            "{handled:?}"
+        );
+        let handled = client
+            .report_applied(report(MAX_REQUEST_BYTES))
+            .await
+            .unwrap_err();
+        assert_eq!(handled.code(), tonic::Code::InvalidArgument, "{handled:?}");
+        assert!(
+            handled.message().contains("fingerprint must be non-zero"),
+            "{handled:?}"
+        );
+        shutdown.cancel();
+    }
 
     #[tokio::test]
     async fn test_stream_config_watch() {

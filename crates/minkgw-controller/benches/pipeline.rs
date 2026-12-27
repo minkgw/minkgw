@@ -49,7 +49,7 @@ fn setup_gateway_with_hostname(
             }],
             generation: 1,
             allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
+            allowed_listener_selector: None,
 
             ..Default::default()
         },

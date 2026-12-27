@@ -37,6 +37,8 @@ minkgw has three trust domains with different threat exposure:
 
 **Dataplane (untrusted input).** The dataplane proxy handles external traffic from the internet. It is the primary attack surface. All request parsing, path matching, header inspection, and upstream routing happens here. The dataplane trusts only the compiled config it receives from the controller -- it does not access the Kubernetes API directly.
 
+**Stricter client certificate rules apply to new connections.** A TLS connection is checked in its handshake. After you tighten a Gateway's client certificate validation, for example by removing a CA or changing `AllowInsecureFallback` to `AllowValidOnly`, clients that are already connected are served until their connection closes. To cut them off at once, restart the Gateway's dataplane pods.
+
 **Cross-namespace isolation** relies on Gateway API ReferenceGrants. Routes in one namespace cannot reference Services or Secrets in another namespace unless a ReferenceGrant in the target namespace explicitly allows it.
 
 

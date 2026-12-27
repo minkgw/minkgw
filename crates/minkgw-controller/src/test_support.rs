@@ -13,9 +13,7 @@ use kube::runtime::reflector;
 use kube::runtime::watcher;
 use minkgw_types::CompiledConfig;
 use minkgw_types::ConfigRequest;
-use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
-    ConfigDistribution, ConfigDistributionServer,
-};
+use minkgw_types::proto::minkgw::config::v1::config_distribution_server::ConfigDistribution;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -545,8 +543,8 @@ pub(crate) async fn spawn_test_config_server(
     tokio::spawn(async move {
         let incoming =
             tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
-        tonic::transport::Server::builder()
-            .add_service(ConfigDistributionServer::new(server))
+        ConfigServer::transport()
+            .add_service(server.into_service())
             .serve_with_incoming_shutdown(incoming, shutdown.cancelled())
             .await
             .unwrap();

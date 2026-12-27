@@ -1,18 +1,20 @@
 //! Policy conflict resolution (GEP-713), used by BackendTLSPolicy.
 //!
 //! Oldest creation timestamp wins, with namespace/name tiebreaking.
-//! This module provides generic `resolve_conflicts` and `find_winner_key`
-//! functions that work with any DashMap of types implementing `PolicyState`.
+//! The generic `find_winner` works with any DashMap of types implementing
+//! `PolicyState`. It is asked whenever the answer is needed: nothing is stored
+//! that would depend on the order in which policies reconcile.
 
 use crate::reconcilers::ReconcileError;
 use crate::store::{ConfigStore, Event, NamespacedName, PolicyTargetKey};
 use dashmap::DashMap;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, ObjectMeta, Time};
 
-/// Run a policy's store update and publish [`Event::Policy`] if the stored
-/// state changed (including appearing or disappearing), so siblings on the
-/// same target re-evaluate their conflict status. An unchanged reconcile
-/// publishes nothing, which is what stops siblings re-triggering each other.
+/// Run a policy's store update and publish [`Event::Policy`] for each target it
+/// has or had if the stored state changed (including appearing or
+/// disappearing), so siblings on the same target re-evaluate their conflict
+/// status. An unchanged reconcile publishes nothing, which is what stops
+/// siblings re-triggering each other.
 pub fn reconcile_publishing<S, F>(
     store: &ConfigStore,
     policies: &DashMap<NamespacedName, S>,
@@ -31,19 +33,29 @@ where
     let before = policies.get(&key).map(|s| s.clone());
     let conditions = reconcile()?;
     let after = policies.get(&key).map(|s| s.clone());
-    if before != after
-        && let Some(target) = after
-            .as_ref()
-            .or(before.as_ref())
-            .map(|s| s.target().clone())
-    {
-        store.publish(Event::Policy { kind, key, target });
+    if before != after {
+        let had = before.iter().flat_map(|s| s.targets());
+        let has = after.as_ref().map_or(&[][..], |s| s.targets());
+        let dropped = had.filter(|t| !has.contains(t));
+        for t in has.iter().chain(dropped) {
+            #[cfg(all(test, not(coverage)))]
+            if crate::esr_model::mutations::policy_event_for_one_target_only()
+                && has.first().is_some_and(|first| first != t)
+            {
+                continue;
+            }
+            store.publish(Event::Policy {
+                kind,
+                key: key.clone(),
+                target: t.clone(),
+            });
+        }
     }
     Ok(conditions)
 }
 
 /// Remove a policy's state and TLS policy metrics, publishing [`Event::Policy`]
-/// for its target so siblings re-evaluate. Returns whether it was stored.
+/// for its targets so siblings re-evaluate. Returns whether it was stored.
 pub fn remove_policy<S: PolicyState>(
     store: &ConfigStore,
     kind: &'static str,
@@ -54,99 +66,44 @@ pub fn remove_policy<S: PolicyState>(
     let Some((_, gone)) = store.remove_and_notify(policies, key) else {
         return false;
     };
-    store.publish(Event::Policy {
-        kind,
-        key: key.clone(),
-        target: gone.target().clone(),
-    });
+    for t in gone.targets() {
+        store.publish(Event::Policy {
+            kind,
+            key: key.clone(),
+            target: t.clone(),
+        });
+    }
     true
 }
 
 /// Trait implemented by all policy state structs in the ConfigStore.
 ///
-/// Provides the common fields needed for conflict resolution:
-/// target key, creation timestamp, and accepted flag.
+/// Provides the common fields needed for conflict resolution: the targets and
+/// the creation timestamp.
 pub trait PolicyState: Clone {
-    fn target(&self) -> &PolicyTargetKey;
+    fn targets(&self) -> &[PolicyTargetKey];
     fn creation_timestamp(&self) -> &Option<Time>;
-    fn accepted(&self) -> bool;
-    fn set_accepted(&mut self, v: bool);
 }
 
-/// Evaluate all policies in the given DashMap that target the same resource
-/// and set accepted flags. Oldest creation timestamp wins; ties broken
-/// alphabetically by namespace/name.
-pub fn resolve_conflicts<S: PolicyState>(
-    current_key: &NamespacedName,
+/// The policy that has `target`: of all that name it, the one with the oldest
+/// creation timestamp, ties broken alphabetically by namespace/name. Whether a
+/// policy is valid makes no difference, so an invalid one keeps its targets.
+pub fn find_winner<S: PolicyState>(
     target: &PolicyTargetKey,
-    policies: &DashMap<NamespacedName, S>,
-) {
-    // Collect all policies targeting the same resource
-    let mut contenders: Vec<(NamespacedName, Option<Time>)> = Vec::new();
-
-    for entry in policies.iter() {
-        let t = entry.value().target();
-        if t.group == target.group
-            && t.kind == target.kind
-            && t.namespace == target.namespace
-            && t.name == target.name
-            && t.section_name == target.section_name
-        {
-            contenders.push((
-                entry.key().clone(),
-                entry.value().creation_timestamp().clone(),
-            ));
-        }
-    }
-
-    if contenders.len() <= 1 {
-        // No conflict -- ensure the single policy is accepted
-        if let Some(mut entry) = policies.get_mut(current_key) {
-            entry.set_accepted(true);
-        }
-        return;
-    }
-
-    // Find the winner (oldest timestamp, tiebreak by key)
-    let mut winner_key = contenders[0].0.clone();
-    let mut winner_ts = contenders[0].1.clone();
-
-    for (key, ts) in &contenders[1..] {
-        if !is_policy_winner(&winner_ts, &winner_key, ts, key) {
-            winner_key = key.clone();
-            winner_ts = ts.clone();
-        }
-    }
-
-    // Update accepted flags
-    for (key, _) in &contenders {
-        if let Some(mut entry) = policies.get_mut(key) {
-            entry.set_accepted(*key == winner_key);
-        }
-    }
-}
-
-/// Find the winning (accepted) policy key for a given target, excluding
-/// the specified key. Used to build conflict messages.
-pub fn find_winner_key<S: PolicyState>(
-    target: &PolicyTargetKey,
-    exclude: &NamespacedName,
     policies: &DashMap<NamespacedName, S>,
 ) -> Option<NamespacedName> {
-    for entry in policies.iter() {
-        let t = entry.value().target();
-        if t.group == target.group
-            && t.kind == target.kind
-            && t.namespace == target.namespace
-            && t.name == target.name
-            && t.section_name == target.section_name
-            && entry.value().accepted()
-            && entry.key() != exclude
-        {
-            return Some(entry.key().clone());
-        }
-    }
-    None
+    policies
+        .iter()
+        .filter(|entry| entry.targets().contains(target))
+        .map(|entry| (entry.key().clone(), entry.creation_timestamp().clone()))
+        .reduce(|best, next| {
+            if is_policy_winner(&best.1, &best.0, &next.1, &next.0) {
+                best
+            } else {
+                next
+            }
+        })
+        .map(|(key, _)| key)
 }
 
 /// Determines if the existing policy wins over a new policy targeting the same resource.

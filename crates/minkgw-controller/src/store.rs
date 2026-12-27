@@ -230,13 +230,19 @@ impl RouteKind {
         if group.is_some_and(|g| g != "gateway.networking.k8s.io") {
             return None;
         }
-        match entry.kind.as_str() {
-            "HTTPRoute" => Some(Self::Http),
-            "GRPCRoute" => Some(Self::Grpc),
-            "TLSRoute" => Some(Self::Tls),
-            "TCPRoute" => Some(Self::Tcp),
-            "UDPRoute" => Some(Self::Udp),
-            _ => None,
+        [Self::Http, Self::Grpc, Self::Tls, Self::Tcp, Self::Udp]
+            .into_iter()
+            .find(|kind| kind.kind() == entry.kind)
+    }
+
+    /// The kind as ReferenceGrants and `allowedRoutes.kinds` name it.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Http => "HTTPRoute",
+            Self::Grpc => "GRPCRoute",
+            Self::Tls => "TLSRoute",
+            Self::Tcp => "TCPRoute",
+            Self::Udp => "UDPRoute",
         }
     }
 
@@ -3000,11 +3006,10 @@ pub struct GatewayState {
     pub generation: i64,
     /// ListenerSet attachment policy. None = ListenerSets not allowed (default per spec).
     pub allowed_listener_namespaces_from: Option<String>,
-    /// `matchLabels` from the Gateway's allowedListeners selector (only used
-    /// when `allowed_listener_namespaces_from == Some("Selector")`). Each
-    /// entry is (label_key, label_value). All must match on the ListenerSet's
-    /// namespace for acceptance.
-    pub allowed_listener_match_labels: Vec<(String, String)>,
+    /// The Gateway's allowedListeners namespace selector (only used when
+    /// `allowed_listener_namespaces_from == Some("Selector")`).
+    pub allowed_listener_selector:
+        Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
     /// `spec.tls`. Kept with the listeners so that no reader sees them without
     /// the client validation that goes with them.
     pub tls: GatewayTlsState,
@@ -3438,10 +3443,9 @@ pub struct L4RouteState {
     pub resolved_refs_reason: Option<String>,
 }
 
+/// A core Service, or one of its ports by name, that a policy targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyTargetKey {
-    pub group: String,
-    pub kind: String,
     pub namespace: String,
     pub name: String,
     pub section_name: Option<String>,
@@ -3449,13 +3453,18 @@ pub struct PolicyTargetKey {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendTLSPolicyState {
-    pub target: PolicyTargetKey,
+    /// All `targetRefs` that are core Services. Which policy a target has is
+    /// not stored: it follows from the policies there are
+    /// (`policy_common::find_winner`).
+    pub targets: Vec<PolicyTargetKey>,
+    /// Whether the policy has a usable CA. If not, `ca_cert_pem` is empty, and
+    /// the targets the policy has fail closed.
+    pub refs_resolved: bool,
     pub ca_cert_pem: String,
     pub hostname: String,
     pub subject_alt_names: Vec<SubjectAltNameState>,
     pub generation: i64,
     pub creation_timestamp: Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::Time>,
-    pub accepted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3469,26 +3478,14 @@ pub struct SubjectAltNameState {
 use crate::reconcilers::policy_common::PolicyState;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
-macro_rules! impl_policy_state {
-    ($ty:ty) => {
-        impl PolicyState for $ty {
-            fn target(&self) -> &PolicyTargetKey {
-                &self.target
-            }
-            fn creation_timestamp(&self) -> &Option<Time> {
-                &self.creation_timestamp
-            }
-            fn accepted(&self) -> bool {
-                self.accepted
-            }
-            fn set_accepted(&mut self, v: bool) {
-                self.accepted = v;
-            }
-        }
-    };
+impl PolicyState for BackendTLSPolicyState {
+    fn targets(&self) -> &[PolicyTargetKey] {
+        &self.targets
+    }
+    fn creation_timestamp(&self) -> &Option<Time> {
+        &self.creation_timestamp
+    }
 }
-
-impl_policy_state!(BackendTLSPolicyState);
 
 /// Whether a TLS pair can be served, or why not.
 pub type TlsVerdict = Result<(), String>;
@@ -4090,7 +4087,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );

@@ -291,14 +291,104 @@ pub(crate) fn backend_service_object() -> Value {
 }
 
 pub(crate) fn reference_grant_object() -> Value {
+    reference_grant_for("HTTPRoute")
+}
+
+/// A grant in `backend-ns` that lets routes of `route_kind` in `apps` use its
+/// Service `backend`.
+pub(crate) fn reference_grant_for(route_kind: &str) -> Value {
     json!({
         "apiVersion": "gateway.networking.k8s.io/v1beta1", "kind": "ReferenceGrant",
         "metadata": {"name": "allow", "namespace": "backend-ns", "generation": 1},
         "spec": {
-            "from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "apps"}],
+            "from": [{"group": "gateway.networking.k8s.io", "kind": route_kind, "namespace": "apps"}],
             "to": [{"group": "", "kind": "Service", "name": "backend"}]
         }
     })
+}
+
+/// Edit label: the `open` listener admits only the Gateway's own namespace.
+pub(crate) const CLOSE_LISTENER: &str = "close-listener";
+/// Edit label: the `open` listener admits every namespace again.
+pub(crate) const OPEN_LISTENER: &str = "open-listener";
+
+/// The route kinds that [`World::l4_admission`] is built for.
+#[derive(Clone, Copy)]
+pub(crate) enum L4Kind {
+    Tcp,
+    Udp,
+    Tls,
+}
+
+impl L4Kind {
+    pub(crate) fn controller(self) -> Kind {
+        match self {
+            Self::Tcp => Kind::TcpRoute,
+            Self::Udp => Kind::UdpRoute,
+            Self::Tls => Kind::TlsRoute,
+        }
+    }
+
+    fn protocol(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Tls => "TLS",
+        }
+    }
+
+    /// The route `apps/r` of this kind.
+    pub(crate) fn route_key(self) -> ObjKey {
+        (
+            self.controller().resource().into(),
+            "apps".into(),
+            "r".into(),
+        )
+    }
+
+    /// The route names Gateway `infra/gw` without a section, so every listener
+    /// that admits it serves it, and a backend in `backend-ns`.
+    pub(crate) fn route_object(self) -> Value {
+        let mut route = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": self.controller().kind_name(),
+            "metadata": {"name": "r", "namespace": "apps", "generation": 1},
+            "spec": {
+                "parentRefs": [{"name": "gw", "namespace": "infra"}],
+                "rules": [{"backendRefs": [{"name": "backend", "namespace": "backend-ns", "port": 80}]}]
+            }
+        });
+        if matches!(self, Self::Tls) {
+            route["spec"]["hostnames"] = json!(["app.example.com"]);
+        }
+        route
+    }
+
+    /// Gateway `infra/gw` with listener `open`, which admits routes from
+    /// `open_from`, and listener `own` for the Gateway's namespace only.
+    pub(crate) fn gateway_object(self, open_from: &str) -> Value {
+        json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+            "metadata": {"name": "gw", "namespace": "infra", "generation": 1},
+            "spec": {"gatewayClassName": "minkgw", "listeners": self.listeners(open_from)}
+        })
+    }
+
+    fn listeners(self, open_from: &str) -> Value {
+        let listener = |name: &str, port: u16, from: &str| {
+            let mut listener = json!({
+                "name": name, "port": port, "protocol": self.protocol(),
+                "allowedRoutes": {"namespaces": {"from": from}}
+            });
+            if matches!(self, Self::Tls) {
+                listener["tls"] = json!({"mode": "Passthrough"});
+            }
+            listener
+        };
+        json!([
+            listener("open", 9000, open_from),
+            listener("own", 9001, "Same")
+        ])
+    }
 }
 
 impl World {
@@ -411,6 +501,56 @@ impl World {
         }
     }
 
+    /// A Gateway that admits ListenerSets by a namespace selector with
+    /// `matchLabels` (`team: alpha`) and `matchExpressions` (`env` is not
+    /// `dev`), and a ListenerSet in `apps`, whose labels change.
+    pub(crate) fn listener_set_selector() -> Self {
+        let labels =
+            |team: &str, env: &str| json!({"metadata": {"labels": {"team": team, "env": env}}});
+        Self {
+            kinds: vec![Kind::Gateway, Kind::ListenerSet, Kind::Namespace],
+            templates: BTreeMap::from([
+                (gw_key(), selecting_gateway_object()),
+                (apps_ls_key(), in_namespace(listener_set_object(), "apps")),
+                (apps_ns_key(), env_namespace_object("prod")),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_ENV_DEV)),
+                    labels("alpha", "dev"),
+                ),
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_ENV_PROD)),
+                    labels("alpha", "prod"),
+                ),
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_LABEL_BETA)),
+                    labels("beta", "prod"),
+                ),
+                (
+                    (gw_key(), Arc::from(EDIT_GW_EXCLUDE_PROD)),
+                    json!({"spec": {"allowedListeners": allowed_listeners_except("prod")}}),
+                ),
+                (
+                    (gw_key(), Arc::from(EDIT_GW_EMPTY_SELECTOR)),
+                    json!({"spec": {"allowedListeners": {"namespaces": {"selector": {
+                        "matchLabels": {"team": null},
+                        "matchExpressions": []
+                    }}}}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_DEV),
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_PROD),
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR),
+                UserAction::delete(apps_ns_key()),
+                UserAction::create(apps_ns_key()),
+            ],
+        }
+    }
+
     /// Cross-namespace ReferenceGrant world: Gateway + HTTPRoute in `apps`
     /// targeting a Service in `backend-ns` authorized by a ReferenceGrant in
     /// `backend-ns`.
@@ -441,6 +581,42 @@ impl World {
                 UserAction::delete(ref_grant_key()),
                 UserAction::create(backend_svc_key()),
                 UserAction::delete(backend_svc_key()),
+            ],
+        }
+    }
+
+    /// A Gateway with one listener open to every namespace and one for its own
+    /// namespace only, a route of `kind` from another namespace that names the
+    /// Gateway without a section, and the route's backend in a third namespace
+    /// under a ReferenceGrant. The grant comes and goes, and the open listener
+    /// stops and starts admitting other namespaces.
+    pub(crate) fn l4_admission(kind: L4Kind) -> Self {
+        let listeners = |from: &str| json!({"spec": {"listeners": kind.listeners(from)}});
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                kind.controller(),
+                Kind::ReferenceGrant,
+                Kind::Service,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), kind.gateway_object("All")),
+                (kind.route_key(), kind.route_object()),
+                (backend_svc_key(), backend_service_object()),
+                (
+                    ref_grant_key(),
+                    reference_grant_for(kind.controller().kind_name()),
+                ),
+            ]),
+            edits: BTreeMap::from([
+                ((gw_key(), Arc::from(CLOSE_LISTENER)), listeners("Same")),
+                ((gw_key(), Arc::from(OPEN_LISTENER)), listeners("All")),
+            ]),
+            actions: vec![
+                UserAction::create(ref_grant_key()),
+                UserAction::delete(ref_grant_key()),
+                UserAction::edit(gw_key(), CLOSE_LISTENER),
+                UserAction::edit(gw_key(), OPEN_LISTENER),
             ],
         }
     }
@@ -579,6 +755,96 @@ impl World {
                 UserAction::create(btls_key()),
                 UserAction::delete(btls_key()),
                 UserAction::edit(btls_key(), EDIT_BTLS_HOSTNAME),
+            ],
+        }
+    }
+
+    /// One BackendTLSPolicy (`btls`) with two target Services, both used by one
+    /// HTTPRoute, and the policy `rival` for the second Service alone. Names
+    /// decide between the two policies, which are equally old. `btls` loses
+    /// and regains its second target, and `rival` its CA. A further policy,
+    /// first by name and without a CA, has targets in another API group that
+    /// are named like the Services, so it must not count.
+    pub(crate) fn backend_tls_policy_targets(rival: &str) -> Self {
+        let mut route = http_route_object(
+            json!([{"name": "gw", "namespace": "infra", "sectionName": "http"}]),
+            json!(["app.example.com"]),
+            None,
+        );
+        route["spec"]["rules"][0]["backendRefs"] = json!([
+            {"name": "backend", "port": 80},
+            {"name": SECOND_BACKEND, "port": 80}
+        ]);
+        let mut second = service_object();
+        second["metadata"]["name"] = json!(SECOND_BACKEND);
+        let targets = |names: &[&str]| {
+            let targets = names
+                .iter()
+                .map(|name| json!({"group": "", "kind": "Service", "name": name}));
+            json!({"spec": {"targetRefs": targets.collect::<Vec<_>>()}})
+        };
+        let both = targets(&["backend", SECOND_BACKEND]);
+        let mut policy = backend_tls_policy_object();
+        policy["spec"]["targetRefs"] = both["spec"]["targetRefs"].clone();
+        let mut rival_policy = backend_tls_policy_object();
+        rival_policy["metadata"]["name"] = json!(rival);
+        rival_policy["spec"]["targetRefs"] =
+            targets(&[SECOND_BACKEND])["spec"]["targetRefs"].clone();
+        rival_policy["spec"]["validation"] = json!({
+            "hostname": "rival.example.com",
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "rival-ca"}]
+        });
+        let mut foreign_policy = backend_tls_policy_object();
+        foreign_policy["metadata"]["name"] = json!("a-another-group");
+        let foreign_targets = ["backend", SECOND_BACKEND]
+            .map(|name| json!({"group": "example.org", "kind": "Service", "name": name}));
+        foreign_policy["spec"] = json!({
+            "targetRefs": foreign_targets,
+            "validation": {
+                "hostname": "another-group.example.com",
+                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "absent-ca"}]
+            }
+        });
+        let mut rival_ca = ca_config_map_object(true);
+        rival_ca["metadata"]["name"] = json!("rival-ca");
+        Self {
+            kinds: vec![
+                Kind::Gateway,
+                Kind::HttpRoute,
+                Kind::Service,
+                Kind::BackendTLSPolicy,
+                Kind::ConfigMap,
+            ],
+            templates: BTreeMap::from([
+                (gw_key(), http_gateway_object("gw", "*.example.com", false)),
+                (http_route_key(), route),
+                (svc_key(), service_object()),
+                (
+                    ("services".into(), "apps".into(), SECOND_BACKEND.into()),
+                    second,
+                ),
+                (btls_key(), policy),
+                (rival_btls_key(rival), rival_policy),
+                (rival_btls_key("a-another-group"), foreign_policy),
+                (ca_cm_key(), ca_config_map_object(true)),
+                (rival_ca_key(), rival_ca),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (btls_key(), Arc::from(EDIT_BTLS_ONE_TARGET)),
+                    targets(&["backend"]),
+                ),
+                ((btls_key(), Arc::from(EDIT_BTLS_BOTH_TARGETS)), both),
+            ]),
+            actions: vec![
+                UserAction::edit(btls_key(), EDIT_BTLS_ONE_TARGET),
+                UserAction::edit(btls_key(), EDIT_BTLS_BOTH_TARGETS),
+                UserAction::delete(btls_key()),
+                UserAction::create(btls_key()),
+                UserAction::delete(rival_btls_key(rival)),
+                UserAction::create(rival_btls_key(rival)),
+                UserAction::delete(rival_ca_key()),
+                UserAction::create(rival_ca_key()),
             ],
         }
     }
@@ -894,6 +1160,20 @@ pub(crate) fn backend_tls_policy_object() -> Value {
     })
 }
 
+/// The second Service of [`World::backend_tls_policy_targets`].
+pub(crate) const SECOND_BACKEND: &str = "backend-2";
+/// Edit labels: the `targetRefs` of policy `btls`.
+pub(crate) const EDIT_BTLS_ONE_TARGET: &str = "btls-one-target";
+pub(crate) const EDIT_BTLS_BOTH_TARGETS: &str = "btls-both-targets";
+
+pub(crate) fn rival_btls_key(name: &str) -> ObjKey {
+    ("backendtlspolicies".into(), "apps".into(), name.into())
+}
+
+pub(crate) fn rival_ca_key() -> ObjKey {
+    ("configmaps".into(), "apps".into(), "rival-ca".into())
+}
+
 pub(crate) fn selector_gateway_object() -> Value {
     json!({
         "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
@@ -921,6 +1201,40 @@ pub(crate) fn namespace_object(team: &str) -> Value {
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": "apps", "labels": {"team": team}}
     })
+}
+
+/// Edit labels: the `env` label of Namespace `apps`.
+pub(crate) const EDIT_NS_ENV_DEV: &str = "ns-env-dev";
+pub(crate) const EDIT_NS_ENV_PROD: &str = "ns-env-prod";
+/// Edit label: the Gateway's selector excludes `prod` instead of `dev`.
+pub(crate) const EDIT_GW_EXCLUDE_PROD: &str = "gw-exclude-prod";
+/// Edit label: the Gateway's selector asks for nothing, which admits nobody.
+pub(crate) const EDIT_GW_EMPTY_SELECTOR: &str = "gw-empty-selector";
+
+pub(crate) fn apps_ls_key() -> ObjKey {
+    ("listenersets".into(), "apps".into(), "ls".into())
+}
+
+fn allowed_listeners_except(env: &str) -> Value {
+    json!({"namespaces": {
+        "from": "Selector",
+        "selector": {
+            "matchLabels": {"team": "alpha"},
+            "matchExpressions": [{"key": "env", "operator": "NotIn", "values": [env]}]
+        }
+    }})
+}
+
+pub(crate) fn selecting_gateway_object() -> Value {
+    let mut gateway = http_gateway_object("gw", "*.example.com", false);
+    gateway["spec"]["allowedListeners"] = allowed_listeners_except("dev");
+    gateway
+}
+
+pub(crate) fn env_namespace_object(env: &str) -> Value {
+    let mut namespace = namespace_object("alpha");
+    namespace["metadata"]["labels"]["env"] = json!(env);
+    namespace
 }
 
 pub(crate) fn policy_gateway_class_object(lkg_ns: &str) -> Value {

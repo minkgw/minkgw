@@ -38,7 +38,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::clock;
 use crate::metrics::ProxyMetrics;
-use crate::plan::{HeaderSink, Reply};
+use crate::plan::{HeaderSink, Reply, is_proxy_owned_header};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, ProxySnapshot, RequestHeaders,
 };
@@ -763,31 +763,14 @@ fn translate_check_response(resp: CheckResponse, phase: AuthPhase) -> (&'static 
     }
 }
 
-/// Headers an authorization server may not set or remove. They frame the
-/// HTTP message or control the connection, which only the proxy may decide:
-/// honouring them let a reply truncate a forwarded body, stall a request, or
-/// switch a backend connection to a protocol the client never asked for.
-const AUTH_FORBIDDEN_HEADERS: [&str; 10] = [
-    "content-length",
-    "transfer-encoding",
-    "te",
-    "connection",
-    "keep-alive",
-    "upgrade",
-    "proxy-connection",
-    "trailer",
-    "http2-settings",
-    "expect",
-];
-
 /// Parses a header name from an authorization server's reply, refusing the
-/// ones in [`AUTH_FORBIDDEN_HEADERS`].
+/// ones that only the proxy sets ([`is_proxy_owned_header`]).
 fn parse_header_name(raw: &str) -> Option<HeaderName> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
-    if AUTH_FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+    if is_proxy_owned_header(&lower) {
         warn!(
             "ignoring ExternalAuth header {lower:?}: message framing and connection headers belong to the proxy"
         );
@@ -901,7 +884,7 @@ fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
 
 /// Whether `status` can be sent as a denial. 1xx are interim responses, and
 /// 101 and 426 must carry `Upgrade` (RFC 9110 §15.2.2, §15.5.22), which an
-/// authorization server may not set ([`AUTH_FORBIDDEN_HEADERS`]).
+/// authorization server may not set ([`is_proxy_owned_header`]).
 fn is_usable_denial_status(status: u16) -> bool {
     (200..=599).contains(&status) && status != 426
 }

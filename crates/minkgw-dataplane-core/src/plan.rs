@@ -28,9 +28,51 @@ use crate::router::{
 };
 use crate::types::BackendProtocol;
 
+/// The name that listeners and routes are matched by, from a request's `Host`
+/// or authority: without a port, in lower case and without a trailing dot, so
+/// that no spelling of a host misses its route and gets a less specific one.
+/// An empty one is a request without a host.
+///
+/// None unless `authority` is a DNS name or IP address with an optional port
+/// (RFC 9110 §7.2). That is less than a URI authority or a `reg-name` may be:
+/// a backend could read user information, a percent-encoded name or an empty
+/// label as another host than routing and auth did.
+pub fn routing_host(authority: &str) -> Option<String> {
+    if authority.is_empty() {
+        return Some(String::new());
+    }
+    let (host, port) = if let Some(literal) = authority.strip_prefix('[') {
+        let (address, port) = literal.split_once(']')?;
+        let address: std::net::Ipv6Addr = address.parse().ok()?;
+        (format!("[{address}]"), port)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        let (name, port) = authority.split_at(end);
+        let name = name.strip_suffix('.').unwrap_or(name);
+        let is_label = |label: &str| {
+            let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+            !label.is_empty() && label.bytes().all(allowed)
+        };
+        if !name.split('.').all(is_label) {
+            return None;
+        }
+        (name.to_ascii_lowercase(), port)
+    };
+    is_port_suffix(port).then_some(host)
+}
+
+/// Whether `suffix` is nothing or `:port`. RFC 3986 lets the port be empty.
+fn is_port_suffix(suffix: &str) -> bool {
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            port.is_empty()
+                || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+        })
+}
+
 /// What the stack knows about a request before routing.
 pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
-    /// Request host without a port (from `Host`, else the URI authority).
+    /// The request's [`routing_host`] (from `Host`, else the URI authority).
     pub host: &'a str,
     pub path: &'a str,
     /// Path plus query as it appeared on the request line.
@@ -149,6 +191,31 @@ pub struct HeaderMutations {
     pub set: Arc<Vec<(HeaderName, HeaderValue)>>,
     pub remove: Arc<Vec<HeaderName>>,
     pub then: Option<HeaderMutationSet>,
+}
+
+/// Headers that frame an HTTP message or control its connection. Only the
+/// proxy decides them, so neither an authorization server's reply nor a
+/// route's header modifiers may set or remove them: honouring them let a
+/// message carry a length other than its body's, stalled a request, or
+/// switched a backend connection to a protocol the client never asked for.
+const PROXY_OWNED_HEADERS: [&str; 10] = [
+    "content-length",
+    "transfer-encoding",
+    "te",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "proxy-connection",
+    "trailer",
+    "http2-settings",
+    "expect",
+];
+
+/// Whether `name` is one of the headers that only the proxy sets.
+pub fn is_proxy_owned_header(name: &str) -> bool {
+    PROXY_OWNED_HEADERS
+        .iter()
+        .any(|owned| name.eq_ignore_ascii_case(owned))
 }
 
 /// The header operations a stack's request/response object must offer so
@@ -3308,6 +3375,183 @@ mod tests {
                 panic!("expected grpc-v2, got {}", r.status)
             }
         }
+    }
+
+    #[test]
+    fn routing_host_is_one_name_for_every_spelling_of_a_host() {
+        for spelling in [
+            "app.example.com",
+            "APP.example.com",
+            "App.Example.Com:8080",
+            "app.example.com.",
+            "app.example.com.:80",
+            "app.example.com:",
+        ] {
+            assert_eq!(
+                routing_host(spelling).as_deref(),
+                Some("app.example.com"),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            routing_host("[2001:DB8::1]:80").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(routing_host("10.0.0.1:80").as_deref(), Some("10.0.0.1"));
+        assert_eq!(routing_host("my_app").as_deref(), Some("my_app"));
+        assert_eq!(routing_host("").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn routing_host_refuses_what_a_host_field_may_not_hold() {
+        for invalid in [
+            // More than a host and a port.
+            "app.example.com/",
+            "a, b",
+            "app example.com",
+            "user@app.example.com",
+            "app.example.com:x@other.example.com",
+            "app.example.com:80@other.example.com",
+            // Not a port.
+            "app.example.com:abc",
+            "app.example.com:+80",
+            "app.example.com:80:80",
+            "app.example.com:65536",
+            // Not a name.
+            ".",
+            ":80",
+            ".:80",
+            "app.example.com..",
+            "app..example.com",
+            ".example.com",
+            "%61pp.example.com",
+            "*.example.com",
+            // Not an IP literal.
+            "[::1",
+            "[::1]x",
+            "[::1]80",
+            "[::1]:x",
+            "[]",
+            "[@]",
+            "[app.example.com]",
+            "[10.0.0.1]",
+            "a[b]",
+            "2001:db8::1",
+        ] {
+            assert_eq!(routing_host(invalid), None, "{invalid}");
+        }
+    }
+
+    /// A listener claims its hostname whether or not it has a route: requests
+    /// for it must not reach the routes of a less specific listener on the port
+    /// (GatewayHTTPListenerIsolation).
+    #[tokio::test]
+    async fn a_listener_without_routes_keeps_its_hostname_from_less_specific_listeners() {
+        use crate::config_receiver::{ProxyState, apply_config};
+        use minkgw_types::{
+            BackendEndpoint, BackendGroup, CompiledConfig, Listener, PathRule, RouteConfig,
+        };
+
+        let listener = |name: &str, hostname: &str, protocol: &str, port: u32| Listener {
+            name: name.into(),
+            hostname: hostname.into(),
+            protocol: protocol.into(),
+            port,
+            ..Default::default()
+        };
+        // A route of the wildcard listener, for a hostname that the route and
+        // that listener have in common.
+        let route = |host: &str, port: u32| RouteConfig {
+            host: host.into(),
+            route_hostname: host.into(),
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: "Prefix".into(),
+            }],
+            service_namespace: "tenant".into(),
+            service_name: "tenant-svc".into(),
+            port: 8080,
+            protocol: "HTTP".into(),
+            listener_name: "wildcard".into(),
+            listener_port: port,
+            listener_hostname: "*.example.com".into(),
+            ..Default::default()
+        };
+        let config = CompiledConfig {
+            listeners: vec![
+                listener("owner", "app.example.com", "HTTP", 80),
+                listener("wildcard", "*.example.com", "HTTP", 80),
+                listener("owner", "app.example.com", "HTTPS", 443),
+                listener("wildcard", "*.example.com", "HTTPS", 443),
+            ],
+            routes: vec![
+                route("app.example.com", 80),
+                route("*.example.com", 80),
+                route("app.example.com", 443),
+                route("*.example.com", 443),
+            ],
+            backends: vec![BackendGroup {
+                service_namespace: "tenant".into(),
+                service_name: "tenant-svc".into(),
+                port: 8080,
+                endpoints: vec![BackendEndpoint {
+                    address: "10.0.0.1".into(),
+                    port: 8080,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = ProxyState {
+            snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(ProxySnapshot::default())),
+            lbs: Arc::new(arc_swap::ArcSwap::from_pointee(HashMap::new())),
+            frontend_tls: Arc::new(crate::tls::PortServerConfigs::with_bootstrap_cert().unwrap()),
+            l4_config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::l4_proxy::L4Config::default(),
+            )),
+        };
+        apply_config(config, &state).unwrap();
+        let snap = state.snapshot.load();
+        let headers = HeaderMap::new();
+
+        // `Ok(service)` for a forwarded request, `Err(status)` for a reply.
+        let outcome = async |host: &'static str, port: u16, sni: Option<&'static str>| {
+            let facts = RequestFacts {
+                host,
+                path: "/",
+                path_and_query: "/",
+                query: None,
+                method: "GET",
+                headers: &headers,
+                local_port: port,
+                socket_is_tls: port == 443,
+                sni,
+                peer_ip: None,
+            };
+            match plan_request(&snap, facts, metrics()).await {
+                Plan::Forward(forward) => Ok(forward.service_name.to_string()),
+                Plan::Respond(reply) | Plan::PostAuthRespond { reply, .. } => Err(reply.status),
+            }
+        };
+        let tenant = Ok("tenant-svc".to_string());
+
+        // The wildcard listener serves the other names of its domain.
+        assert_eq!(outcome("other.example.com", 80, None).await, tenant);
+        assert_eq!(
+            outcome("other.example.com", 443, Some("other.example.com")).await,
+            tenant
+        );
+        // The owner's hostname stays with its listener, which has no route.
+        assert_eq!(outcome("app.example.com", 80, None).await, Err(404));
+        assert_eq!(
+            outcome("app.example.com", 443, Some("app.example.com")).await,
+            Err(404)
+        );
+        // A handshake for the wildcard listener does not open the owner's hostname.
+        assert_eq!(
+            outcome("app.example.com", 443, Some("other.example.com")).await,
+            Err(421)
+        );
     }
 
     #[tokio::test]
