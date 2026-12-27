@@ -177,28 +177,36 @@ impl<'a> Installs<'a> {
         let last = self.seen.get(&rival.namespace);
         let changed = last.is_some_and(|last| last.renewed != rival.renewed);
         if changed || last.is_none() {
-            let idle = if changed {
-                Duration::ZERO
+            let wait = if changed {
+                ABSENCE_GRACE
             } else {
-                self.idle_time(rival)
+                self.first_wait(rival)
             };
             let seen = Seen {
                 renewed: rival.renewed,
-                active_until: self.elector.clock.now() + ABSENCE_GRACE.saturating_sub(idle),
+                active_until: self.elector.clock.now() + wait,
             };
             self.seen.insert(rival.namespace.clone(), seen);
         }
         changed
     }
 
-    /// How long ago the rival renewed its Lease, if its clock is right.
-    fn idle_time(&self, rival: &Rival) -> Duration {
+    /// How long a rival counts as active that was not seen before: until the
+    /// grace period after its last renewal, if its clock is right. Its clock can
+    /// also be slow, so the holder of a Lease always gets the time to renew it.
+    fn first_wait(&self, rival: &Rival) -> Duration {
         let now = self.elector.now_micro_time().0;
-        rival.renewed.map_or(Duration::MAX, |renewed| {
+        let idle = rival.renewed.map_or(Duration::MAX, |renewed| {
             now.duration_since(renewed)
                 .try_into()
                 .unwrap_or(Duration::ZERO)
-        })
+        });
+        let least = if rival.held {
+            POLL_INTERVAL
+        } else {
+            Duration::ZERO
+        };
+        ABSENCE_GRACE.saturating_sub(idle).max(least)
     }
 
     fn recently_active(&mut self, rival: &Rival) -> bool {
@@ -601,6 +609,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_install_waits_for_a_leader_whose_clock_is_slow() {
+        let world = World::new(&["a", "b"]);
+        let slow = World {
+            origin: world.origin - Duration::from_secs(90),
+            ..world.clone()
+        };
+        let a = Pod::start(&slow, "a", "a-0");
+        seconds(5).await;
+        assert!(a.leads());
+        let b = Pod::start(&world, "b", "b-0");
+        seconds(120).await;
+        assert!(a.leads() && !b.led());
+
+        a.stop().await;
+        seconds(75).await;
+        assert!(b.leads());
+        b.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_active_installs_with_the_same_name_count() {
         let world = World::new(&["own", "other"]);
         assert_eq!(world.active().await, None, "no Lease");
@@ -609,7 +637,7 @@ mod tests {
             (Some(CONTROLLER_NAME), "pod", 0, true),
             (Some(CONTROLLER_NAME), "", 5, true),
             (Some(CONTROLLER_NAME), "", 61, false),
-            (Some(CONTROLLER_NAME), "pod", 61, false),
+            (Some(CONTROLLER_NAME), "pod", 61, true),
             (Some("example.com/second-install"), "pod", 0, false),
         ] {
             world.put_lease("other", name, holder, age);
@@ -636,15 +664,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_running_leader_counts_although_the_clocks_disagree() {
-        let world = World::new(&["own", "other"]);
-        let elector = world.elector("own", "own-0");
-        let mut installs = Installs::new(&elector, CONTROLLER_NAME);
-        world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
-        assert_eq!(installs.active().await, None);
-        seconds(10).await;
-        world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
-        assert_eq!(installs.active().await.as_deref(), Some("other"));
+    async fn a_holder_with_an_old_renewal_gets_one_poll_to_renew() {
+        for renews in [true, false] {
+            let world = World::new(&["own", "other"]);
+            let elector = world.elector("own", "own-0");
+            let mut installs = Installs::new(&elector, CONTROLLER_NAME);
+            world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
+            assert_eq!(installs.active().await.as_deref(), Some("other"));
+            seconds(POLL_INTERVAL.as_secs()).await;
+            if renews {
+                world.put_lease("other", Some(CONTROLLER_NAME), "pod", 3600);
+            }
+            assert_eq!(installs.active().await.is_some(), renews);
+        }
     }
 
     #[tokio::test(start_paused = true)]
