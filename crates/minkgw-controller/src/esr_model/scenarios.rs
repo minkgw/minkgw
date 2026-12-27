@@ -532,6 +532,7 @@ fn observable_detects_mutations_to_every_component() {
                             port: 8080,
                         }],
                     )]),
+                    port_names: Default::default(),
                 },
             )]),
         );
@@ -546,6 +547,12 @@ fn observable_detects_mutations_to_every_component() {
         s.store
             .service_published_ports
             .insert(("apps".into(), "backend".into()), BTreeSet::from([8080]));
+    });
+    assert_mutated("store.service_named_endpoints", &|s| {
+        s.store.service_named_endpoints.insert(
+            ("apps".into(), "backend".into()),
+            BTreeMap::from([("http".into(), Vec::new())]),
+        );
     });
     assert_mutated("store.endpointslice_service", &|s| {
         s.store.endpointslice_service.insert(
@@ -1745,15 +1752,18 @@ fn step_prune_evicts_stale_endpoint_slice_from_store() {
         "apps",
         "orphan-eps",
         "backend",
-        None,
         vec![],
-        BTreeMap::from([(
-            8080u16,
-            vec![BackendEndpoint {
-                address: "10.0.0.99".into(),
-                port: 8080,
-            }],
-        )]),
+        crate::store::SliceEndpoints {
+            owner_service_uid: None,
+            ports: BTreeMap::from([(
+                8080u16,
+                vec![BackendEndpoint {
+                    address: "10.0.0.99".into(),
+                    port: 8080,
+                }],
+            )]),
+            port_names: Default::default(),
+        },
     );
     assert!(sim.store.endpointslice_service.contains_key(&orphan_slice));
     assert!(sim.store.service_slice_endpoints.contains_key(&orphan_svc));
@@ -3967,6 +3977,126 @@ fn mutation_policy_event_for_one_target_only_fails() {
     assert!(
         matches!(outcome, Outcome::Violations(_)),
         "the fault is not found"
+    );
+}
+
+/// The settled [`World::named_target_port`], without the objects that `absent`
+/// names.
+fn settled_named_target_port(h: &Harness, absent: &[ObjKey], user_budget: u8) -> Sim {
+    let world = World::named_target_port();
+    let templates = world.templates.iter();
+    let objects: Vec<_> = templates
+        .filter(|(key, _)| !absent.contains(key))
+        .map(|(key, object)| (key.clone(), object.clone()))
+        .collect();
+    let actions = world.actions.clone();
+    let mut sim = settled_world_in(h, world, &objects, budget(user_budget));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// What the compiled config of `sim` dials for each port of `apps/backend`.
+fn compiled_endpoints(sim: &Sim) -> BTreeMap<u32, Vec<String>> {
+    let backends = crate::compiler::compile_config(&sim.store).backends;
+    let dialled = backends.into_iter().map(|backend| {
+        let endpoints = backend.endpoints.iter();
+        let endpoints = endpoints.map(|e| format!("{}:{}", e.address, e.port));
+        (backend.port, endpoints.collect())
+    });
+    dialled.collect()
+}
+
+/// A Service port whose `targetPort` is a name is dialled where each
+/// EndpointSlice says (Portus#6), as slices come, go, become unready and
+/// rename their ports, and as the Service itself changes.
+#[test]
+fn named_target_port_is_resolved_by_each_endpoint_slice() {
+    use super::world::{NEW_SLICE, OLD_SLICE, slice_key};
+    let h = Harness::new();
+    let dialled = |http: &[&str], admin: &[&str]| {
+        let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        BTreeMap::from([(80, owned(http)), (81, owned(admin))])
+    };
+    for (absent, expected) in [
+        (
+            vec![],
+            dialled(
+                &["10.244.0.10:9292", "10.244.0.20:9393"],
+                &["10.244.0.10:80", "10.244.0.20:80"],
+            ),
+        ),
+        (
+            vec![slice_key(NEW_SLICE)],
+            dialled(&["10.244.0.10:9292"], &["10.244.0.10:80"]),
+        ),
+        (
+            vec![slice_key(OLD_SLICE), slice_key(NEW_SLICE)],
+            dialled(&[], &[]),
+        ),
+    ] {
+        let settled = settled_named_target_port(&h, &absent, 1);
+        assert_eq!(compiled_endpoints(&settled), expected, "without {absent:?}");
+        assert_converges(&check_reduced(settled, &h, MAX_STATES));
+    }
+}
+
+/// Every pair of changes to the Service and its slices.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_named_target_port_is_resolved_by_each_endpoint_slice() {
+    let h = Harness::new();
+    let initial = settled_named_target_port(&h, &[], 2);
+    assert_converges(&check_reduced(initial, &h, MAX_STATES));
+}
+
+/// The first violation that the model finds in the settled world with `actions`.
+fn named_target_port_violations(h: &Harness, actions: Vec<UserAction>) -> Vec<String> {
+    let mut initial = settled_named_target_port(h, &[], 1);
+    initial.allowed_actions = actions;
+    match check(initial, h, MAX_STATES).outcome {
+        Outcome::Violations(violations) => violations,
+        _ => panic!("the fault is not found"),
+    }
+}
+
+/// The model finds a controller that takes a named `targetPort` for the Service
+/// port (as up to `0.8.1`), and so dials another port of the pods. A fresh
+/// controller does the same, so only the property can tell.
+#[test]
+fn mutation_named_target_port_is_the_service_port_fails() {
+    let _guard = mutations::with_named_target_port_is_the_service_port();
+    let violations = named_target_port_violations(&Harness::new(), Vec::new());
+    let wrong = "WRONG ENDPOINTS: Service apps/backend:80";
+    assert!(
+        violations.iter().any(|v| v.contains(wrong)),
+        "{violations:?}"
+    );
+}
+
+/// The model finds a controller that keeps one number for each port name, so
+/// that the pods of one side of a rollout get no requests.
+#[test]
+fn mutation_one_slice_per_port_name_fails() {
+    let _guard = mutations::with_one_slice_per_port_name();
+    let violations = named_target_port_violations(&Harness::new(), Vec::new());
+    let wrong = "WRONG ENDPOINTS: Service apps/backend:";
+    assert!(
+        violations.iter().any(|v| v.contains(wrong)),
+        "{violations:?}"
+    );
+}
+
+/// The model finds a controller that does not compile after the ports of a
+/// slice swapped names: its addresses and numbers are the same as before.
+#[test]
+fn mutation_port_names_change_silently_fails() {
+    use super::world::{EDIT_EPS_SWAP_NAMES, OLD_SLICE, slice_key};
+    let _guard = mutations::with_port_names_change_silently();
+    let swap = vec![UserAction::edit(slice_key(OLD_SLICE), EDIT_EPS_SWAP_NAMES)];
+    let violations = named_target_port_violations(&Harness::new(), swap);
+    assert!(
+        violations.iter().any(|v| v.contains("COMPILER NOT WOKEN")),
+        "{violations:?}"
     );
 }
 

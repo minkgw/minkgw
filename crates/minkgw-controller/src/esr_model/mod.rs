@@ -45,6 +45,9 @@ pub(crate) mod mutations {
         static POLICY_WITH_PRECEDENCE_COUNTS_AS_VALID: Cell<bool> = const { Cell::new(false) };
         static POLICY_TARGET_GROUP_IGNORED: Cell<bool> = const { Cell::new(false) };
         static POLICY_EVENT_FOR_ONE_TARGET_ONLY: Cell<bool> = const { Cell::new(false) };
+        static NAMED_TARGET_PORT_IS_THE_SERVICE_PORT: Cell<bool> = const { Cell::new(false) };
+        static ONE_SLICE_PER_PORT_NAME: Cell<bool> = const { Cell::new(false) };
+        static PORT_NAMES_CHANGE_SILENTLY: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -203,6 +206,34 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_policy_event_for_one_target_only() -> MutationGuard {
         set(&POLICY_EVENT_FOR_ONE_TARGET_ONLY)
+    }
+
+    /// A `targetPort` that is a name is taken for the number of the Service
+    /// port, and the names of the slices' ports are not read (as up to `0.8.1`).
+    pub(crate) fn named_target_port_is_the_service_port() -> bool {
+        NAMED_TARGET_PORT_IS_THE_SERVICE_PORT.with(Cell::get)
+    }
+
+    pub(crate) fn with_named_target_port_is_the_service_port() -> MutationGuard {
+        set(&NAMED_TARGET_PORT_IS_THE_SERVICE_PORT)
+    }
+
+    /// A port name has the endpoints of one slice only, whichever comes last.
+    pub(crate) fn one_slice_per_port_name() -> bool {
+        ONE_SLICE_PER_PORT_NAME.with(Cell::get)
+    }
+
+    pub(crate) fn with_one_slice_per_port_name() -> MutationGuard {
+        set(&ONE_SLICE_PER_PORT_NAME)
+    }
+
+    /// The compiler is not woken when only the names of a slice's ports change.
+    pub(crate) fn port_names_change_silently() -> bool {
+        PORT_NAMES_CHANGE_SILENTLY.with(Cell::get)
+    }
+
+    pub(crate) fn with_port_names_change_silently() -> MutationGuard {
+        set(&PORT_NAMES_CHANGE_SILENTLY)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

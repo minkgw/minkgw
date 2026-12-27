@@ -41,6 +41,7 @@ fn moved() -> Requests {
         max_states: 5_000,
         names_user: false,
         hosts: &[&[HOST]],
+        claims_origin: None,
         open_wildcard: false,
     }
 }
@@ -74,6 +75,20 @@ fn named_user() -> Requests {
         name: "a client that names the authorization server's header",
         auth: [BOTH, NONE],
         names_user: true,
+        ..moved()
+    }
+}
+
+/// The first request arrives over TLS and the second does not. Each client
+/// claims the other scheme and another host, but what the client of the request
+/// `dropped` claims does not arrive. The route rewrites the host. A asks at its
+/// listener and its route, B nowhere.
+fn claimed_origin(dropped: usize) -> Requests {
+    Requests {
+        name: "clients that claim another origin",
+        auth: [BOTH, NONE],
+        hosts: &[&["app.example.com.:80"], &[HOST]],
+        claims_origin: Some(dropped),
         ..moved()
     }
 }
@@ -167,6 +182,48 @@ fn a_client_cannot_name_away_what_an_authorization_server_set() {
         !kinds.iter().any(|kind| kind.contains("client")),
         "{kinds:?}"
     );
+}
+
+/// The backend is told HTTPS if the request arrived over TLS, and the host that
+/// the client asked for (Portus#7), unless the request names them itself: on the
+/// first attempt and on a retry, under both configs. The authorization servers
+/// of the listener and the route are told the same.
+#[test]
+fn a_backend_is_told_the_origin_that_the_client_used() {
+    for (dropped, first, second) in [
+        (
+            0,
+            [r#"["https"] ["app.example.com.:80"]"#; 2],
+            [
+                r#"["https", "https"] ["bank.example", "bank.example"]"#,
+                r#"["https,https"] ["bank.example,bank.example"]"#,
+            ],
+        ),
+        (
+            1,
+            [
+                r#"["http", "http"] ["bank.example", "bank.example"]"#,
+                r#"["http,http"] ["bank.example,bank.example"]"#,
+            ],
+            [r#"[] ["app.example.com"]"#; 2],
+        ),
+    ] {
+        let found = assert_holds(&claimed_origin(dropped));
+        let kinds = kinds(&found);
+        for (event, origin) in [
+            ("sent to 10.0.0.1 by a", first[0]),
+            ("sent to 10.0.0.2 by a", first[0]),
+            ("sent to 10.0.0.3 by b", first[0]),
+            ("checked by 10.0.1.1", first[1]),
+            ("sent to 10.0.0.1 by a", second[0]),
+            ("sent to 10.0.0.2 by a", second[0]),
+            ("sent to 10.0.0.4 by b", second[0]),
+            ("checked by 10.0.1.1", second[1]),
+        ] {
+            let kind = format!("{event} from {origin}");
+            assert!(kinds.contains(&kind), "{kind} is not in {kinds:?}");
+        }
+    }
 }
 
 #[test]
@@ -286,6 +343,24 @@ fn faulty_handlers_are_found_with_their_trace() {
             named_user(),
             vec![Arrive, Allow(0), Allow(0)],
             "r0 sent to 10.0.0.1 by a\"",
+        ),
+        (
+            Mutation::ReplaceClaimedOrigin,
+            claimed_origin(1),
+            vec![Arrive],
+            r#"from [\"https\"] [\"app.example.com.:80\"]"#,
+        ),
+        (
+            Mutation::SetOriginAfterAuth,
+            claimed_origin(0),
+            vec![Arrive],
+            "checked by 10.0.1.1 from [] []",
+        ),
+        (
+            Mutation::ForwardRewrittenHost,
+            claimed_origin(0),
+            vec![Publish, Arrive],
+            "rewritten.internal",
         ),
         (
             Mutation::OutliveListenerAuth,
@@ -436,6 +511,26 @@ fn deep_a_client_cannot_name_away_what_an_authorization_server_set() {
             max_states: 100_000,
             ..named_user()
         });
+    }
+}
+
+/// Every order of auth on both sides, with a rollback, failures and
+/// cancellations.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_backend_is_told_the_origin_that_the_client_used() {
+    for dropped in [0, 1] {
+        for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+            assert_holds(&Requests {
+                name: "claimed origin, rollback",
+                auth,
+                publications: 2,
+                failures: 2,
+                cancellations: 2,
+                max_states: 100_000,
+                ..claimed_origin(dropped)
+            });
+        }
     }
 }
 
