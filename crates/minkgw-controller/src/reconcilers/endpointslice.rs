@@ -147,8 +147,22 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    /// A store that knows the Services of the slices in these tests.
     fn make_store() -> Arc<ConfigStore> {
-        Arc::new(ConfigStore::new())
+        let store = ConfigStore::new();
+        for (namespace, name) in [
+            ("default", "svc"),
+            ("default", "backend-svc"),
+            ("default", "mixed-svc"),
+            ("default", "multi-port-svc"),
+            ("default", "no-cond-svc"),
+            ("testing", "svc-a"),
+            ("testing", "svc-b"),
+            ("testing", "svc-c"),
+        ] {
+            store.republish_service_endpoints(namespace, name, None);
+        }
+        Arc::new(store)
     }
 
     fn make_endpoint_slice(

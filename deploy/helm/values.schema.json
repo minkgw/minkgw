@@ -25,8 +25,9 @@
           }
         },
         "controllerName": {
-          "description": "Not configurable. Accepted for values files that still set it.",
-          "const": "github.com/minkgw/minkgw"
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+$"
         },
         "leaderSelector": {
           "type": "object",
@@ -184,6 +185,30 @@
         "websocketIdleTimeoutSeconds": {
           "type": "integer",
           "minimum": 0
+        },
+        "l4IdleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "udpIdleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "externalAuthTimeoutMilliseconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxRequestBodyBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tracing": {
+          "type": "object",
+          "properties": {
+            "headersSecret": {
+              "type": "string"
+            }
+          }
         },
         "pdb": {
           "type": "object",

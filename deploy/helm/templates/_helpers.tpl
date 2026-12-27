@@ -82,6 +82,14 @@ other name makes an upgrade generate a new CA instead of reusing that key.
 {{- printf "%s-controller" (include "minkgw.fullname" .) }}
 {{- end }}
 
+{{/*
+The ClusterRole and its binding. With the namespace in the name, uninstalling a
+release does not delete those of a release in another namespace.
+*/}}
+{{- define "minkgw.clusterRoleName" -}}
+{{- printf "%s-controller.%s" (include "minkgw.fullname" .) .Release.Namespace }}
+{{- end }}
+
 {{- define "minkgw.grpcTlsSecretName" -}}
 {{- default (printf "%s-config-stream-tls" (include "minkgw.fullname" .)) .Values.grpcTls.secretName }}
 {{- end }}

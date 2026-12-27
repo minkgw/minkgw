@@ -39,6 +39,8 @@ rand = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 tower = { workspace = true }
 hyper-util = { workspace = true }
+libc = { workspace = true }
+socket2 = "0.6"
 
 [dev-dependencies]
 minkgw-model-check = { path = "../minkgw-model-check" }

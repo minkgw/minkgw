@@ -842,9 +842,9 @@ pub fn build_policy_warning_event(event: &PolicyWarningEvent) -> (String, serde_
         "type": "Warning",
         "reason": event.reason,
         "message": event.message,
-        "reportingComponent": crate::reconcilers::CONTROLLER_NAME,
+        "reportingComponent": crate::reconcilers::controller_name(),
         "source": {
-            "component": crate::reconcilers::CONTROLLER_NAME,
+            "component": crate::reconcilers::controller_name(),
         },
     });
     (event_name, payload)

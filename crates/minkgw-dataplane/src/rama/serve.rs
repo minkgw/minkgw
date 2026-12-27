@@ -3,6 +3,7 @@
 //! `SocketInfo` (real peer address and listener port) on the stream.
 
 use log::{debug, info};
+use minkgw_dataplane_core::listen::canonical;
 use rama::Service;
 use rama::extensions::ExtensionsRef;
 use rama::graceful::ShutdownGuard;
@@ -40,13 +41,13 @@ pub async fn handoff_loop<S>(
             }
         };
         let peer = match stream.peer_addr() {
-            Ok(p) => p,
+            Ok(p) => canonical(p),
             Err(e) => {
                 debug!("rama: handed-off socket has no peer address: {e}");
                 continue;
             }
         };
-        let local = stream.local_addr().ok();
+        let local = stream.local_addr().ok().map(canonical);
         // Rama sets no socket options, so TCP_NODELAY is set here on every
         // accepted socket (the upstream connector sets it on dialled ones).
         // Without it, a response whose header and body are written separately

@@ -313,6 +313,10 @@ class HelmStaticContractTests(unittest.TestCase):
             "MINKGW_DATAPLANE_DRAIN_SECONDS",
             "MINKGW_DATAPLANE_BACKEND_CONNECT_TIMEOUT_SECONDS",
             "MINKGW_DATAPLANE_WEBSOCKET_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS",
+            "MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS",
+            "MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES",
             "MINKGW_DATAPLANE_PDB_ENABLED",
             "MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE",
             "MINKGW_DATAPLANE_TOPOLOGY_SPREAD_ENABLED",
@@ -569,6 +573,34 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         for port in ports:
             self.assertIn(f"name: {port}\n", self._template_controller_raw())
 
+    def test_dataplane_limits(self) -> None:
+        limits = {
+            "l4IdleTimeoutSeconds": ("MINKGW_DATAPLANE_L4_IDLE_TIMEOUT_SECONDS", "3600", "7200"),
+            "udpIdleTimeoutSeconds": ("MINKGW_DATAPLANE_UDP_IDLE_TIMEOUT_SECONDS", "60", "30"),
+            "externalAuthTimeoutMilliseconds": ("MINKGW_DATAPLANE_EXTERNAL_AUTH_TIMEOUT_MILLISECONDS", "5000", "250"),
+            "maxRequestBodyBytes": ("MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES", "10485760", "1073741824"),
+        }
+        defaults = self._template_controller_env()
+        custom = self._template_controller_env(
+            *(arg for key, (_, _, new) in limits.items() for arg in ("--set", f"dataplane.{key}={new}"))
+        )
+        for key, (env, default, new) in limits.items():
+            self.assertEqual(defaults[env], default)
+            self.assertEqual(custom[env], new)
+            self._assert_template_fails("--set", f"dataplane.{key}=-1")
+        # Only the body limit can be off.
+        unlimited = self._template_controller_env("--set", "dataplane.maxRequestBodyBytes=0")
+        self.assertEqual(unlimited["MINKGW_DATAPLANE_MAX_REQUEST_BODY_BYTES"], "0")
+        self._assert_template_fails("--set", "dataplane.udpIdleTimeoutSeconds=0")
+
+    def test_otlp_headers_secret_needs_an_endpoint(self) -> None:
+        secret = ("--set", "dataplane.tracing.headersSecret=otlp-headers")
+        env = "MINKGW_DATAPLANE_OTLP_HEADERS_SECRET"
+        self.assertNotIn(env, self._template_controller_env(*secret))
+        endpoint = ("--set", "dataplane.tracing.endpoint=https://otlp.example.com:4317")
+        self.assertEqual(self._template_controller_env(*secret, *endpoint)[env], "otlp-headers")
+        self.assertNotIn(env, self._template_controller_env(*endpoint))
+
     def test_grpc_port_moves_the_service_and_the_address_that_dataplanes_dial(self) -> None:
         # The controller always listens on 50051, so only the Service port moves.
         args = ("--set", "controller.grpcPort=50099")
@@ -582,19 +614,90 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         main_rs = (REPO_ROOT / "crates/minkgw-controller/src/main.rs").read_text(encoding="utf-8")
         self.assertRegex(main_rs, r"Ipv6Addr::UNSPECIFIED, 50051\)|GRPC_PORT: u16 = 50051;")
 
-    def test_gateway_class_names_the_controller_that_the_code_answers_to(self) -> None:
+    def test_controller_name_reaches_the_gateway_class_and_the_controller(self) -> None:
         mod_rs = (REPO_ROOT / "crates/minkgw-controller/src/reconcilers/mod.rs").read_text(
             encoding="utf-8"
         )
-        name = re.search(r'pub const CONTROLLER_NAME: &str = "([^"]+)";', mod_rs).group(1)
-        # An old values file may still carry the name, but no other one can work.
-        for args in ([], ["--set", f"controller.controllerName={name}"]):
+        default = re.search(r'pub const CONTROLLER_NAME: &str = "([^"]+)";', mod_rs).group(1)
+        other = "example.com/second-install"
+        # `--reuse-values` from a chart without the value leaves it out.
+        cases = {None: default, "null": default, other: other, "example.com/a:": "example.com/a:"}
+        for value, name in cases.items():
+            args = [] if value is None else ["--set", f"controller.controllerName={value}"]
             docs = self._template_full_docs("--set", "controller.gatewayClassName=edge", *args)
             gateway_class = _find_doc_by_source(docs, "gatewayclass.yaml")
             self.assertIn("\n  name: edge\n", gateway_class)
-            self.assertIn(f"controllerName: {name}", gateway_class)
-        self.assertIn(
-            "controllerName", self._assert_template_fails("--set", "controller.controllerName=a.b/c")
+            self.assertIn(f'  controllerName: "{name}"', gateway_class.splitlines())
+            self.assertEqual(self._template_controller_env(*args)["CONTROLLER_NAME"], name)
+        for invalid in ("", "example.com", "Example.com/x"):
+            error = self._assert_template_fails("--set", f"controller.controllerName={invalid}")
+            self.assertIn("controllerName", error)
+
+    def test_releases_in_two_namespaces_share_only_the_gateway_class(self) -> None:
+        # Uninstalling one release deletes what it shares with the other one.
+        def cluster_wide(namespace: str) -> set[str]:
+            docs = self._template_full_docs("--namespace", namespace)
+            heads = [
+                re.search(r"(?m)^kind: (\w+)\nmetadata:\n  name: (\S+)", doc) for doc in docs
+            ]
+            kinds = ("GatewayClass", "ClusterRole", "ClusterRoleBinding")
+            return {" ".join(h.groups()) for h in heads if h and h.group(1) in kinds}
+
+        first, second = cluster_wide("first"), cluster_wide("second")
+        self.assertEqual(len(first), 3)
+        self.assertEqual(first & second, {"GatewayClass minkgw"})
+
+    def test_controller_can_create_the_gateway_class_again(self) -> None:
+        docs = self._template_full_docs(
+            "--namespace", "first", "--set", "tlsPolicy.enabled=true",
+            "--set", "controller.gatewayClassName=edge",
+        )
+        config_map = _find_doc_by_source(docs, "gatewayclass-configmap.yaml")
+        self.assertIn('\n  name: "edge"\n', config_map)
+        manifest = json.loads(
+            json.loads(re.search(r"(?m)^  gatewayclass\.json: (.*)$", config_map).group(1))
+        )
+        self.assertEqual(manifest["metadata"]["name"], "edge")
+        self.assertEqual(
+            manifest["metadata"]["annotations"],
+            {
+                "meta.helm.sh/release-name": "minkgw",
+                "meta.helm.sh/release-namespace": "first",
+            },
+        )
+        self.assertEqual(manifest["spec"]["parametersRef"]["namespace"], "first")
+        self.assertRegex(
+            _find_doc_by_source(docs, "controller-deployment.yaml"),
+            r"name: MINKGW_GATEWAY_CLASS_CONFIG_MAP\n\s+value: minkgw-gateway-class\n",
+        )
+        rbac = "\n".join(_find_docs_by_source(docs, "controller-rbac.yaml"))
+        self.assertRegex(rbac, r'resources: \["gatewayclasses"\]\n\s+verbs: \["create"\]')
+        self.assertRegex(
+            rbac,
+            r'resources: \["gatewayclasses"\]\n\s+resourceNames: \["edge"\]\n\s+verbs: \["patch"\]',
+        )
+
+    def test_installs_can_detect_each_other(self) -> None:
+        # The labels, the Lease name and the permissions that the controller relies on.
+        src = REPO_ROOT / "crates/minkgw-controller/src/leader_election"
+        installs = (src / "installs.rs").read_text(encoding="utf-8")
+        docs = _find_docs_by_source(self._template_full_docs(), "controller-rbac.yaml")
+        by_kind = {re.search(r"(?m)^kind: (\w+)$", doc).group(1): doc for doc in docs}
+        self.assertIn('BINDING_SELECTOR: &str = "app.kubernetes.io/component=controller"', installs)
+        self.assertIn('CHART_PREFIX: &str = "minkgw-"', installs)
+        binding = by_kind["ClusterRoleBinding"]
+        self.assertIn("app.kubernetes.io/component: controller", binding)
+        self.assertIn("helm.sh/chart: minkgw-", binding)
+        self.assertRegex(
+            by_kind["ClusterRole"],
+            r'resources: \["clusterrolebindings"\]\n\s+verbs: \["list"\]',
+        )
+        lease = re.search(
+            r'DEFAULT_LEASE_NAME: &str = "([^"]+)"', (src / "mod.rs").read_text(encoding="utf-8")
+        ).group(1)
+        self.assertRegex(
+            by_kind["ClusterRole"],
+            rf'resources: \["leases"\]\n\s+resourceNames: \["{lease}"\]\n\s+verbs: \["get"\]',
         )
 
     def test_controller_reads_every_variable_that_the_chart_sets(self) -> None:

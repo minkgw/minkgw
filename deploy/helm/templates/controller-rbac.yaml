@@ -14,7 +14,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "minkgw.fullname" . }}-controller
+  name: {{ include "minkgw.clusterRoleName" . }}
   labels:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
@@ -33,6 +33,14 @@ rules:
       - backendtlspolicies
       - listenersets
     verbs: ["get", "list", "watch"]
+  # Create the chart's GatewayClass again if it is missing
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    verbs: ["create"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gatewayclasses"]
+    resourceNames: [{{ .Values.controller.gatewayClassName | quote }}]
+    verbs: ["patch"]
   # Gateway API resources (status write)
   - apiGroups: ["gateway.networking.k8s.io"]
     resources:
@@ -93,6 +101,15 @@ rules:
     resources:
       - endpointslices
     verbs: ["get", "list", "watch"]
+  # Other minkgw installs: the ClusterRoleBindings name their namespaces, and the
+  # leader election Lease there says whether they are active.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["list"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["minkgw-controller"]
+    verbs: ["get"]
   # Events (for status reporting)
   - apiGroups: [""]
     resources:
@@ -102,14 +119,14 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "minkgw.fullname" . }}-controller
+  name: {{ include "minkgw.clusterRoleName" . }}
   labels:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "minkgw.fullname" . }}-controller
+  name: {{ include "minkgw.clusterRoleName" . }}
 subjects:
   - kind: ServiceAccount
     name: {{ include "minkgw.serviceAccountName" . }}

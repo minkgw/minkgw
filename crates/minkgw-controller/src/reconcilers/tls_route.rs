@@ -309,13 +309,7 @@ pub fn reconcile_tls_route_inner(
             }
 
             // Check if the backend Service exists in the store
-            let svc_exists = store.service_port_map.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            }) || store.endpoints.iter().any(|entry| {
-                let key = entry.key();
-                key.namespace == ns && key.name == bref.name
-            });
+            let svc_exists = store.service_exists(ns, &bref.name);
             if !svc_exists {
                 all_resolved = false;
                 if resolved_reason == "ResolvedRefs" {

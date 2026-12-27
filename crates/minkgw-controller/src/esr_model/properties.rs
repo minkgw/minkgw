@@ -121,7 +121,7 @@ fn check_route_parents(
                 (present, present)
             }
             ParentKind::ListenerSet => match store.listener_sets.get(&parent_key) {
-                Some(ls) => (true, ls.accepted),
+                Some(ls) => (store.gateways.contains_key(&ls.parent_gateway), ls.accepted),
                 None => (false, false),
             },
         };
@@ -577,7 +577,12 @@ pub(crate) fn check_backend_endpoints(
         let (namespace, name) = (&backend.service_namespace, &backend.service_name);
         let key = ("services".into(), namespace.clone(), name.clone());
         let Some(service) = cluster.objects.get(&key) else {
-            // Without a Service, no port has a meaning to check.
+            if !backend.endpoints.is_empty() {
+                return Err(format!(
+                    "WRONG ENDPOINTS: {namespace}/{name} is no Service, but {:?} are dialled",
+                    backend.endpoints
+                ));
+            }
             continue;
         };
         let ports = service["spec"]["ports"].as_array().into_iter().flatten();

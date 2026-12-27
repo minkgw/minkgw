@@ -20,11 +20,11 @@ use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::mirror::{Mirror, select_mirrors_with_choices};
 use crate::pool::Pool;
 use crate::router::{
-    BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
-    ListenerBucket, MirrorTarget, PathRoute, ProxySnapshot, RequestHeaders, WeightedSelection,
-    cors_allow_origin_value, cors_headers_value, cors_methods_value, cors_origin_matches,
-    detect_misdirected_request, header_str, listener_scheme_and_port, select_listener_bucket,
-    select_weighted_backend,
+    BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, ListenerBucket, MirrorTarget,
+    PathRoute, ProxySnapshot, RequestHeaders, WeightedSelection, cors_allow_origin_value,
+    cors_headers_value, cors_methods_value, cors_origin_matches, detect_misdirected_request,
+    exceeds_body_limit, header_str, listener_scheme_and_port, max_request_body_bytes,
+    select_listener_bucket, select_weighted_backend,
 };
 use crate::types::BackendProtocol;
 
@@ -491,7 +491,7 @@ fn respond_after_auth(
         Plan::PostAuthRespond {
             external_auth_filters: Arc::clone(&pr.external_auth_filters),
             request_timeout: pr.request_timeout,
-            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            max_request_body_bytes: max_request_body_bytes(),
             cors,
             reply,
         }
@@ -613,10 +613,10 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
     let cors = matched_cors;
 
     // Request body size limit.
-    let max_request_body_bytes = DEFAULT_MAX_REQUEST_BODY_BYTES;
+    let max_request_body_bytes = max_request_body_bytes();
     if let Some(len) =
         header_str(facts.headers, "content-length").and_then(|v| v.parse::<u64>().ok())
-        && len > max_request_body_bytes
+        && exceeds_body_limit(len, max_request_body_bytes)
     {
         return Plan::Respond(Reply::text(413, "Request Entity Too Large"));
     }
@@ -1147,7 +1147,7 @@ mod tests {
             status_code: 302,
         };
         let mut too_long = HeaderMap::new();
-        let length = HeaderValue::from(DEFAULT_MAX_REQUEST_BODY_BYTES + 1);
+        let length = HeaderValue::from(max_request_body_bytes() + 1);
         too_long.insert(http::header::CONTENT_LENGTH, length);
         // The filters of a rule still apply if its weights are all zero.
         for weights in [&[1, 1][..], &[0, 0]] {

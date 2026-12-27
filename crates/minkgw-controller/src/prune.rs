@@ -864,6 +864,7 @@ mod tests {
             status: None,
         });
 
+        store.republish_service_endpoints("apps", "backend", None);
         reconcile_endpointslice_inner(&backend_eps, &store).unwrap();
         reconcile_endpointslice_inner(&gw_eps, &store).unwrap();
         store.republish_service_endpoints("infra", "minkgw-gw", Some("gw-svc-uid"));
@@ -2120,7 +2121,7 @@ mod tests {
 
     #[test]
     fn prune_forgets_stale_services_including_portless_after_empty_relist() {
-        use crate::store::{ServiceEndpointState, ServiceKey};
+        use crate::store::ServiceKey;
         use k8s_openapi::api::core::v1::{ServicePort, ServiceSpec};
         use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
@@ -2179,7 +2180,7 @@ mod tests {
             },
         );
 
-        // 2. Portless Service with no EndpointSlices (only Live(uid) in service_endpoint_state).
+        // 2. Portless Service with no EndpointSlices (only in live_services).
         let svc_portless = Service {
             metadata: ObjectMeta {
                 name: Some("headless".into()),
@@ -2205,8 +2206,8 @@ mod tests {
         };
         assert!(store.endpoints.contains_key(&ep_key));
         assert_eq!(
-            store.service_endpoint_state.get(&portless_key).as_deref(),
-            Some(&ServiceEndpointState::Live(Some("uid-portless".into())))
+            store.live_services.get(&portless_key).as_deref(),
+            Some(&Some("uid-portless".into()))
         );
 
         let readers = writers.prune_readers(&syncs);
@@ -2218,20 +2219,13 @@ mod tests {
 
         assert!(!store.service_port_map.contains_key(&ep_key));
         assert!(!store.endpoints.contains_key(&ep_key));
-        assert_eq!(
-            store.service_endpoint_state.get(&api_key).as_deref(),
-            Some(&ServiceEndpointState::Deleted),
-            "api still has a slice tracked, so its state transitions to Deleted"
-        );
-        assert!(
-            !store.service_endpoint_state.contains_key(&portless_key),
-            "portless Service without slices must be removed completely on prune"
-        );
+        for key in [&api_key, &portless_key] {
+            assert!(!store.live_services.contains_key(key), "{key:?}");
+        }
 
-        // 3. Fresh store populated ONLY from a surviving manual EndpointSlice
-        //    (no Live entry and no port mappings): prune must still find it via
-        //    service_published_ports, withdraw its endpoint, wake the route, and
-        //    allow a later Service recreate to restore the manual slice.
+        // 3. Portless Service with a manual EndpointSlice that outlives it:
+        //    prune must withdraw its endpoint, wake the route, and allow a later
+        //    Service recreate to restore the manual slice.
         {
             use crate::gateway_types::{
                 L4BackendRef, L4RouteRule, ParentReference, TCPRoute, TCPRouteSpec,
@@ -2357,21 +2351,18 @@ mod tests {
             mark_writer_ready(&mut writers.gateway, std::slice::from_ref(&gw_obj));
             mark_writer_ready(&mut writers.tcp_route, std::slice::from_ref(route.as_ref()));
 
+            store.republish_service_endpoints(&manual_key.0, &manual_key.1, None);
             reconcile_endpointslice_inner(&manual_slice, &store).unwrap();
             reconcile_l4_route_inner(route.as_ref(), &store).unwrap();
             assert!(store.tcp_routes.get(&route_key).unwrap().parent_refs[0].resolved_refs);
             assert!(store.service_published_ports.contains_key(&manual_key));
-            assert!(!store.service_endpoint_state.contains_key(&manual_key));
 
             let (_, mut events) = store.subscribe_sequenced_events();
             let readers = writers.prune_readers(&syncs);
             assert_eq!(readers.prune(&store), 1);
             assert!(!store.endpoints.contains_key(&manual_ep_key));
             assert!(!store.service_published_ports.contains_key(&manual_key));
-            assert_eq!(
-                store.service_endpoint_state.get(&manual_key).as_deref(),
-                Some(&ServiceEndpointState::Deleted)
-            );
+            assert!(!store.live_services.contains_key(&manual_key));
             let mut emitted = Vec::new();
             while let Ok((_, ev)) = events.try_recv() {
                 emitted.push(ev);
@@ -2418,7 +2409,7 @@ mod tests {
 
     #[test]
     fn prune_revalidates_service_absence_when_apply_races_after_snapshot() {
-        use crate::store::{ServiceEndpointState, ServiceKey};
+        use crate::store::ServiceKey;
         use k8s_openapi::api::core::v1::{ServicePort, ServiceSpec};
         use k8s_openapi::api::discovery::v1::{
             Endpoint, EndpointConditions, EndpointPort, EndpointSlice,
@@ -2527,8 +2518,8 @@ mod tests {
             port: 8080,
         };
         assert_eq!(
-            store.service_endpoint_state.get(&api_key).as_deref(),
-            Some(&ServiceEndpointState::Live(Some("uid-new".into())))
+            store.live_services.get(&api_key).as_deref(),
+            Some(&Some("uid-new".into()))
         );
         assert!(store.service_port_map.contains_key(&ep_key));
         assert!(store.endpoints.contains_key(&ep_key));

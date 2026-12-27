@@ -537,11 +537,10 @@ fn observable_detects_mutations_to_every_component() {
             )]),
         );
     });
-    assert_mutated("store.service_endpoint_state", &|s| {
-        s.store.service_endpoint_state.insert(
-            ("apps".into(), "backend".into()),
-            crate::store::ServiceEndpointState::Deleted,
-        );
+    assert_mutated("store.live_services", &|s| {
+        s.store
+            .live_services
+            .insert(("apps".into(), "backend".into()), None);
     });
     assert_mutated("store.service_published_ports", &|s| {
         s.store
@@ -1469,17 +1468,17 @@ fn endpoint_slice_model_step_and_cache_then_wake_gateway() {
     );
     assert!(sim.cluster.objects.contains_key(&eps_key));
 
-    // Watch(EndpointSlice) runs cache_then before deliver: populates store.endpoints
-    // and wakes Gateway even before Reconcile(EndpointSlice) runs.
+    // Watch(EndpointSlice) runs cache_then before deliver: it stores the slice and
+    // wakes the Gateway even before Reconcile(EndpointSlice) runs. Its endpoints
+    // wait for the Service.
     sim.sched_mut(Kind::Gateway).queue.clear();
     sim.apply(&Step::Watch(Kind::EndpointSlice), &h);
+    let dp_svc_key = (dp_svc.1.clone(), dp_svc.2.clone());
     assert!(
-        sim.store
-            .endpoints
-            .iter()
-            .any(|e| e.key().namespace == dp_svc.1 && e.key().name == dp_svc.2),
-        "cache_then must populate store.endpoints on Apply"
+        sim.store.service_slice_endpoints.contains_key(&dp_svc_key),
+        "cache_then must store the slice on Apply"
     );
+    assert!(!sim.store.service_published_ports.contains_key(&dp_svc_key));
     assert!(
         sim.sched(Kind::Gateway)
             .queue
@@ -4082,6 +4081,19 @@ fn mutation_one_slice_per_port_name_fails() {
     let wrong = "WRONG ENDPOINTS: Service apps/backend:";
     assert!(
         violations.iter().any(|v| v.contains(wrong)),
+        "{violations:?}"
+    );
+}
+
+/// The model finds a controller that takes the slices of a deleted Service for
+/// the Service (#130): one that starts then disagrees with a running one.
+#[test]
+fn mutation_slices_stand_for_their_service_fails() {
+    let _guard = mutations::with_slices_stand_for_their_service();
+    let delete = vec![UserAction::delete(svc_key())];
+    let violations = named_target_port_violations(&Harness::new(), delete);
+    assert!(
+        violations.iter().any(|v| v.contains("NOT CONVERGED")),
         "{violations:?}"
     );
 }

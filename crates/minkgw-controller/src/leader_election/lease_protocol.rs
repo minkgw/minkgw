@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
@@ -9,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::clock::{MonotonicClock, MonotonicInstant, timeout, timeout_at};
 use crate::status::api_code;
 
+use super::installs::annotate;
 use super::{
     FIELD_MANAGER, LEASE_DURATION_SECONDS, LeaderElector, RELEASE_LEASE_TIMEOUT,
     RENEW_DEADLINE_SECS, RETRY_PERIOD_SECS,
@@ -233,6 +235,7 @@ async fn try_acquire_inner(
                 );
                 spec.acquire_time.get_or_insert(now_ts);
                 spec.lease_transitions.get_or_insert(0);
+                annotate(&mut updated, false);
                 return replace_cas(leases, lease_name, &updated).await;
             }
 
@@ -278,6 +281,7 @@ async fn try_acquire_inner(
             );
             spec.acquire_time = Some(now_ts);
             spec.lease_transitions = Some(transitions + 1);
+            annotate(&mut updated, false);
 
             let won = replace_cas(leases, lease_name, &updated).await?;
             if won {
@@ -288,7 +292,7 @@ async fn try_acquire_inner(
         }
         None => {
             let now = wall_now(clock);
-            let lease = Lease {
+            let mut lease = Lease {
                 metadata: ObjectMeta {
                     name: Some(lease_name.to_string()),
                     ..Default::default()
@@ -302,6 +306,7 @@ async fn try_acquire_inner(
                     ..Default::default()
                 }),
             };
+            annotate(&mut lease, false);
             match leases.create(&lease_post_params(), &lease).await {
                 Ok(_) => {
                     *observation = None;
@@ -336,6 +341,7 @@ pub(super) async fn try_renew(
         timing.lease_duration_secs,
         now_ts,
     );
+    annotate(&mut updated, false);
     replace_cas(leases, lease_name, &updated).await
 }
 
@@ -617,6 +623,7 @@ pub(super) async fn release(elector: &LeaderElector) {
             1,
             elector.now_micro_time(),
         );
+        annotate(&mut released, elector.outranked.load(Ordering::Relaxed));
         match replace_cas(&leases, &elector.config.lease_name, &released).await {
             Ok(true) => log::info!(
                 "leader election: released lease {}/{}",

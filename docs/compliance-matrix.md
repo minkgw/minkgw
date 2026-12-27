@@ -183,7 +183,7 @@ These are proxy-level features in the dataplane, independent of Gateway API spec
 | Capability | Status | Notes |
 |------------|--------|-------|
 | Passive outlier ejection | Supported | Ejects endpoints on connect failures or consecutive 5xx, with exponential backoff readmission. |
-| Default request body size limit | Supported | 10 MiB limit on `Content-Length` and streamed request bodies. |
+| Default request body size limit | Supported | 10 MiB limit on `Content-Length` and streamed request bodies; `dataplane.maxRequestBodyBytes` changes it. |
 | OpenTelemetry tracing | Supported | W3C `traceparent` / `tracestate` propagation and batched OTLP/gRPC span export. |
 | Prometheus metrics | Supported | Exposed on port 9090. |
 | Health/readiness probes | Supported | Dedicated health port 8081 (`/healthz`, `/readyz`). |
