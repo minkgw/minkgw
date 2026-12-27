@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The controller starts on nodes whose kernel has no IPv6 (for example with `ipv6.disable=1`): its health and config stream ports then listen on `0.0.0.0`. Until now it stopped with "Address family not supported by protocol". On every other node it still listens on `[::]`, which accepts IPv6 and, unless the node sets `net.ipv6.bindv6only=1`, IPv4. The dataplane is not affected.
+
 ## [0.8.1] - 2026-12-27
 
 > **Security release:** upgrade every installation of `0.8.0` or earlier. Most urgent are `BackendTLSPolicy` resources with several `targetRefs`, Gateways that use `ExternalAuth`, and Gateways shared between namespaces. See the Security section below.

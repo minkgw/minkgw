@@ -137,24 +137,23 @@ async fn read_http_request_head(stream: &mut TcpStream) -> std::io::Result<Strin
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Bind and run the HTTP health and Prometheus metrics listener before Lease
+/// Run the HTTP health and Prometheus metrics endpoint on `listener` before Lease
 /// acquisition so standby pods stay alive and report accurate `/readyz`.
 pub async fn spawn_health_server(
-    addr: &str,
+    listener: TcpListener,
     health: Arc<ControllerHealth>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    spawn_health_server_with_limits(addr, health, MAX_HEALTH_CONNS, HEALTH_IO_TIMEOUT).await
+    spawn_health_server_with_limits(listener, health, MAX_HEALTH_CONNS, HEALTH_IO_TIMEOUT).await
 }
 
 /// Configurable version of [`spawn_health_server`] enforcing explicit concurrency
 /// and per-connection I/O bounds.
 pub async fn spawn_health_server_with_limits(
-    addr: &str,
+    listener: TcpListener,
     health: Arc<ControllerHealth>,
     max_conns: usize,
     io_timeout: Duration,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     log::info!("controller health endpoint listening on {}", local_addr);
     let semaphore = Arc::new(Semaphore::new(max_conns.max(1)));
@@ -196,7 +195,7 @@ pub async fn spawn_health_server_with_limits(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{http_get, http_request};
+    use crate::test_support::{http_get, http_request, local_listener};
 
     #[test]
     fn controller_health_state_machine_transitions() {
@@ -230,9 +229,10 @@ mod tests {
     #[tokio::test]
     async fn health_server_serves_standby_active_shutdown_probes_and_metrics() {
         let health = Arc::new(ControllerHealth::new());
-        let (addr, server_handle) = spawn_health_server("127.0.0.1:0", Arc::clone(&health))
-            .await
-            .unwrap();
+        let (addr, server_handle) =
+            spawn_health_server(local_listener().await, Arc::clone(&health))
+                .await
+                .unwrap();
 
         // Cold start: /healthz=200, /readyz=503
         assert_eq!(
@@ -310,9 +310,10 @@ mod tests {
     #[tokio::test]
     async fn health_server_supports_head_and_split_tcp_reads() {
         let health = Arc::new(ControllerHealth::new());
-        let (addr, server_handle) = spawn_health_server("127.0.0.1:0", Arc::clone(&health))
-            .await
-            .unwrap();
+        let (addr, server_handle) =
+            spawn_health_server(local_listener().await, Arc::clone(&health))
+                .await
+                .unwrap();
 
         let (status, head, body) = http_request(
             addr,
@@ -382,7 +383,7 @@ mod tests {
     async fn health_server_caps_connections_and_times_out_idle_clients() {
         let health = Arc::new(ControllerHealth::new());
         let (addr, server_handle) = spawn_health_server_with_limits(
-            "127.0.0.1:0",
+            local_listener().await,
             Arc::clone(&health),
             2,
             Duration::from_millis(120),

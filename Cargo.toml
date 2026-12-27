@@ -18,6 +18,7 @@ serde-saphyr = { version = "3.1", default-features = false, features = ["deseria
 schemars = "1"
 arc-swap = "1"
 prometheus = { version = "0.14", default-features = false }
+libc = "0.2"
 log = "0.4"
 env_logger = "0.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
