@@ -385,7 +385,7 @@ impl Proxy {
             Arc::new(Outliers::new(OutlierConfig::default())),
             Upstream::new(Executor::default()),
         ));
-        let http_service = HttpServer::auto(Executor::default()).service(proxy);
+        let http_service = super::gateway_http(Executor::default(), proxy);
         let (refused, refusals) = mpsc::unbounded_channel();
         let service = ReportRefusals {
             inner: PortTlsAcceptor::new(tls, http_service.clone()),
