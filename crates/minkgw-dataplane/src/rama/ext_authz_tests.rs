@@ -2047,6 +2047,81 @@ async fn scenario_16_client_connection_header_cannot_remove_headers_the_auth_ser
     }
 }
 
+/// Host names are case-insensitive, and `a.example.com.` is `a.example.com`. A
+/// spelling that missed the exact host route would reach the less specific
+/// route next to it, which does not have its ExternalAuth filter.
+#[tokio::test]
+async fn scenario_17_no_spelling_of_the_host_gets_around_the_auth_of_its_route() {
+    let (auth_addr, auth_hits) = spawn_auth_grpc(Arc::new(|_| {
+        Box::pin(async { Ok(tonic::Response::new(denied_response(7, 403, vec![], ""))) })
+    }))
+    .await;
+    let (backend_addr, backend_hits, _) = spawn_upstream_backend().await;
+    let mut snap = auth_route_snapshot(80, false, auth_addr, backend_addr);
+    let open = || HostRoutes {
+        exact_map: std::iter::empty().collect(),
+        rules: vec![base_route("default", "web-app", backend_addr.port())],
+        catch_all: None,
+    };
+    let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+    bucket.listener_hostname = Arc::from("");
+    bucket
+        .domain_wildcards
+        .insert(".example.com".to_string(), open());
+    bucket.catch_all = Some(open());
+    let proxy = proxy_with_snapshot(snap);
+    let status_of = async |hosts: &[&str]| {
+        let req = hosts
+            .iter()
+            .fold(
+                Request::builder().version(Version::HTTP_11).uri("/"),
+                |req, host| req.header("host", *host),
+            )
+            .body(Body::empty())
+            .unwrap();
+        proxy.handle(req).await.status()
+    };
+    let status = async |host: &str| status_of(&[host]).await;
+
+    let spellings = [
+        "app.example.com",
+        "APP.example.com",
+        "App.Example.Com",
+        "app.example.com.",
+        "APP.EXAMPLE.COM.:80",
+    ];
+    for host in spellings {
+        assert_eq!(status(host).await, StatusCode::FORBIDDEN, "{host}");
+    }
+    assert_eq!(auth_hits.load(Ordering::SeqCst), spellings.len());
+    // The backend could take the host that routing and auth did not look at.
+    for hosts in [
+        &["other.example.com", "app.example.com"][..],
+        &["app.example.com", "app.example.com"],
+        &["app.example.com/"],
+        // Another name than the route's to a URI parser, but the route's to a
+        // backend that stops at the first colon or strips every trailing dot.
+        &["app.example.com:x@other.example.com"],
+        &["app.example.com.."],
+        &["user@app.example.com"],
+        &["app.example.com:abc"],
+        &["[::1]x"],
+        &["a[b]"],
+        &["[@]"],
+        &["."],
+        &[":80"],
+    ] {
+        assert_eq!(status_of(hosts).await, StatusCode::BAD_REQUEST, "{hosts:?}");
+    }
+    assert_eq!(auth_hits.load(Ordering::SeqCst), spellings.len());
+    assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+
+    // Other names still have the open routes, in any spelling.
+    for host in ["other.example.com", "Other.EXAMPLE.com", "example.org"] {
+        assert_eq!(status(host).await, StatusCode::OK, "{host}");
+    }
+}
+
 #[tokio::test]
 async fn scenario_13_auth_server_cannot_rewrite_upstream_request_framing() {
     let allow = |headers: Vec<HeaderValueOption>, headers_to_remove: Vec<&str>| OkHttpResponse {

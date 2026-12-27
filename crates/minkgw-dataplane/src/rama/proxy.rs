@@ -55,7 +55,7 @@ use minkgw_dataplane_core::otel::traceparent_for_callout;
 use minkgw_dataplane_core::outlier::Outliers;
 use minkgw_dataplane_core::plan::{
     Forward, HeaderSink, ListenerResolution, Plan, Reply, RequestFacts,
-    apply_cors_response_headers, plan_request_with_choices, resolve_listener,
+    apply_cors_response_headers, plan_request_with_choices, resolve_listener, routing_host,
 };
 use minkgw_dataplane_core::router::{
     DEFAULT_MAX_REQUEST_BODY_BYTES, ProxySnapshot, RequestHeaders, SnapshotSlot,
@@ -538,11 +538,6 @@ impl ProxyService {
             .or(uri_authority.as_deref())
             .unwrap_or("")
             .to_string();
-        let host_owned: String = raw_host_owned
-            .parse::<http::uri::Authority>()
-            .ok()
-            .map(|a| a.host().to_string())
-            .unwrap_or_else(|| raw_host_owned.clone());
         let method_owned = req.method().as_str().to_string();
         let path_owned: String = req
             .uri()
@@ -554,6 +549,38 @@ impl ProxyService {
         let target_owned: String = match &query_owned {
             Some(q) => format!("{path_owned}?{q}"),
             None => path_owned.clone(),
+        };
+
+        // A request with several hosts, or with one that is not a host, could
+        // mean another host to the backend than to routing and auth
+        // (RFC 9112 §3.2).
+        let mut hosts = req.headers().get_all(HOST).iter();
+        let readable = hosts.next().is_none_or(|host| host.to_str().is_ok());
+        let one_host = readable && hosts.next().is_none();
+        #[cfg(all(test, not(coverage)))]
+        let one_host = one_host || Mutation::TakeFirstHost.is_active();
+        let host = routing_host(&raw_host_owned).filter(|_| one_host);
+        #[cfg(all(test, not(coverage)))]
+        let host = if Mutation::RouteHostAsSpelled.is_active() {
+            Some(raw_host_owned.clone())
+        } else if Mutation::ReadHostAsAuthority.is_active() {
+            let authority = raw_host_owned.parse::<http::uri::Authority>().ok();
+            authority.map(|a| a.host().to_ascii_lowercase())
+        } else {
+            host
+        };
+        let Some(host_owned) = host else {
+            let reply = Reply::empty(400);
+            self.record_direct_reply("bad_host", reply.status, start);
+            access_log(
+                peer_ip,
+                &method_owned,
+                &path_owned,
+                "bad_host",
+                reply.status,
+                start,
+            );
+            return reply_response(reply);
         };
 
         // HTTP/2 carries the authority in `:authority`, not a `Host` header;

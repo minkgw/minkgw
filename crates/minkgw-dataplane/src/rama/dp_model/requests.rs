@@ -11,6 +11,9 @@
 //! Where the authorization servers set a header, the backend gets it as they
 //! set it, although each client sends one of that name and lists it in
 //! `Connection`; without an authorization server, the backend gets none.
+//! However a client spells the host, its request is accounted for alike, and one
+//! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
+//! open route for a wildcard of the host that a config may have beside it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -48,7 +51,9 @@ use super::{LOG, Mutation, Seen, pool_of, record};
 pub(super) const NAMESPACE: &str = "ns";
 pub(super) const WEB: &str = "web";
 pub(super) const PORT: u16 = 80;
-const HOST: &str = "app.example.com";
+pub(super) const HOST: &str = "app.example.com";
+/// The ways to write `HOST` that a request may use.
+const SPELLINGS: [&str; 3] = [HOST, "APP.example.com", "app.example.com.:80"];
 /// The hostname of the listener that has the route when another claims `HOST`.
 const WILDCARD: &str = "*.example.com";
 const REQUEST: &str = "x-request";
@@ -121,6 +126,11 @@ pub(super) struct Requests {
     /// The authorization servers set `x-auth-user` on what they allow, and
     /// each client sends that header itself and names it in `Connection`.
     pub(super) names_user: bool,
+    /// The `Host` fields of each request, in turn.
+    pub(super) hosts: &'static [&'static [&'static str]],
+    /// Both configs have a second route, for a wildcard of the host, without
+    /// auth and mirrors.
+    pub(super) open_wildcard: bool,
 }
 
 impl Requests {
@@ -130,6 +140,11 @@ impl Requests {
 
     fn claimed(&self, kind: Kind) -> bool {
         self.claimed[kind as usize]
+    }
+
+    /// The `Host` fields of request `n`.
+    fn hosts(&self, n: usize) -> &'static [&'static str] {
+        self.hosts[n % self.hosts.len()]
     }
 
     fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
@@ -163,9 +178,9 @@ impl Requests {
             };
             Vec::from_iter(wanted.then_some(filter))
         };
-        let marked = || {
+        let marked = |name: &str| {
             Some(HeaderMutation {
-                set: HashMap::from([(CONFIG.into(), kind.name().into())]),
+                set: HashMap::from([(CONFIG.into(), name.into())]),
                 ..Default::default()
             })
         };
@@ -187,33 +202,42 @@ impl Requests {
         } else {
             (vec![listener("http", "", auth.listener)], "")
         };
+        let route = RouteConfig {
+            host: HOST.into(),
+            listener_port: PORT.into(),
+            listener_hostname: listener_hostname.into(),
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: "Prefix".into(),
+            }],
+            service_namespace: NAMESPACE.into(),
+            service_name: WEB.into(),
+            port: PORT.into(),
+            max_retries: 1,
+            retry_codes: vec![if kind.retries() { 503 } else { 502 }],
+            request_headers: marked(kind.name()),
+            response_headers: marked(kind.name()),
+            mirror_backends: vec![MirrorBackend {
+                service_namespace: NAMESPACE.into(),
+                service_name: "mirror".into(),
+                port: PORT.into(),
+                numerator: if kind == Kind::A { 50 } else { 30 },
+                denominator: 100,
+            }],
+            external_auth_filters: filters(auth.route),
+            ..Default::default()
+        };
+        let open = self.open_wildcard.then(|| RouteConfig {
+            host: WILDCARD.into(),
+            request_headers: marked("open"),
+            response_headers: marked("open"),
+            mirror_backends: Vec::new(),
+            external_auth_filters: Vec::new(),
+            ..route.clone()
+        });
         CompiledConfig {
             listeners,
-            routes: vec![RouteConfig {
-                host: HOST.into(),
-                listener_port: PORT.into(),
-                listener_hostname: listener_hostname.into(),
-                paths: vec![PathRule {
-                    path: "/".into(),
-                    match_type: "Prefix".into(),
-                }],
-                service_namespace: NAMESPACE.into(),
-                service_name: WEB.into(),
-                port: PORT.into(),
-                max_retries: 1,
-                retry_codes: vec![if kind.retries() { 503 } else { 502 }],
-                request_headers: marked(),
-                response_headers: marked(),
-                mirror_backends: vec![MirrorBackend {
-                    service_namespace: NAMESPACE.into(),
-                    service_name: "mirror".into(),
-                    port: PORT.into(),
-                    numerator: if kind == Kind::A { 50 } else { 30 },
-                    denominator: 100,
-                }],
-                external_auth_filters: filters(auth.route),
-                ..Default::default()
-            }],
+            routes: std::iter::once(route).chain(open).collect(),
             backends: vec![
                 group(WEB, PORT, &self.endpoints(kind)),
                 group("mirror", PORT, &[kind.mirror()]),
@@ -360,10 +384,13 @@ impl Account {
             }
             RequestStep::Arrive => {
                 let (kind, pool) = self.current;
-                if world.claimed(kind) {
+                let hosts = world.hosts(self.requests.len());
+                let refused = !matches!(hosts, [host] if SPELLINGS.contains(host));
+                if refused || world.claimed(kind) {
                     self.requests.push(None);
                     let n = self.requests.len() - 1;
-                    return vec![format!("r{n} got 404"), format!("r{n} is complete")];
+                    let status = if refused { 400 } else { 404 };
+                    return vec![format!("r{n} got {status}"), format!("r{n} is complete")];
                 }
                 let phase = Phase::ListenerAuth;
                 self.requests.push(Some(InFlight { kind, pool, phase }));
@@ -567,14 +594,20 @@ impl Choices for Script {
 }
 
 /// Send request `n` and read the response. Aborting it is what the server does
-/// with a request whose client has left. With `names_user` the client claims
+/// with a request whose client has left. It has a `Host` field for each of
+/// `hosts`. With `names_user` the client claims
 /// to be a user of its choice, and lists that header in `Connection`.
-async fn client(proxy: Arc<ProxyService>, n: usize, names_user: bool) {
+async fn client(
+    proxy: Arc<ProxyService>,
+    n: usize,
+    hosts: &'static [&'static str],
+    names_user: bool,
+) {
     let pending = Unfinished::new(format!("r{n} stopped"));
-    let mut request = Request::builder()
-        .uri("/")
-        .header("host", HOST)
-        .header(REQUEST, n);
+    let mut request = Request::builder().uri("/").header(REQUEST, n);
+    for host in hosts {
+        request = request.header("host", *host);
+    }
     if names_user {
         request = request.header("connection", USER).header(USER, "client");
     }
@@ -585,8 +618,8 @@ async fn client(proxy: Arc<ProxyService>, n: usize, names_user: bool) {
     let config = config.map(|v| format!(" by {}", v.to_str().expect("text")));
     let status = response.status().as_u16();
     record(format!("r{n} got {status}{}", config.unwrap_or_default()));
-    // A request that is denied or has no route draws nothing.
-    let drawn = !matches!(status, 403 | 404);
+    // A request that is refused, denied or has no route draws nothing.
+    let drawn = !matches!(status, 400 | 403 | 404);
     assert_eq!(script.0.is_none(), drawn, "the roll of r{n}");
     let whole = response.into_body().collect().await.is_ok();
     record(format!(
@@ -734,7 +767,7 @@ impl RequestHarness {
             RequestStep::Publish => {}
             RequestStep::Arrive => {
                 let (proxy, n) = (Arc::clone(&self.proxy), self.clients.len());
-                let request = client(proxy, n, self.world.names_user);
+                let request = client(proxy, n, self.world.hosts(n), self.world.names_user);
                 self.clients.push(self.runtime.spawn(request));
             }
             RequestStep::Allow(n) | RequestStep::Deny(n) => {
@@ -796,13 +829,14 @@ impl World for Requests {
 
     fn bounds(&self) -> String {
         format!(
-            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?}",
+            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?} hosts={:?}",
             self.requests,
             self.publications,
             self.failures,
             self.cancellations,
             self.same_endpoints,
-            self.claimed
+            self.claimed,
+            self.hosts
         )
     }
 

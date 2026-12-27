@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use minkgw_model_check::search::{Exploration, assert_equal_futures};
 
 use super::Mutation;
-use super::requests::{Auth, RequestStep, Requests};
+use super::requests::{Auth, HOST, RequestStep, Requests};
 use super::run::{assert_holds, explored, violation};
 
 const LISTENER: Auth = Auth {
@@ -40,6 +40,8 @@ fn moved() -> Requests {
         cancellations: 1,
         max_states: 5_000,
         names_user: false,
+        hosts: &[&[HOST]],
+        open_wildcard: false,
     }
 }
 
@@ -73,6 +75,40 @@ fn named_user() -> Requests {
         auth: [BOTH, NONE],
         names_user: true,
         ..moved()
+    }
+}
+
+/// The first client writes the host in upper case, the second with a trailing
+/// dot and a port. A route for a wildcard of the host, without auth, has what
+/// the host's own route does not get. In B another listener claims the host.
+fn spelled() -> Requests {
+    Requests {
+        name: "other spellings of the host",
+        auth: [ROUTE, LISTENER],
+        hosts: &[&["APP.example.com"], &["app.example.com.:80"]],
+        open_wildcard: true,
+        ..claimed()
+    }
+}
+
+/// The first request has a second `Host` field, the other one does not.
+fn two_hosts() -> Requests {
+    Requests {
+        name: "a request with two hosts",
+        auth: [ROUTE, LISTENER],
+        hosts: &[&[HOST, "other.example.com"], &[HOST]],
+        open_wildcard: true,
+        ..moved()
+    }
+}
+
+/// The first request has a `Host` that names the route's host to one reader and
+/// another host to a URI parser.
+fn two_names() -> Requests {
+    Requests {
+        name: "a request with two names in its host",
+        hosts: &[&["app.example.com:x@other.example.com"], &[HOST]],
+        ..two_hosts()
     }
 }
 
@@ -164,6 +200,45 @@ fn a_host_that_a_listener_without_routes_claims_reaches_no_other_listener() {
     assert_eq!(kinds.iter().filter(of_b).count(), 0, "{kinds:?}");
 }
 
+/// No spelling of the host gets a request past its own route, and the auth of
+/// that route, to the open route for a wildcard of the host, or past the
+/// listener that claims the host.
+#[test]
+fn a_host_is_the_same_however_it_is_spelled() {
+    let found = assert_holds(&spelled());
+    let kinds = kinds(&found);
+    for kind in [
+        "got 404",
+        "checked by 10.0.1.1",
+        "sent to 10.0.0.1 by a",
+        "got 200 by a",
+    ] {
+        assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
+    }
+    let of_b = |kind: &&String| kind.ends_with("by b") || kind.ends_with(".2");
+    assert_eq!(kinds.iter().filter(of_b).count(), 0, "{kinds:?}");
+}
+
+/// The backend could read another host from several fields, or from one that is
+/// not a host, than routing and auth did, so such a request gets 400 and
+/// reaches nobody, under either config.
+#[test]
+fn a_request_with_an_ambiguous_host_reaches_nobody() {
+    for world in [two_hosts(), two_names()] {
+        let found = assert_holds(&world);
+        let seen = kinds(&found);
+        for kind in ["got 400", "got 200 by a", "got 200 by b"] {
+            assert!(seen.contains(kind), "{kind} is not in {seen:?}");
+        }
+        let only = assert_holds(&Requests {
+            requests: 1,
+            ..world
+        });
+        let expected = ["got 400", "is complete"].map(String::from);
+        assert_eq!(kinds(&only), HashSet::from(expected));
+    }
+}
+
 #[test]
 fn faulty_handlers_are_found_with_their_trace() {
     use RequestStep::{Allow, Arrive, Cancel, Publish, Unavailable};
@@ -242,6 +317,24 @@ fn faulty_handlers_are_found_with_their_trace() {
             vec![Publish, Arrive],
             "checked by 10.0.1.2",
         ),
+        (
+            Mutation::RouteHostAsSpelled,
+            spelled(),
+            vec![Arrive],
+            "r0 sent to 10.0.0.1 by open",
+        ),
+        (
+            Mutation::TakeFirstHost,
+            two_hosts(),
+            vec![Arrive],
+            "checked by 10.0.1.1",
+        ),
+        (
+            Mutation::ReadHostAsAuthority,
+            two_names(),
+            vec![Arrive],
+            "r0 sent to 10.0.0.1 by open",
+        ),
     ] {
         // One request is enough for each, and keeps the search small.
         let world = Requests {
@@ -299,6 +392,31 @@ fn deep_a_claimed_host_reaches_no_other_listener_through_a_rollback() {
                 max_states: 100_000,
                 ..moved()
             });
+        }
+    }
+}
+
+/// Other spellings of the host and a second one, while the claim on the host
+/// comes and goes, with every order of auth.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_host_is_the_same_however_it_is_spelled() {
+    for hosts in [spelled().hosts, two_hosts().hosts, two_names().hosts] {
+        for claimed in [[false, false], [false, true], [true, false]] {
+            for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [NONE, NONE]] {
+                assert_holds(&Requests {
+                    name: "hosts, rollback",
+                    auth,
+                    claimed,
+                    hosts,
+                    open_wildcard: true,
+                    publications: 2,
+                    failures: 2,
+                    cancellations: 2,
+                    max_states: 100_000,
+                    ..moved()
+                });
+            }
         }
     }
 }

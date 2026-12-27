@@ -28,9 +28,51 @@ use crate::router::{
 };
 use crate::types::BackendProtocol;
 
+/// The name that listeners and routes are matched by, from a request's `Host`
+/// or authority: without a port, in lower case and without a trailing dot, so
+/// that no spelling of a host misses its route and gets a less specific one.
+/// An empty one is a request without a host.
+///
+/// None unless `authority` is a DNS name or IP address with an optional port
+/// (RFC 9110 §7.2). That is less than a URI authority or a `reg-name` may be:
+/// a backend could read user information, a percent-encoded name or an empty
+/// label as another host than routing and auth did.
+pub fn routing_host(authority: &str) -> Option<String> {
+    if authority.is_empty() {
+        return Some(String::new());
+    }
+    let (host, port) = if let Some(literal) = authority.strip_prefix('[') {
+        let (address, port) = literal.split_once(']')?;
+        let address: std::net::Ipv6Addr = address.parse().ok()?;
+        (format!("[{address}]"), port)
+    } else {
+        let end = authority.find(':').unwrap_or(authority.len());
+        let (name, port) = authority.split_at(end);
+        let name = name.strip_suffix('.').unwrap_or(name);
+        let is_label = |label: &str| {
+            let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+            !label.is_empty() && label.bytes().all(allowed)
+        };
+        if !name.split('.').all(is_label) {
+            return None;
+        }
+        (name.to_ascii_lowercase(), port)
+    };
+    is_port_suffix(port).then_some(host)
+}
+
+/// Whether `suffix` is nothing or `:port`. RFC 3986 lets the port be empty.
+fn is_port_suffix(suffix: &str) -> bool {
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|port| {
+            port.is_empty()
+                || (port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+        })
+}
+
 /// What the stack knows about a request before routing.
 pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
-    /// Request host without a port (from `Host`, else the URI authority).
+    /// The request's [`routing_host`] (from `Host`, else the URI authority).
     pub host: &'a str,
     pub path: &'a str,
     /// Path plus query as it appeared on the request line.
@@ -3332,6 +3374,71 @@ mod tests {
             Plan::Respond(r) | Plan::PostAuthRespond { reply: r, .. } => {
                 panic!("expected grpc-v2, got {}", r.status)
             }
+        }
+    }
+
+    #[test]
+    fn routing_host_is_one_name_for_every_spelling_of_a_host() {
+        for spelling in [
+            "app.example.com",
+            "APP.example.com",
+            "App.Example.Com:8080",
+            "app.example.com.",
+            "app.example.com.:80",
+            "app.example.com:",
+        ] {
+            assert_eq!(
+                routing_host(spelling).as_deref(),
+                Some("app.example.com"),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            routing_host("[2001:DB8::1]:80").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(routing_host("10.0.0.1:80").as_deref(), Some("10.0.0.1"));
+        assert_eq!(routing_host("my_app").as_deref(), Some("my_app"));
+        assert_eq!(routing_host("").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn routing_host_refuses_what_a_host_field_may_not_hold() {
+        for invalid in [
+            // More than a host and a port.
+            "app.example.com/",
+            "a, b",
+            "app example.com",
+            "user@app.example.com",
+            "app.example.com:x@other.example.com",
+            "app.example.com:80@other.example.com",
+            // Not a port.
+            "app.example.com:abc",
+            "app.example.com:+80",
+            "app.example.com:80:80",
+            "app.example.com:65536",
+            // Not a name.
+            ".",
+            ":80",
+            ".:80",
+            "app.example.com..",
+            "app..example.com",
+            ".example.com",
+            "%61pp.example.com",
+            "*.example.com",
+            // Not an IP literal.
+            "[::1",
+            "[::1]x",
+            "[::1]80",
+            "[::1]:x",
+            "[]",
+            "[@]",
+            "[app.example.com]",
+            "[10.0.0.1]",
+            "a[b]",
+            "2001:db8::1",
+        ] {
+            assert_eq!(routing_host(invalid), None, "{invalid}");
         }
     }
 

@@ -55,6 +55,14 @@ pub(super) enum Mutation {
     /// Give a listener without routes no place among the listeners of its
     /// port, as up to `0.8.0` unless one of them asked an authorization server.
     ForgetListenersWithoutRoutes,
+    /// Match listeners and routes by the host as the client spelled it, as up to
+    /// `0.8.0`.
+    RouteHostAsSpelled,
+    /// Read `Host` as a URI authority, which may have user information.
+    ReadHostAsAuthority,
+    /// Serve a request with several `Host` fields by the first, as up to
+    /// `0.8.0`.
+    TakeFirstHost,
     /// Check the idle budget before a connection is inserted, but count the
     /// connection only then, as before §5.1.
     ReserveAfterInsert,
