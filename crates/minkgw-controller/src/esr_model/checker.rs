@@ -552,6 +552,9 @@ pub(crate) fn check_sim_with_mode(
             if let Err(msg) = properties::check_l4_backends_permitted(&sim.store) {
                 errs.push(msg);
             }
+            if let Err(msg) = properties::check_listener_sets_permitted(&sim.cluster, &sim.store) {
+                errs.push(msg);
+            }
             errs
         },
     );

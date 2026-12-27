@@ -1468,7 +1468,7 @@ mod tests {
                     &gw.spec.listeners,
                     &gateway_tls,
                     None,
-                    Vec::new(),
+                    None,
                     store,
                 );
                 let key = NamespacedName {
@@ -1693,7 +1693,7 @@ mod tests {
     #[tokio::test]
     async fn promotion_converges_three_sibling_listener_sets_in_adversarial_order() {
         use futures::StreamExt;
-        use std::collections::{BTreeMap, HashMap};
+        use std::collections::HashMap;
 
         let store = Arc::new(ConfigStore::new());
         let (tx, mut compiled_rx) = watch::channel(CompiledConfig {
@@ -1740,7 +1740,7 @@ mod tests {
                 listeners: Vec::new(),
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1885,8 +1885,7 @@ mod tests {
         ) {
             let ls = ls_map.get(name).unwrap();
             let started_tick = ls_sync.next_tick();
-            let (state, _, _) =
-                reconcilers::listener_set::evaluate_listener_set(ls, store, &BTreeMap::new());
+            let (state, _, _) = reconcilers::listener_set::evaluate_listener_set(ls, store, None);
             let key = NamespacedName {
                 namespace: "default".into(),
                 name: name.to_string(),

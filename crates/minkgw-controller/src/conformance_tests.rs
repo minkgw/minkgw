@@ -325,7 +325,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -379,7 +379,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -442,7 +442,7 @@ mod tests {
                 listeners: listener_states,
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1957,7 +1957,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2244,7 +2244,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2430,7 +2430,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2716,7 +2716,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -3337,7 +3337,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5235,7 +5235,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5612,7 +5612,7 @@ mod tests {
                 listeners: vec![make_http_listener("gw-l", 80, Some("gw.example.com"))],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5699,7 +5699,7 @@ mod tests {
                 )],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".into()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -5947,7 +5947,7 @@ mod tests {
                 listeners: misdirected_gateway_listeners(),
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -6335,7 +6335,7 @@ mod tests {
             &serde_json::from_value::<Vec<_>>(listeners(&["gw.com"])).unwrap(),
             &crate::store::GatewayTlsState::default(),
             Some("Same".to_string()),
-            vec![],
+            None,
             &store,
         );
         store.gateways.insert(key("gw"), gw);
@@ -6350,8 +6350,7 @@ mod tests {
                 "spec": { "parentRef": { "name": "gw" }, "listeners": listeners(hostnames) },
             }))
             .unwrap();
-            let (state, _, _) =
-                listener_set::evaluate_listener_set(&set, &store, &Default::default());
+            let (state, _, _) = listener_set::evaluate_listener_set(&set, &store, None);
             assert!(state.accepted, "{name}");
             store.listener_sets.insert(key(name), state);
         }
@@ -6439,7 +6438,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -7757,7 +7756,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },
@@ -8086,7 +8085,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },
@@ -8223,7 +8222,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },

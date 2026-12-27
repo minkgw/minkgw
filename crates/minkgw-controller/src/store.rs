@@ -3006,11 +3006,10 @@ pub struct GatewayState {
     pub generation: i64,
     /// ListenerSet attachment policy. None = ListenerSets not allowed (default per spec).
     pub allowed_listener_namespaces_from: Option<String>,
-    /// `matchLabels` from the Gateway's allowedListeners selector (only used
-    /// when `allowed_listener_namespaces_from == Some("Selector")`). Each
-    /// entry is (label_key, label_value). All must match on the ListenerSet's
-    /// namespace for acceptance.
-    pub allowed_listener_match_labels: Vec<(String, String)>,
+    /// The Gateway's allowedListeners namespace selector (only used when
+    /// `allowed_listener_namespaces_from == Some("Selector")`).
+    pub allowed_listener_selector:
+        Option<k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector>,
     /// `spec.tls`. Kept with the listeners so that no reader sees them without
     /// the client validation that goes with them.
     pub tls: GatewayTlsState,
@@ -4096,7 +4095,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );

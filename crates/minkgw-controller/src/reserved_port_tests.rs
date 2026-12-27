@@ -148,7 +148,7 @@ fn observe(store: &ConfigStore, gw: &Gateway, ls: Option<&ListenerSet>) -> Obser
     };
     let (listener_set, listener_set_top) = match ls {
         Some(ls) => {
-            let (state, top, per_listener) = evaluate_listener_set(ls, store, &BTreeMap::new());
+            let (state, top, per_listener) = evaluate_listener_set(ls, store, None);
             store.listener_sets.insert(key("ls"), state);
             (by_listener(&per_listener), conditions(&top))
         }
@@ -415,7 +415,7 @@ fn unaccepted_gateway_class_is_reported_ahead_of_the_port() {
             .listeners,
         &Default::default(),
         None,
-        Vec::new(),
+        None,
         &store(),
     );
     assert_eq!(

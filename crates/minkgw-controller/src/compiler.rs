@@ -2818,7 +2818,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -3435,7 +3435,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -4113,7 +4113,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -4205,7 +4205,7 @@ mod tests {
                     .collect(),
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -4563,7 +4563,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -5137,7 +5137,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -5863,7 +5863,7 @@ mod tests {
                 listeners,
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -6928,7 +6928,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -6983,7 +6983,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -7827,7 +7827,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -7911,7 +7911,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -8005,7 +8005,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -8086,7 +8086,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -8201,7 +8201,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -8739,7 +8739,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -10077,8 +10077,7 @@ mod tests {
             }))
             .unwrap();
             let reconcile = || {
-                let (state, _, _) =
-                    listener_set::evaluate_listener_set(&set, &store, &Default::default());
+                let (state, _, _) = listener_set::evaluate_listener_set(&set, &store, None);
                 store.listener_sets.insert(tls_key("infra", "ls"), state);
                 tls_route::reconcile_tls_route_inner(&route, &store).unwrap();
             };
@@ -10162,8 +10161,7 @@ mod tests {
                     },
                 }))
                 .unwrap();
-                let (state, _, _) =
-                    listener_set::evaluate_listener_set(&set, &store, &Default::default());
+                let (state, _, _) = listener_set::evaluate_listener_set(&set, &store, None);
                 let reason = state.not_accepted_reason.clone();
                 store.listener_sets.insert(tls_key(namespace, name), state);
                 tls_route::reconcile_tls_route_inner(&route, &store).unwrap();
@@ -10853,7 +10851,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
                     ..Default::default()
                 },
             );
@@ -11087,7 +11085,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
                     ..Default::default()
                 },
             );
@@ -11346,7 +11344,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -12320,7 +12318,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -12406,7 +12404,7 @@ mod tests {
                 namespace: "default".to_string(),
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
                 listeners: vec![ListenerState {
                     name: "http".to_string(),
                     port: 80,
@@ -12730,7 +12728,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -12762,7 +12760,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -12955,7 +12953,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -12970,7 +12968,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -13128,7 +13126,7 @@ kinds: None,
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: Some("All".to_string()),
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
                 ..Default::default()
             },
         );
@@ -13520,7 +13518,7 @@ kinds: None,
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
                 tls: Default::default(),
             },
         );
@@ -13589,7 +13587,7 @@ kinds: None,
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
                 tls: Default::default(),
             },
         );
@@ -13965,7 +13963,7 @@ kinds: None,
                 &serde_json::from_value::<Vec<_>>(of_gateway).unwrap(),
                 &GatewayTlsState::default(),
                 Some("All".into()),
-                vec![],
+                None,
                 &f.store,
             );
             f.store.gateways.insert(key("infra", "gw"), gw);
@@ -13982,11 +13980,7 @@ kinds: None,
                     },
                 }))
                 .unwrap();
-                let (state, _, _) = listener_set::evaluate_listener_set(
-                    &ls,
-                    &f.store,
-                    &std::collections::BTreeMap::new(),
-                );
+                let (state, _, _) = listener_set::evaluate_listener_set(&ls, &f.store, None);
                 f.store.listener_sets.insert(key(namespace, "ls"), state);
                 (parent_kind, parent_name) = (ParentKind::ListenerSet, "ls");
             }

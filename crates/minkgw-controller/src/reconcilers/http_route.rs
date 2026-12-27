@@ -156,7 +156,7 @@ pub(crate) fn bind_to_parents(
             listeners: gw_listeners,
             generation: 0,
             allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
+            allowed_listener_selector: None,
 
             ..Default::default()
         };
@@ -298,7 +298,7 @@ pub(crate) fn hostnames_compatible(
     false
 }
 
-fn selector_has_constraints(
+pub(crate) fn selector_has_constraints(
     selector: &k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector,
 ) -> bool {
     selector
@@ -1265,7 +1265,7 @@ mod tests {
             listeners,
             generation: 1,
             allowed_listener_namespaces_from: None,
-            allowed_listener_match_labels: Vec::new(),
+            allowed_listener_selector: None,
 
             ..Default::default()
         };

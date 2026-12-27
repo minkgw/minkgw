@@ -501,6 +501,56 @@ impl World {
         }
     }
 
+    /// A Gateway that admits ListenerSets by a namespace selector with
+    /// `matchLabels` (`team: alpha`) and `matchExpressions` (`env` is not
+    /// `dev`), and a ListenerSet in `apps`, whose labels change.
+    pub(crate) fn listener_set_selector() -> Self {
+        let labels =
+            |team: &str, env: &str| json!({"metadata": {"labels": {"team": team, "env": env}}});
+        Self {
+            kinds: vec![Kind::Gateway, Kind::ListenerSet, Kind::Namespace],
+            templates: BTreeMap::from([
+                (gw_key(), selecting_gateway_object()),
+                (apps_ls_key(), in_namespace(listener_set_object(), "apps")),
+                (apps_ns_key(), env_namespace_object("prod")),
+            ]),
+            edits: BTreeMap::from([
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_ENV_DEV)),
+                    labels("alpha", "dev"),
+                ),
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_ENV_PROD)),
+                    labels("alpha", "prod"),
+                ),
+                (
+                    (apps_ns_key(), Arc::from(EDIT_NS_LABEL_BETA)),
+                    labels("beta", "prod"),
+                ),
+                (
+                    (gw_key(), Arc::from(EDIT_GW_EXCLUDE_PROD)),
+                    json!({"spec": {"allowedListeners": allowed_listeners_except("prod")}}),
+                ),
+                (
+                    (gw_key(), Arc::from(EDIT_GW_EMPTY_SELECTOR)),
+                    json!({"spec": {"allowedListeners": {"namespaces": {"selector": {
+                        "matchLabels": {"team": null},
+                        "matchExpressions": []
+                    }}}}}),
+                ),
+            ]),
+            actions: vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_DEV),
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_PROD),
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR),
+                UserAction::delete(apps_ns_key()),
+                UserAction::create(apps_ns_key()),
+            ],
+        }
+    }
+
     /// Cross-namespace ReferenceGrant world: Gateway + HTTPRoute in `apps`
     /// targeting a Service in `backend-ns` authorized by a ReferenceGrant in
     /// `backend-ns`.
@@ -1047,6 +1097,40 @@ pub(crate) fn namespace_object(team: &str) -> Value {
         "apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": "apps", "labels": {"team": team}}
     })
+}
+
+/// Edit labels: the `env` label of Namespace `apps`.
+pub(crate) const EDIT_NS_ENV_DEV: &str = "ns-env-dev";
+pub(crate) const EDIT_NS_ENV_PROD: &str = "ns-env-prod";
+/// Edit label: the Gateway's selector excludes `prod` instead of `dev`.
+pub(crate) const EDIT_GW_EXCLUDE_PROD: &str = "gw-exclude-prod";
+/// Edit label: the Gateway's selector asks for nothing, which admits nobody.
+pub(crate) const EDIT_GW_EMPTY_SELECTOR: &str = "gw-empty-selector";
+
+pub(crate) fn apps_ls_key() -> ObjKey {
+    ("listenersets".into(), "apps".into(), "ls".into())
+}
+
+fn allowed_listeners_except(env: &str) -> Value {
+    json!({"namespaces": {
+        "from": "Selector",
+        "selector": {
+            "matchLabels": {"team": "alpha"},
+            "matchExpressions": [{"key": "env", "operator": "NotIn", "values": [env]}]
+        }
+    }})
+}
+
+pub(crate) fn selecting_gateway_object() -> Value {
+    let mut gateway = http_gateway_object("gw", "*.example.com", false);
+    gateway["spec"]["allowedListeners"] = allowed_listeners_except("dev");
+    gateway
+}
+
+pub(crate) fn env_namespace_object(env: &str) -> Value {
+    let mut namespace = namespace_object("alpha");
+    namespace["metadata"]["labels"]["env"] = json!(env);
+    namespace
 }
 
 pub(crate) fn policy_gateway_class_object(lkg_ns: &str) -> Value {

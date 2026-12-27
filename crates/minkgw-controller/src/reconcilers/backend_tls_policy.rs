@@ -1302,7 +1302,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1318,7 +1318,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1396,7 +1396,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1412,7 +1412,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -1449,7 +1449,7 @@ mod tests {
                     listeners: vec![],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: Vec::new(),
+                    allowed_listener_selector: None,
 
                     ..Default::default()
                 },
@@ -2122,7 +2122,7 @@ mod tests {
                 ],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2244,7 +2244,7 @@ mod tests {
                 listeners: vec![],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: Vec::new(),
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2486,7 +2486,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2521,7 +2521,7 @@ mod tests {
                 }],
                 generation: 1,
                 allowed_listener_namespaces_from: None,
-                allowed_listener_match_labels: vec![],
+                allowed_listener_selector: None,
 
                 ..Default::default()
             },
@@ -2770,7 +2770,7 @@ mod tests {
                     }],
                     generation: 1,
                     allowed_listener_namespaces_from: None,
-                    allowed_listener_match_labels: vec![],
+                    allowed_listener_selector: None,
                     tls: Default::default(),
                 },
             );

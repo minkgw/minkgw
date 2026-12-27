@@ -2222,6 +2222,114 @@ fn converges_listener_set() {
     assert_converges(&check(sim, &h, MAX_STATES));
 }
 
+/// The settled [`World::listener_set_selector`] with Namespace `apps` in `env`.
+fn settled_listener_selector(h: &Harness, env: &str, actions: Vec<UserAction>) -> Sim {
+    use super::world::{apps_ls_key, apps_ns_key, env_namespace_object};
+    let world = World::listener_set_selector();
+    let objects = [
+        (gw_key(), world.templates[&gw_key()].clone()),
+        (apps_ls_key(), world.templates[&apps_ls_key()].clone()),
+        (apps_ns_key(), env_namespace_object(env)),
+    ];
+    let mut sim = settled_world_in(h, world, &objects, budget(1));
+    sim.allowed_actions = actions;
+    sim
+}
+
+/// Whether ListenerSet `apps/ls` tells its owner that it is accepted.
+fn listener_set_reported_accepted(sim: &Sim) -> bool {
+    let status = &sim.cluster.objects[&super::world::apps_ls_key()]["status"];
+    let conditions = status["conditions"].as_array().expect("conditions");
+    let accepted = conditions.iter().find(|c| c["type"] == "Accepted");
+    accepted.expect("an Accepted condition")["status"] == "True"
+}
+
+/// A ListenerSet is accepted while its namespace meets the whole selector of
+/// the Gateway, `matchExpressions` included, as the namespace's labels and the
+/// selector change.
+#[test]
+fn listener_set_attaches_only_from_a_selected_namespace() {
+    use super::world::{
+        EDIT_GW_EMPTY_SELECTOR, EDIT_GW_EXCLUDE_PROD, EDIT_NS_ENV_DEV, EDIT_NS_ENV_PROD,
+        EDIT_NS_LABEL_BETA, apps_ns_key,
+    };
+    let h = Harness::new();
+    for (env, accepted, actions) in [
+        (
+            "prod",
+            true,
+            vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_DEV),
+                UserAction::edit(apps_ns_key(), EDIT_NS_LABEL_BETA),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR),
+                UserAction::delete(apps_ns_key()),
+            ],
+        ),
+        (
+            "dev",
+            false,
+            vec![
+                UserAction::edit(apps_ns_key(), EDIT_NS_ENV_PROD),
+                UserAction::edit(gw_key(), EDIT_GW_EXCLUDE_PROD),
+            ],
+        ),
+    ] {
+        let settled = settled_listener_selector(&h, env, actions);
+        assert_eq!(listener_set_reported_accepted(&settled), accepted, "{env}");
+        assert_converges(&check(settled, &h, MAX_STATES));
+    }
+}
+
+/// An admitted ListenerSet is refused again once the selector asks for nothing.
+#[test]
+fn listener_set_detaches_when_the_selector_is_emptied() {
+    use super::world::EDIT_GW_EMPTY_SELECTOR;
+    let h = Harness::new();
+    let empty = UserAction::edit(gw_key(), EDIT_GW_EMPTY_SELECTOR);
+    let mut sim = settled_listener_selector(&h, "prod", vec![empty.clone()]);
+    assert!(listener_set_reported_accepted(&sim));
+    sim.apply(&Step::User(empty), &h);
+    sim.run_to_rest(&h);
+    let selector = &sim.cluster.objects[&gw_key()]["spec"]["allowedListeners"]["namespaces"];
+    assert_eq!(
+        selector["selector"],
+        json!({"matchLabels": {}, "matchExpressions": []})
+    );
+    assert!(!listener_set_reported_accepted(&sim));
+}
+
+/// Every pair of label and selector changes.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_listener_set_attaches_only_from_a_selected_namespace() {
+    let h = Harness::new();
+    let actions = World::listener_set_selector().actions;
+    let mut initial = settled_listener_selector(&h, "prod", actions);
+    initial.user_budget = budget(2);
+    assert_converges(&check(initial, &h, MAX_STATES));
+}
+
+/// The model finds a controller that reads the selector without its
+/// `matchExpressions` (as up to `0.8.0`), in the settled world already: a fresh
+/// controller accepts the same, so only the property can tell.
+#[test]
+fn mutation_listener_selector_ignores_expressions_fails() {
+    let _guard = mutations::with_listener_selector_ignores_expressions();
+    let h = Harness::new();
+    let initial = settled_listener_selector(&h, "dev", Vec::new());
+    assert!(listener_set_reported_accepted(&initial));
+    let Outcome::Violations(violations) = check(initial, &h, MAX_STATES).outcome else {
+        panic!("expected LISTENERSET NOT PERMITTED");
+    };
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("LISTENERSET NOT PERMITTED")),
+        "got: {violations:?}"
+    );
+}
+
 /// A `TLSRoute` on a `ListenerSet`: either side, or the Gateway, may come and go.
 #[test]
 fn converges_tls_route_on_a_listener_set() {

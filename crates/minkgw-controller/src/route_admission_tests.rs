@@ -144,8 +144,7 @@ impl Case {
             json!({ "parentRef": { "name": "gw" }, "listeners": listeners }),
         ))
         .unwrap();
-        let (state, _, _) =
-            listener_set::evaluate_listener_set(&set, &self.store, &Default::default());
+        let (state, _, _) = listener_set::evaluate_listener_set(&set, &self.store, None);
         let counts = state
             .listeners
             .iter()

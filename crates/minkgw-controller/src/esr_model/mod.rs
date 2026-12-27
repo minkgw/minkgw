@@ -40,6 +40,7 @@ pub(crate) mod mutations {
         static WITHDRAW_KEY_BEFORE_ROLLOUT: Cell<bool> = const { Cell::new(false) };
         static L4_COMPILE_IGNORES_LISTENER_NAMESPACES: Cell<bool> = const { Cell::new(false) };
         static L4_COMPILE_TRUSTS_RECONCILED_GRANTS: Cell<bool> = const { Cell::new(false) };
+        static LISTENER_SELECTOR_IGNORES_EXPRESSIONS: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -149,6 +150,16 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_l4_compile_trusts_reconciled_grants() -> MutationGuard {
         set(&L4_COMPILE_TRUSTS_RECONCILED_GRANTS)
+    }
+
+    /// A Gateway's `allowedListeners` selector is read without its
+    /// `matchExpressions` (as up to `0.8.0`).
+    pub(crate) fn listener_selector_ignores_expressions() -> bool {
+        LISTENER_SELECTOR_IGNORES_EXPRESSIONS.with(Cell::get)
+    }
+
+    pub(crate) fn with_listener_selector_ignores_expressions() -> MutationGuard {
+        set(&LISTENER_SELECTOR_IGNORES_EXPRESSIONS)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

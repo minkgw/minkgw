@@ -9,6 +9,8 @@
 //! - The compiled config sends a listener's TCP, UDP and TLS connections only
 //!   to a Service that a route the listener admits names and may use, judged
 //!   from the store that was compiled.
+//! - A `ListenerSet` is accepted at a resting place only if its Gateway's
+//!   `allowedListeners` admit its namespace, judged from the cluster.
 //! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
 //!   type, status)` conditions and advances appropriately on transitions and
 //!   newly added conditions across every controller `/status` write.
@@ -410,6 +412,75 @@ pub(crate) fn check_l4_backends_permitted(store: &ConfigStore) -> Result<(), Str
                 target.backend_namespace,
                 target.backend_name,
                 target.backend_port,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `labels` meet a `LabelSelector`, restated from the Kubernetes API.
+fn selector_matches(selector: &Value, labels: &Value) -> bool {
+    let equal = selector["matchLabels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(key, value)| labels[key] == *value);
+    let expressions = selector["matchExpressions"].as_array();
+    equal
+        && expressions.into_iter().flatten().all(|expression| {
+            let label = &labels[expression["key"].as_str().unwrap_or_default()];
+            let listed = expression["values"]
+                .as_array()
+                .is_some_and(|values| values.contains(label));
+            match expression["operator"].as_str() {
+                Some("In") => listed,
+                Some("NotIn") => !listed,
+                Some("Exists") => !label.is_null(),
+                Some("DoesNotExist") => label.is_null(),
+                _ => false,
+            }
+        })
+}
+
+/// Whether a `LabelSelector` asks for anything.
+fn selector_asks(selector: &Value) -> bool {
+    let labels = selector["matchLabels"].as_object();
+    let expressions = selector["matchExpressions"].as_array();
+    labels.is_some_and(|l| !l.is_empty()) || expressions.is_some_and(|e| !e.is_empty())
+}
+
+/// Property 6: at a resting place, an accepted `ListenerSet` has a Gateway whose
+/// `allowedListeners` admit its namespace. Both are read from the cluster,
+/// because the store may have lost part of what the Gateway asks for. A
+/// selector that is missing or empty admits nobody.
+pub(crate) fn check_listener_sets_permitted(
+    cluster: &Cluster,
+    store: &ConfigStore,
+) -> Result<(), String> {
+    let object = |resource: &str, namespace: &str, name: &str| {
+        let key = (resource.into(), namespace.into(), name.into());
+        cluster.objects.get(&key)
+    };
+    for set in store.listener_sets.iter().filter(|set| set.accepted) {
+        let (namespace, parent) = (&set.namespace, &set.parent_gateway);
+        let admitted = object("gateways", &parent.namespace, &parent.name).is_some_and(|gw| {
+            let allowed = &gw["spec"]["allowedListeners"]["namespaces"];
+            match allowed["from"].as_str() {
+                Some("All") => true,
+                Some("Same") => *namespace == parent.namespace,
+                Some("Selector") => {
+                    let selector = &allowed["selector"];
+                    selector_asks(selector)
+                        && object("namespaces", "", namespace)
+                            .is_some_and(|ns| selector_matches(selector, &ns["metadata"]["labels"]))
+                }
+                _ => false,
+            }
+        });
+        if !admitted {
+            return Err(format!(
+                "LISTENERSET NOT PERMITTED: Gateway {}/{} does not admit namespace {namespace}, but its ListenerSet {} is accepted",
+                parent.namespace, parent.name, set.name
             ));
         }
     }
