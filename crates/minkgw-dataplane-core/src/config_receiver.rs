@@ -1337,7 +1337,7 @@ pub fn build_backend_client_cert_from_proto(
     }
     if entry.cert_blocked {
         warn!(
-            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); omitting client identity (TLSRoute upstream dials will fail closed)",
+            "Gateway {}/{}: backend client certificate is blocked by TLS crypto policy (cert_blocked=true); outbound TLS dials will fail closed",
             gateway.0, gateway.1
         );
         return None;
@@ -8671,7 +8671,14 @@ mod tests {
         assert_eq!(policy.enforce_digest, "deadbeef12345678");
         assert!(policy.enforce_frontend.is_some());
         assert!(policy.enforce_backend.is_some());
-        assert!(state.snapshot.load().backend_client_cert.is_none());
+        let snap = state.snapshot.load();
+        assert!(snap.backend_client_cert.is_none());
+        assert!(snap.backend_client_cert_blocked);
+        assert!(
+            snap.tls_policy.as_ref().is_some_and(
+                |p| p.enforce_digest == "deadbeef12345678" && p.enforce_backend.is_some()
+            )
+        );
 
         // 2. Follow-up config with P-384 HTTPS listener succeeds over real TLS.
         apply_config_for_gateway(make_config(&p384_cert, &p384_key), &state, ("ns", "gw")).unwrap();

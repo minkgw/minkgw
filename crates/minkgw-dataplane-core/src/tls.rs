@@ -1466,9 +1466,10 @@ pub fn build_backend_tls_client_config_for_policy(
 /// Build a [`CachedBackendTlsConfig`] for `upstream_tls` backends with
 /// `verify_cert == false` (no `BackendTLSPolicy`).
 ///
-/// Wraps [`NoChainCheckVerifier`] inside [`PolicyServerCertVerifier::no_chain_check`]
-/// when `enforce` is active so key exchange, signature algorithms, presented
-/// server SPKIs, and Gateway client identity policy are still enforced.
+/// Uses [`PolicyServerCertVerifier::with_no_chain_check`] when `enforce` is
+/// active so key exchange, signature algorithms, presented server SPKIs, and
+/// Gateway client identity policy are enforced without double signature
+/// verification, or [`NoChainCheckVerifier`] directly when no policy is active.
 pub fn build_unverified_backend_tls_client_config(
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
@@ -1478,14 +1479,11 @@ pub fn build_unverified_backend_tls_client_config(
         .map(|rs| Arc::clone(&rs.provider))
         .unwrap_or_else(crypto_provider);
     let base = client_config_builder(Arc::clone(&provider), enforce)?;
-    let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
-        Arc::new(NoChainCheckVerifier::new(provider));
-    let verifier = match enforce {
-        Some(rs) => Arc::new(PolicyServerCertVerifier::no_chain_check(
-            inner,
-            Arc::clone(rs),
-        )) as Arc<dyn rustls::client::danger::ServerCertVerifier>,
-        None => inner,
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match enforce {
+        Some(rs) => Arc::new(PolicyServerCertVerifier::with_no_chain_check(Arc::clone(
+            rs,
+        ))),
+        None => Arc::new(NoChainCheckVerifier::new(provider)),
     };
     let with_verifier = base.dangerous().with_custom_certificate_verifier(verifier);
     finish_backend_client_config(with_verifier, client_identity, enforce, alpn_protocols)
