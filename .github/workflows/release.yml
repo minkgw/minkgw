@@ -298,7 +298,8 @@ jobs:
           Full changelog: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/$GITHUB_REF_NAME/CHANGELOG.md)
           NOTES
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists; skipping creation."
+            echo "Release $GITHUB_REF_NAME already exists; only attaching the SBOMs."
+            gh release upload "$GITHUB_REF_NAME" /tmp/sboms/*.spdx.json --clobber
           else
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --verify-tag /tmp/sboms/*.spdx.json
           fi

@@ -36,7 +36,7 @@ cosign verify "ghcr.io/minkgw/controller:$VERSION" \
   --certificate-identity "https://github.com/minkgw/minkgw/.github/workflows/release.yml@refs/tags/v$VERSION"
 ```
 
-The same command verifies `ghcr.io/minkgw/dataplane` and the chart, `ghcr.io/minkgw/charts/minkgw`. Flux checks the chart's signature by itself if its `OCIRepository` has:
+The same command verifies `ghcr.io/minkgw/dataplane` and the chart, `ghcr.io/minkgw/charts/minkgw`. Flux 2.8 or later checks the chart's signature by itself if its `OCIRepository` has the snippet below. Older versions cannot read cosign 3 signatures and would reject the chart.
 
 ```yaml
 spec:
@@ -55,7 +55,7 @@ gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/m
 
 **SBOM.** Each GitHub release has an SPDX file per binary and architecture, which lists the crates that are compiled into it. Scan it for known vulnerabilities, for example with `trivy sbom FILE` or `grype sbom:FILE`. The images contain a single static binary, so scanning the image itself finds no crates.
 
-**Licenses.** The images contain minkgw's license and those of all crates in `/licenses`.
+**Licenses.** The images contain the licenses of minkgw, all crates, Rust's standard library and musl in `/licenses`. The SBOM lists only the crates.
 
 ## Security Model
 

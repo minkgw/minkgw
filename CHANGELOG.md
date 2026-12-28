@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The chart value `controller.controllerName` is back, and now the controller uses it. Two installs in one cluster work side by side if each has a name and a namespace of its own. `0.8.2` had removed the value because the controller ignored it ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - The controller detects another install in the cluster with the same `controllerName`. The two used to overwrite each other's dataplanes endlessly. Now one waits until the other is gone, logs an error, and sets the new metric `minkgw_controller_install_conflict`. The ClusterRole gets two new read permissions for this: list ClusterRoleBindings, and get the Leases named `minkgw-controller` ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - The images and the Helm chart of a release are signed with cosign and have a build provenance attestation. The GitHub release has an SBOM for each binary, which vulnerability scanners can read. [`SECURITY.md`](SECURITY.md#verifying-a-release) says how to verify a release ([#133](https://github.com/minkgw/minkgw/issues/133)).
-- The images have the standard OCI labels, and the license texts of minkgw and of all crates in `/licenses` ([#133](https://github.com/minkgw/minkgw/issues/133)).
+- The images have the standard OCI labels, and the license texts of minkgw, all crates, Rust's standard library and musl in `/licenses` ([#133](https://github.com/minkgw/minkgw/issues/133)).
 
 ### Fixed
 
