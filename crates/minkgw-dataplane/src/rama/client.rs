@@ -51,10 +51,7 @@ use super::dp_model::Mutation;
 use minkgw_dataplane_core::connect::ConnectLimit;
 use minkgw_dataplane_core::h2::{UPSTREAM_H2_CONNECTION_WINDOW, UPSTREAM_H2_STREAM_WINDOW};
 use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity, SnapshotSlot};
-use minkgw_dataplane_core::tls::{
-    CachedBackendTlsConfig, build_backend_tls_client_config_for_policy,
-    build_unverified_backend_tls_client_config, build_verified_roots_backend_tls_client_config,
-};
+use minkgw_dataplane_core::tls::CachedBackendTlsConfig;
 use minkgw_dataplane_core::tls_policy::{CompiledRuleSet, extract_tls_policy_rejection};
 
 #[cfg(all(test, not(coverage)))]
@@ -155,15 +152,22 @@ pub struct UpstreamTlsRequest {
     pub mode: UpstreamTlsMode,
     pub client_identity: Option<Arc<ClientIdentity>>,
     pub enforce: Option<Arc<CompiledRuleSet>>,
+    pub audit: Option<Arc<CompiledRuleSet>>,
+    pub enforce_epoch: Option<Arc<minkgw_dataplane_core::tls_compliance::StalePolicyEpoch>>,
     pub policy_key: u64,
-    pub client_cert_blocked: bool,
+    pub backend_service: Option<Arc<str>>,
+    pub backend_port: Option<u16>,
 }
 
 impl rama::extensions::Extension for UpstreamTlsRequest {}
 
-/// Wraps a `tokio_rustls::client::TlsStream` with Rama's `ExtensionsRef` so
-/// `handshake` can drive it directly without Rama's `TlsConnector`.
-struct UpstreamTlsIo<S>(S, Extensions);
+/// Wraps a `tokio_rustls::client::TlsStream` with Rama's `ExtensionsRef` and an
+/// optional backend `StalePolicyGuard` held for the exact socket lifetime.
+struct UpstreamTlsIo<S>(
+    S,
+    Extensions,
+    #[allow(dead_code)] Option<minkgw_dataplane_core::tls_compliance::StalePolicyGuard>,
+);
 
 impl<S> ExtensionsRef for UpstreamTlsIo<S> {
     fn extensions(&self) -> &Extensions {
@@ -847,22 +851,38 @@ pub struct Upstream {
     /// set is only read; it is written when it fills or loses a connection.
     h2: Arc<H2Sets>,
     h2_next: AtomicUsize,
+    compliance: Option<Arc<minkgw_dataplane_core::tls_compliance::TlsComplianceRecorder>>,
 }
 
 impl Upstream {
     #[cfg(test)]
     pub fn new(exec: Executor) -> Self {
-        Self::new_inner(exec, None)
+        Self::new_inner(exec, None, None)
     }
 
     /// Build an `Upstream` that watches `snapshot` for backend TLS policy
     /// key changes and promptly retires superseded idle HTTP/2 and HTTP/1
     /// connections without waiting for `H2_IDLE_TIMEOUT`.
+    #[cfg(test)]
     pub fn new_with_snapshot(exec: Executor, snapshot: SnapshotSlot) -> Self {
-        Self::new_inner(exec, Some(snapshot))
+        Self::new_inner(exec, Some(snapshot), None)
     }
 
-    fn new_inner(exec: Executor, snapshot: Option<SnapshotSlot>) -> Self {
+    /// Build an `Upstream` with optional `snapshot` policy watching and
+    /// optional MIP-0002 compliance telemetry recording.
+    pub fn new_with_snapshot_and_compliance(
+        exec: Executor,
+        snapshot: SnapshotSlot,
+        compliance: Option<Arc<minkgw_dataplane_core::tls_compliance::TlsComplianceRecorder>>,
+    ) -> Self {
+        Self::new_inner(exec, Some(snapshot), compliance)
+    }
+
+    fn new_inner(
+        exec: Executor,
+        snapshot: Option<SnapshotSlot>,
+        compliance: Option<Arc<minkgw_dataplane_core::tls_compliance::TlsComplianceRecorder>>,
+    ) -> Self {
         let tcp = TcpConnector::new().with_connector(NoDelayConnector);
         let (initial_policy_key, initial_policy_gen) = snapshot.as_ref().map_or((0, 0), |s| {
             let snap = s.load();
@@ -943,6 +963,7 @@ impl Upstream {
             pool,
             h2,
             h2_next: AtomicUsize::new(0),
+            compliance,
         }
     }
 
@@ -987,11 +1008,6 @@ impl Upstream {
         target: UpstreamTarget,
         tls_req: &UpstreamTlsRequest,
     ) -> Result<(ServerName<'static>, CachedBackendTlsConfig), BoxError> {
-        if tls_req.client_cert_blocked {
-            return Err(Box::new(TlsPolicyError(
-                "Gateway backend client certificate is blocked by TLS crypto policy; refusing upstream TLS connection".to_string(),
-            )));
-        }
         let server_name = if tls_req.server_name.is_empty() {
             ServerName::from(target.addr.ip())
         } else {
@@ -1012,21 +1028,40 @@ impl Upstream {
             vec![b"http/1.1".to_vec()]
         };
         let enforce = tls_req.enforce.as_ref();
+        let audit = tls_req.audit.as_ref();
+        let recorder = self.compliance.as_ref();
         let client_id = tls_req.client_identity.as_deref();
         let built = match &tls_req.mode {
             UpstreamTlsMode::BackendPolicy(info) => {
-                build_backend_tls_client_config_for_policy(info, client_id, enforce)
-                    .map(|cfg| cfg.with_alpn(alpn))
+                minkgw_dataplane_core::tls::build_backend_tls_client_config_for_policy_with_audit(
+                    info, client_id, enforce, audit, recorder,
+                )
+                .map(|cfg| cfg.with_alpn(alpn))
             }
             UpstreamTlsMode::Unverified => {
-                build_unverified_backend_tls_client_config(client_id, enforce, alpn)
+                minkgw_dataplane_core::tls::build_unverified_backend_tls_client_config_with_audit(
+                    client_id, enforce, audit, recorder, alpn,
+                )
             }
             UpstreamTlsMode::DefaultRoots => {
                 let roots = client_root_certs();
-                build_verified_roots_backend_tls_client_config(&roots, client_id, enforce, alpn)
+                minkgw_dataplane_core::tls::build_verified_roots_backend_tls_client_config_with_audit(
+                    &roots, client_id, enforce, audit, recorder, alpn,
+                )
             }
         }
-        .map_err(|e| Box::new(TlsPolicyError(e)) as BoxError)?;
+        .map_err(|e| {
+            if let Some(rec) = self.compliance.as_ref() {
+                minkgw_dataplane_core::tls_compliance::record_backend_config_build_failure(
+                    rec,
+                    &e,
+                    tls_req.backend_service.as_deref(),
+                    tls_req.backend_port,
+                    (!tls_req.server_name.is_empty()).then_some(tls_req.server_name.as_str()),
+                );
+            }
+            Box::new(TlsPolicyError(e.to_string())) as BoxError
+        })?;
         if self.tls_configs.len() >= TLS_CONFIG_CACHE_LIMIT {
             self.tls_configs.clear();
         }
@@ -1043,7 +1078,7 @@ impl Upstream {
         policy_key: u64,
     ) -> Result<Arc<Conn>, BoxError> {
         let extensions = req.extensions().fork();
-        let tls_spec = if target.tls {
+        let (tls_spec, tls_req_meta) = if target.tls {
             let tls_req = extensions
                 .get_ref::<UpstreamTlsRequest>()
                 .cloned()
@@ -1054,10 +1089,17 @@ impl Upstream {
                 })?;
             // Resolve and enforce policy (`cert_blocked`, SPKI, invalid SNI)
             // BEFORE dialing TCP.
-            Some(self.resolve_tls_config(target, &tls_req)?)
+            let spec = self.resolve_tls_config(target, &tls_req)?;
+            (Some(spec), Some(tls_req))
         } else {
-            None
+            (None, None)
         };
+        let is_tls = tls_spec.is_some();
+        let enforce_for_err = tls_req_meta.as_ref().and_then(|r| r.enforce.clone());
+        let tls_phase = is_tls.then(minkgw_dataplane_core::tls_compliance::TlsHandshakePhase::new);
+        let tls_phase_dial = tls_phase.clone();
+        let compliance = self.compliance.clone();
+
         let connect_req =
             ConnectRequest::new_with_extensions(HostWithPort::from(target.addr), extensions)
                 .with_application_protocol(if target.tls {
@@ -1073,28 +1115,114 @@ impl Upstream {
                 Some((server_name, cached)) => {
                     let (client_cfg, withheld) = cached.for_dial();
                     let connector = TlsConnector::from(client_cfg);
-                    let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
-                        if let Some(reason) = extract_tls_policy_rejection(&e) {
-                            Box::new(TlsPolicyError(reason)) as BoxError
-                        } else {
-                            ConnectionError::application(e, ConnectionErrorKind::Other).into()
+                    if let Some(phase) = tls_phase_dial.as_ref() {
+                        phase.enter_tls();
+                    }
+                    let connect_res = connector.connect(server_name, tcp).await;
+                    if let Some(phase) = tls_phase_dial.as_ref() {
+                        phase.exit_tls();
+                    }
+                    let tls_stream = match connect_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if let Some(rec) = compliance.as_ref() {
+                                let reason =
+                                    minkgw_dataplane_core::tls_compliance::attribute_backend_handshake_error(
+                                        &e,
+                                        tls_req_meta
+                                            .as_ref()
+                                            .and_then(|r| r.enforce.as_deref()),
+                                    );
+                                rec.record_handshake_failure(
+                                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
+                                    reason,
+                                );
+                            }
+                            return if let Some(reason) = extract_tls_policy_rejection(&e) {
+                                Err(Box::new(TlsPolicyError(reason)) as BoxError)
+                            } else {
+                                Err(ConnectionError::application(e, ConnectionErrorKind::Other)
+                                    .into())
+                            };
                         }
-                    })?;
+                    };
                     if let Some(flag) = withheld
                         && flag.load(Ordering::Acquire)
                     {
+                        if let Some(rec) = compliance.as_ref() {
+                            rec.record_handshake_failure(
+                                minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
+                                minkgw_dataplane_core::tls_compliance::FailureReason::SignatureScheme,
+                            );
+                        }
                         drop(tls_stream);
                         return Err(Box::new(TlsPolicyError(
                             "Gateway backend client identity withheld by TLS crypto policy; refusing connection before sending request bytes".to_string(),
                         )) as BoxError);
                     }
-                    let io = UpstreamTlsIo(tls_stream, Extensions::new());
+                    let stale_guard = compliance.as_ref().map(|rec| {
+                        let conn = tls_stream.get_ref().1;
+                        let ver = conn.protocol_version();
+                        let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
+                        let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+                        rec.record_handshake_success_opt(
+                            minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
+                            ver,
+                            kx,
+                            cs,
+                        );
+                        if let Some(req_meta) = tls_req_meta.as_ref()
+                            && let Some(audit) = req_meta.audit.as_deref()
+                        {
+                            let client_info = req_meta
+                                .client_identity
+                                .as_deref()
+                                .and_then(|id| id.cert_info.as_ref());
+                            let client_der = req_meta
+                                .client_identity
+                                .as_deref()
+                                .and_then(|id| id.cert_chain_der.first().map(Vec::as_slice));
+                            let ctx = minkgw_dataplane_core::tls_compliance::BackendAuditContext {
+                                backend_service: req_meta.backend_service.as_deref(),
+                                backend_port: req_meta.backend_port,
+                                sni: (!req_meta.server_name.is_empty())
+                                    .then_some(req_meta.server_name.as_str()),
+                                peer_ip: Some(target.addr.ip()),
+                                client_identity_info: client_info,
+                                client_identity_leaf_der: client_der,
+                            };
+                            minkgw_dataplane_core::tls_compliance::audit_negotiated_backend_params(
+                                audit, rec, ver, kx, cs, &ctx,
+                            );
+                        }
+                        tls_req_meta
+                            .as_ref()
+                            .and_then(|r| r.enforce_epoch.as_ref())
+                            .map(minkgw_dataplane_core::tls_compliance::StalePolicyEpoch::acquire)
+                            .unwrap_or_else(|| {
+                                rec.track_connection(
+                                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
+                                )
+                            })
+                    });
+                    let io = UpstreamTlsIo(tls_stream, Extensions::new(), stale_guard);
                     handshake(io, target.h2, &self.exec, &self.pool.events, policy_key).await
                 }
                 None => handshake(tcp, target.h2, &self.exec, &self.pool.events, policy_key).await,
             }
         };
-        self.connect_limit.run(target.addr, dial).await
+        let res = self.connect_limit.run(target.addr, dial).await;
+        if let Err(ref e) = res
+            && let Some(phase) = tls_phase.as_ref()
+            && let Some(rec) = self.compliance.as_ref()
+            && minkgw_dataplane_core::tls_compliance::attribute_backend_handshake_error(
+                e.as_ref(),
+                enforce_for_err.as_deref(),
+            ) == minkgw_dataplane_core::tls_compliance::FailureReason::Timeout
+        {
+            phase.record_timeout_if_in_flight(rec);
+        }
+        res
     }
 
     /// The next connection of `target`'s full HTTP/2 set. None while the set
@@ -2749,8 +2877,11 @@ mod tests {
                     mode: UpstreamTlsMode::BackendPolicy(btls),
                     client_identity: None,
                     enforce: None,
+                    audit: None,
+                    enforce_epoch: None,
                     policy_key: 0,
-                    client_cert_blocked: false,
+                    backend_service: None,
+                    backend_port: None,
                 });
                 let target = UpstreamTarget {
                     addr,
@@ -3011,8 +3142,11 @@ mod tests {
                 mode: UpstreamTlsMode::BackendPolicy(Arc::clone(&btls)),
                 client_identity: None,
                 enforce: pol_a.enforce_backend.clone(),
+                audit: None,
+                enforce_epoch: None,
                 policy_key: policy_key_a,
-                client_cert_blocked: false,
+                backend_service: None,
+                backend_port: None,
             });
             let target = UpstreamTarget {
                 addr,
@@ -3174,13 +3308,36 @@ mod tests {
             .uri(format!("https://{addr}/"))
             .body(Body::empty())
             .unwrap();
+        let (_p256_cli_ca, p256_cli_cert, p256_cli_key, _p256_cli_pem) =
+            issue(&PKCS_ECDSA_P256_SHA256, "gw-client-p256", true);
+        let p256_cli_id = Arc::new(minkgw_dataplane_core::router::ClientIdentity::new(
+            vec![p256_cli_cert],
+            p256_cli_key,
+        ));
+        let block_p256 = Arc::new(
+            CompiledTlsPolicy::compile_from_proto(&minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce_policy_digest: "enf-p256".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         req.extensions().insert(UpstreamTlsRequest {
             server_name: "backend.test".into(),
             mode: UpstreamTlsMode::Unverified,
-            client_identity: None,
-            enforce: None,
+            client_identity: Some(p256_cli_id),
+            enforce: block_p256.enforce_backend.clone(),
+            audit: None,
+            enforce_epoch: None,
             policy_key: 99,
-            client_cert_blocked: true,
+            backend_service: None,
+            backend_port: None,
         });
         let err = upstream
             .send(
@@ -3268,8 +3425,11 @@ mod tests {
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
             enforce: None,
+            audit: None,
+            enforce_epoch: None,
             policy_key: 0,
-            client_cert_blocked: false,
+            backend_service: None,
+            backend_port: None,
         });
         let resp_ok = upstream
             .send(
@@ -3301,8 +3461,11 @@ mod tests {
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
             enforce: block_p256.enforce_backend.clone(),
+            audit: None,
+            enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
-            client_cert_blocked: false,
+            backend_service: None,
+            backend_port: None,
         });
         let err = upstream
             .send(
@@ -3405,8 +3568,11 @@ mod tests {
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
             enforce: block_p256.enforce_backend.clone(),
+            audit: None,
+            enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
-            client_cert_blocked: false,
+            backend_service: None,
+            backend_port: None,
         });
         let chain_err = upstream
             .send(
@@ -3497,8 +3663,11 @@ mod tests {
                 mode: UpstreamTlsMode::Unverified,
                 client_identity: Some(Arc::clone(&identity)),
                 enforce: p384_sig_only.enforce_backend.clone(),
+                audit: None,
+                enforce_epoch: None,
                 policy_key: p384_sig_only.backend_enforce_key(),
-                client_cert_blocked: false,
+                backend_service: None,
+                backend_port: None,
             });
             let err = upstream
                 .send(

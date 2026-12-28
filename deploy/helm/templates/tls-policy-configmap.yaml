@@ -6,8 +6,8 @@ chart-managed ConfigMap belong in the tlsPolicy.yaml Helm value (a later
 helm upgrade overwrites data["tlsPolicy.yaml"]); to manage policy out-of-band
 with kubectl apply / kubectl patch, point controller.parametersRef at a
 separate unmanaged ConfigMap. Both enforce: and audit: rules are accepted
-(enforce: is enforced by the data plane; audit: dry-run telemetry lands in
-Phase 3).
+(enforce: is enforced by the data plane; audit: emits dry-run compliance
+metrics and logs without rejecting connections).
 If controller.parametersRef is explicitly set to a different ConfigMap, this
 starter ConfigMap is still rendered when tlsPolicy.enabled is true.
 */ -}}

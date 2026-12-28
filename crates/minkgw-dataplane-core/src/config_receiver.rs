@@ -289,72 +289,87 @@ pub fn has_unsupported_external_auth(config: &minkgw_types::CompiledConfig) -> b
 pub enum TlsCryptoPolicySupport {
     Supported,
     UnsupportedEnforceOrInvalid(String),
+    /// Carries a legacy `v0.8.0` cross-version-incompatible `audit` rule that
+    /// this dataplane ignores with a warning while still applying valid
+    /// `enforce` rules and leaving `applied_audit_digest` empty.
     UnsupportedAuditOnly(String),
 }
 
-/// Evaluate whether this dataplane build supports all `GatewayTlsCryptoPolicy`
-/// rules and blocked-certificate wire markers carried in `config`.
+/// Validate and compile all `GatewayTlsCryptoPolicy` entries in `config` in a
+/// single pass so callers (`handle_config` -> `publish_config`) do not invoke
+/// `CompiledTlsPolicy::compile_from_proto` twice.
 ///
-/// Phase 2 enforces `enforce` rule sets and blocked-certificate markers on
-/// `HTTPS` and `TLS` listeners, `TlsPassthroughRoute` entries in `Terminate`
-/// mode, and `GatewayBackendTls` entries. Valid `audit` rule sets are not yet
-/// inspected (Phase 3), so configs carrying `audit` return
-/// [`TlsCryptoPolicySupport::UnsupportedAuditOnly`] while still applying any
-/// valid `enforce` rules.
-pub fn evaluate_tls_crypto_policy_support(
+/// Valid Phase 3 `audit` rulesets (and valid `enforce ∩ audit` intersections)
+/// return [`TlsCryptoPolicySupport::Supported`]. Only legacy `v0.8.0`
+/// cross-version-incompatible `audit` rules return
+/// [`TlsCryptoPolicySupport::UnsupportedAuditOnly`].
+pub fn preflight_tls_crypto_policies(
     config: &minkgw_types::CompiledConfig,
-) -> TlsCryptoPolicySupport {
+) -> (
+    TlsCryptoPolicySupport,
+    HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
+) {
     if let Some(l) = config
         .listeners
         .iter()
         .find(|l| l.tls_cert_blocked && l.protocol != "HTTPS" && l.protocol != "TLS")
     {
-        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-            "listener '{}' on port {} carries a blocked certificate marker (tls_cert_blocked=true), which this dataplane enforces only for HTTPS and TLS listeners, not {}",
-            l.name, l.port, l.protocol
-        ));
+        return (
+            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                "listener '{}' on port {} carries a blocked certificate marker (tls_cert_blocked=true), which this dataplane enforces only for HTTPS and TLS listeners, not {}",
+                l.name, l.port, l.protocol
+            )),
+            HashMap::new(),
+        );
     }
     if let Some(r) = config
         .tls_passthrough_routes
         .iter()
         .find(|r| r.tls_cert_blocked && r.tls_mode != "Terminate")
     {
-        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-            "TLSRoute on listener '{}' carries a blocked certificate marker (tls_cert_blocked=true) for unsupported tls_mode '{}'",
-            r.listener_name, r.tls_mode
-        ));
+        return (
+            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                "TLSRoute on listener '{}' carries a blocked certificate marker (tls_cert_blocked=true) for unsupported tls_mode '{}'",
+                r.listener_name, r.tls_mode
+            )),
+            HashMap::new(),
+        );
     }
 
-    let mut has_valid_audit = false;
+    let mut has_legacy_audit = false;
+    let mut compiled_policies = HashMap::with_capacity(config.gateway_tls_crypto_policies.len());
     for policy in &config.gateway_tls_crypto_policies {
         let canonical_enforce = match policy.enforce.as_ref() {
             Some(enforce) => match minkgw_types::validate_and_canonicalize_rule_set(enforce) {
                 Ok(c) => Some(c),
                 Err(err) => {
-                    return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                        "invalid enforce TLS policy for {}/{}: {err}",
-                        policy.gateway_namespace, policy.gateway_name
-                    ));
+                    return (
+                        TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                            "invalid enforce TLS policy for {}/{}: {err}",
+                            policy.gateway_namespace, policy.gateway_name
+                        )),
+                        HashMap::new(),
+                    );
                 }
             },
             None => None,
         };
         let canonical_audit = match policy.audit.as_ref() {
             Some(audit) => match minkgw_types::validate_and_canonicalize_rule_set(audit) {
-                Ok(c) => {
-                    has_valid_audit = true;
-                    Some(c)
-                }
+                Ok(c) => Some(c),
                 Err(err) => {
                     if minkgw_types::validate_and_canonicalize_legacy_audit_rule_set(audit).is_ok()
                     {
-                        has_valid_audit = true;
+                        has_legacy_audit = true;
                         None
                     } else {
-                        return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                            "invalid audit TLS policy for {}/{}: {err}",
-                            policy.gateway_namespace, policy.gateway_name
-                        ));
+                        return (
+                            TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                                "invalid audit TLS policy for {}/{}: {err}",
+                                policy.gateway_namespace, policy.gateway_name
+                            )),
+                            HashMap::new(),
+                        );
                     }
                 }
             },
@@ -365,34 +380,63 @@ pub fn evaluate_tls_crypto_policy_support(
                 && !audit.exempt_frontend
                 && let Err(err) = crate::tls_policy::intersect_rule_sets(enforce, audit)
             {
-                return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                    "invalid frontend enforce ∩ audit TLS policy for {}/{}: {err}",
-                    policy.gateway_namespace, policy.gateway_name
-                ));
+                return (
+                    TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                        "invalid frontend enforce ∩ audit TLS policy for {}/{}: {err}",
+                        policy.gateway_namespace, policy.gateway_name
+                    )),
+                    HashMap::new(),
+                );
             }
             if !enforce.exempt_backend
                 && !audit.exempt_backend
                 && let Err(err) = crate::tls_policy::intersect_rule_sets(enforce, audit)
             {
-                return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
-                    "invalid backend enforce ∩ audit TLS policy for {}/{}: {err}",
-                    policy.gateway_namespace, policy.gateway_name
-                ));
+                return (
+                    TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(format!(
+                        "invalid backend enforce ∩ audit TLS policy for {}/{}: {err}",
+                        policy.gateway_namespace, policy.gateway_name
+                    )),
+                    HashMap::new(),
+                );
             }
         }
-        if let Err(err) = crate::tls_policy::CompiledTlsPolicy::compile_from_proto(policy) {
-            return TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(err);
+        match crate::tls_policy::CompiledTlsPolicy::compile_from_proto(policy) {
+            Ok(compiled) => {
+                compiled_policies.insert(
+                    (
+                        policy.gateway_namespace.clone(),
+                        policy.gateway_name.clone(),
+                    ),
+                    Arc::new(compiled),
+                );
+            }
+            Err(err) => {
+                return (
+                    TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(err),
+                    HashMap::new(),
+                );
+            }
         }
     }
 
-    if has_valid_audit {
+    let support = if has_legacy_audit {
         TlsCryptoPolicySupport::UnsupportedAuditOnly(
-            "compiled config carries audit TLS policy which this dataplane does not inspect yet"
+            "compiled config carries a legacy v0.8.0 incompatible audit TLS policy which this dataplane ignores with a warning"
                 .to_string(),
         )
     } else {
         TlsCryptoPolicySupport::Supported
-    }
+    };
+    (support, compiled_policies)
+}
+
+/// Evaluate whether this dataplane build supports all `GatewayTlsCryptoPolicy`
+/// rules and blocked-certificate wire markers carried in `config`.
+pub fn evaluate_tls_crypto_policy_support(
+    config: &minkgw_types::CompiledConfig,
+) -> TlsCryptoPolicySupport {
+    preflight_tls_crypto_policies(config).0
 }
 
 pub fn has_unsupported_tls_crypto_policy(config: &minkgw_types::CompiledConfig) -> bool {
@@ -1113,8 +1157,35 @@ pub fn build_mirror_tls_configs_from_proto(
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
     client_cert_blocked: bool,
-) -> HashMap<crate::router::NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>
-{
+) -> HashMap<
+    crate::router::NamespacedBackendKey,
+    Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+> {
+    build_mirror_tls_configs_from_proto_with_audit(
+        routes,
+        backend_tls,
+        client_identity,
+        enforce,
+        None,
+        None,
+        client_cert_blocked,
+    )
+}
+
+/// Audit- and recorder-aware variant of [`build_mirror_tls_configs_from_proto`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_mirror_tls_configs_from_proto_with_audit(
+    routes: &[minkgw_types::RouteConfig],
+    backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
+    client_identity: Option<&crate::router::ClientIdentity>,
+    enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+    audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+    client_cert_blocked: bool,
+) -> HashMap<
+    crate::router::NamespacedBackendKey,
+    Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+> {
     use crate::router::BackendTlsEntry;
 
     if client_cert_blocked {
@@ -1148,10 +1219,12 @@ pub fn build_mirror_tls_configs_from_proto(
             let Some(BackendTlsEntry::Valid(info)) = entry else {
                 continue;
             };
-            match crate::tls::build_mirror_tls_client_config_for_policy(
+            match crate::tls::build_mirror_tls_client_config_for_policy_with_audit(
                 info,
                 client_identity,
                 enforce,
+                audit,
+                recorder,
             ) {
                 Ok(cfg) => {
                     configs.insert(key, Ok(cfg));
@@ -1450,10 +1523,26 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
     previous: &L4Config,
     policies: &HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
 ) -> L4Config {
+    build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
+        config,
+        namespaced_lbs,
+        previous,
+        policies,
+        None,
+    )
+}
+
+pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
+    config: &minkgw_types::CompiledConfig,
+    namespaced_lbs: HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
+    previous: &L4Config,
+    policies: &HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+) -> L4Config {
     use crate::l4_proxy::{TerminateConfigKey, TlsBackendTarget, TlsMode, TlsPassthroughListener};
     use crate::tls::{
-        build_deny_all_server_config, build_tls_terminate_server_config,
-        classify_and_wrap_server_key, load_certified_key_from_pem,
+        build_deny_all_server_config, build_tls_terminate_server_config_with_audit,
+        load_certified_key_from_pem,
     };
 
     let mut l4 = L4Config::default();
@@ -1465,6 +1554,8 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
         route_specs: HashMap<String, u32>,
         tls_mode: TlsMode,
         cert: Option<Arc<rustls::sign::CertifiedKey>>,
+        cert_info: Option<crate::tls_policy::CertKeyInfo>,
+        policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
         terminate_server_config: Option<Arc<rustls::ServerConfig>>,
         cert_blocked: bool,
         terminate_config_key: Option<Arc<TerminateConfigKey>>,
@@ -1495,6 +1586,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
         let enforce = policy
             .as_deref()
             .and_then(|p| p.enforce_frontend.as_deref());
+        let audit = policy.as_deref().and_then(|p| p.audit_frontend.as_ref());
 
         let entry = listeners_map
             .entry(listener_key)
@@ -1503,10 +1595,15 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                 route_specs: HashMap::new(),
                 tls_mode: tls_mode.clone(),
                 cert: None,
+                cert_info: None,
+                policy: policy.clone(),
                 terminate_server_config: None,
                 cert_blocked: false,
                 terminate_config_key: None,
             });
+        if entry.policy.is_none() && policy.is_some() {
+            entry.policy = policy.clone();
+        }
 
         if tls_mode == TlsMode::Terminate {
             if tls_route.tls_cert_blocked {
@@ -1517,6 +1614,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                     );
                     entry.cert_blocked = true;
                     entry.cert = None;
+                    entry.cert_info = None;
                     entry.terminate_config_key = None;
                     entry.terminate_server_config = build_deny_all_server_config(enforce)
                         .inspect_err(|e| {
@@ -1536,6 +1634,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                     cert_pem: tls_route.cert_pem.clone(),
                     key_pem: tls_route.key_pem.clone(),
                     policy: policy.clone(),
+                    has_recorder: recorder.is_some(),
                 };
                 let reused = previous.tls_listeners.iter().find(|prev| {
                     prev.listener_port == listener_port
@@ -1548,41 +1647,73 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                 });
                 if let Some(prev) = reused {
                     entry.cert = prev.cert.clone();
+                    entry.cert_info = prev.cert_info.clone();
+                    entry.policy = prev.policy.clone();
                     entry.terminate_server_config = prev.terminate_server_config.clone();
                     entry.terminate_config_key = prev.terminate_config_key.clone();
                 } else {
                     match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
-                        Ok(ck) => match classify_and_wrap_server_key(ck, enforce) {
-                            Ok((_info, wrapped)) => {
-                                match build_tls_terminate_server_config(
-                                    Arc::clone(&wrapped),
-                                    enforce,
-                                ) {
-                                    Ok(server_cfg) => {
-                                        entry.cert = Some(wrapped);
-                                        entry.terminate_server_config = Some(server_cfg);
-                                        entry.terminate_config_key = Some(Arc::new(candidate_key));
+                        Ok(ck) => {
+                            let classified = match enforce {
+                                Some(rs) => {
+                                    match crate::tls_policy::CertKeyInfo::from_chain_der(&ck.cert) {
+                                        Ok(info) => {
+                                            if let Some(reason) = info.first_blocked_by(rs) {
+                                                Err((
+                                                    Some(info),
+                                                    format!(
+                                                        "blocked by TLS crypto policy: {reason}"
+                                                    ),
+                                                ))
+                                            } else {
+                                                Ok(Some(info))
+                                            }
+                                        }
+                                        Err(e) => Err((None, e)),
                                     }
-                                    Err(e) => {
-                                        warn!(
-                                            "listener '{}' on port {listener_port}: rejecting TLS connections, failed to build Terminate ServerConfig: {e}",
-                                            tls_route.listener_name
-                                        );
+                                }
+                                None => Ok(audit.and_then(|_| {
+                                    crate::tls_policy::CertKeyInfo::from_chain_der(&ck.cert).ok()
+                                })),
+                            };
+                            match classified {
+                                Err((info, reason)) => {
+                                    warn!(
+                                        "listener '{}' on port {listener_port}: denying TLS connections (access_denied): {reason}",
+                                        tls_route.listener_name
+                                    );
+                                    entry.cert_blocked = true;
+                                    entry.cert = None;
+                                    entry.cert_info = info;
+                                    entry.terminate_config_key = None;
+                                    entry.terminate_server_config =
+                                        build_deny_all_server_config(enforce).ok();
+                                }
+                                Ok(info) => {
+                                    let raw_ck = Arc::new(ck);
+                                    match build_tls_terminate_server_config_with_audit(
+                                        Arc::clone(&raw_ck),
+                                        enforce,
+                                        audit,
+                                        recorder,
+                                    ) {
+                                        Ok(server_cfg) => {
+                                            entry.cert = Some(raw_ck);
+                                            entry.cert_info = info;
+                                            entry.terminate_server_config = Some(server_cfg);
+                                            entry.terminate_config_key =
+                                                Some(Arc::new(candidate_key));
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "listener '{}' on port {listener_port}: rejecting TLS connections, failed to build Terminate ServerConfig: {e}",
+                                                tls_route.listener_name
+                                            );
+                                        }
                                     }
                                 }
                             }
-                            Err(e) => {
-                                warn!(
-                                    "listener '{}' on port {listener_port}: denying TLS connections (access_denied): {e}",
-                                    tls_route.listener_name
-                                );
-                                entry.cert_blocked = true;
-                                entry.cert = None;
-                                entry.terminate_config_key = None;
-                                entry.terminate_server_config =
-                                    build_deny_all_server_config(enforce).ok();
-                            }
-                        },
+                        }
                         Err(e) => {
                             warn!(
                                 "listener '{}' on port {listener_port}: rejecting TLS connections, its certificate cannot be served: {e}",
@@ -1627,6 +1758,8 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                     route_specs: HashMap::new(),
                     tls_mode: TlsMode::Passthrough,
                     cert: None,
+                    cert_info: None,
+                    policy: None,
                     terminate_server_config: None,
                     cert_blocked: false,
                     terminate_config_key: None,
@@ -1646,6 +1779,8 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
                     route_specs: HashMap::new(),
                     tls_mode: TlsMode::Passthrough,
                     cert: None,
+                    cert_info: None,
+                    policy: None,
                     terminate_server_config: None,
                     cert_blocked: false,
                     terminate_config_key: None,
@@ -1663,6 +1798,8 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies(
             cert: build.cert,
             terminate_server_config: build.terminate_server_config,
             cert_blocked: build.cert_blocked,
+            cert_info: build.cert_info,
+            policy: build.policy,
             terminate_config_key: build.terminate_config_key,
             listener_port,
         });
@@ -1955,7 +2092,7 @@ pub fn apply_config(
     state: &ProxyState,
 ) -> Result<(), String> {
     let (gw_ns, gw_name) = gateway_identity();
-    apply_config_inner(config, state, (&gw_ns, &gw_name))
+    apply_config_for_gateway_with_recorder(config, state, (&gw_ns, &gw_name), None, None)
 }
 
 #[cfg(test)]
@@ -1964,15 +2101,34 @@ pub(crate) fn apply_config_for_gateway(
     state: &ProxyState,
     gateway: (&str, &str),
 ) -> Result<(), String> {
-    apply_config_inner(config, state, gateway)
+    apply_config_for_gateway_with_recorder(config, state, gateway, None, None)
 }
 
-fn apply_config_inner(
+pub fn apply_config_with_recorder(
+    config: minkgw_types::CompiledConfig,
+    state: &ProxyState,
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+) -> Result<(), String> {
+    let (gw_ns, gw_name) = gateway_identity();
+    apply_config_for_gateway_with_recorder(config, state, (&gw_ns, &gw_name), recorder, None)
+}
+
+fn apply_config_for_gateway_with_recorder(
     mut config: minkgw_types::CompiledConfig,
     state: &ProxyState,
     gateway: (&str, &str),
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+    precompiled_policies: Option<
+        HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    >,
 ) -> Result<(), String> {
-    let result = publish_config(&config, state, gateway);
+    let result = publish_config_for_gateway_with_recorder(
+        &config,
+        state,
+        gateway,
+        recorder,
+        precompiled_policies,
+    );
 
     // SEC F-11: Zeroize credential fields in proto before dropping, so
     // sensitive material does not linger in freed memory.
@@ -1990,10 +2146,176 @@ fn apply_config_inner(
     result
 }
 
-fn publish_config(
+fn count_cert_info_violations(
+    info: &crate::tls_policy::CertKeyInfo,
+    rule: &crate::tls_policy::CompiledRuleSet,
+    role: crate::tls_compliance::CertRole,
+    counts: &mut std::collections::BTreeMap<(crate::tls_compliance::CertRole, String), i64>,
+) {
+    if rule.blocks_key(&info.leaf).is_some() {
+        let alg = crate::tls_compliance::algorithm_label(&info.leaf).to_string();
+        *counts.entry((role, alg)).or_insert(0) += 1;
+    }
+    for inter in &info.intermediates {
+        if rule.blocks_key(inter).is_some() {
+            let alg = crate::tls_compliance::algorithm_label(inter).to_string();
+            *counts.entry((role, alg)).or_insert(0) += 1;
+        }
+    }
+}
+
+fn count_anchor_der_violations(
+    der: &[u8],
+    rule: &crate::tls_policy::CompiledRuleSet,
+    role: crate::tls_compliance::CertRole,
+    counts: &mut std::collections::BTreeMap<(crate::tls_compliance::CertRole, String), i64>,
+) {
+    if let Ok(alg) = minkgw_types::spki::inspect_der_certificate_spki(der)
+        && rule.blocks_key(&alg).is_some()
+    {
+        let label = crate::tls_compliance::algorithm_label(&alg).to_string();
+        *counts.entry((role, label)).or_insert(0) += 1;
+    }
+}
+
+fn compute_noncompliant_certs(
+    config: &minkgw_types::CompiledConfig,
+    l4: &L4Config,
+    new_backend_tls: &HashMap<crate::router::NamespacedBackendKey, crate::router::BackendTlsEntry>,
+    new_backend_client_cert: Option<&crate::router::ClientIdentity>,
+    tls_policies: &HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    gateway_tls_policy: Option<&crate::tls_policy::CompiledTlsPolicy>,
+) -> std::collections::BTreeMap<(crate::tls_compliance::CertRole, String), i64> {
+    use crate::tls_compliance::CertRole;
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    let mut counts = std::collections::BTreeMap::new();
+    if tls_policies.is_empty() {
+        return counts;
+    }
+
+    // 1. HTTPS listener certs (`tls_cert_ref`, excluding bootstrap placeholder).
+    for listener in &config.listeners {
+        if listener.protocol != "HTTPS" {
+            continue;
+        }
+        let Some(policy) = lookup_gateway_policy(
+            tls_policies,
+            &listener.gateway_namespace,
+            &listener.gateway_name,
+        ) else {
+            continue;
+        };
+        let Some(rule) = policy
+            .audit_frontend
+            .as_deref()
+            .or(policy.enforce_frontend.as_deref())
+        else {
+            continue;
+        };
+        if let Some(cert_ref) = listener.tls_cert_ref.as_ref()
+            && !cert_ref.cert_pem.is_empty()
+        {
+            let ders: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(cert_ref.cert_pem.as_bytes())
+                    .filter_map(Result::ok)
+                    .collect();
+            if let Ok(info) = crate::tls_policy::CertKeyInfo::from_chain_der(&ders) {
+                count_cert_info_violations(&info, rule, CertRole::Listener, &mut counts);
+            }
+        }
+    }
+
+    // 2. Deduplicated `(port, hostname)` TLSRoute Terminate listener certs.
+    let mut seen_terminate: std::collections::BTreeSet<(u16, &str)> =
+        std::collections::BTreeSet::new();
+    for tl in &l4.tls_listeners {
+        if tl.tls_mode != crate::l4_proxy::TlsMode::Terminate {
+            continue;
+        }
+        if !seen_terminate.insert((tl.listener_port, tl.hostname.as_str())) {
+            continue;
+        }
+        let Some(policy) = tl.policy.as_deref() else {
+            continue;
+        };
+        let Some(rule) = policy
+            .audit_frontend
+            .as_deref()
+            .or(policy.enforce_frontend.as_deref())
+        else {
+            continue;
+        };
+        if let Some(info) = tl.cert_info.as_ref() {
+            count_cert_info_violations(info, rule, CertRole::Listener, &mut counts);
+        }
+    }
+
+    // 3. Frontend client validation CA trust anchors (deduplicated per HTTPS port).
+    let mut port_frontend_rules: HashMap<u16, &crate::tls_policy::CompiledRuleSet> = HashMap::new();
+    for listener in &config.listeners {
+        if listener.protocol != "HTTPS" {
+            continue;
+        }
+        let Ok(port) = u16::try_from(listener.port) else {
+            continue;
+        };
+        if let Some(policy) = lookup_gateway_policy(
+            tls_policies,
+            &listener.gateway_namespace,
+            &listener.gateway_name,
+        ) && let Some(rule) = policy
+            .audit_frontend
+            .as_deref()
+            .or(policy.enforce_frontend.as_deref())
+        {
+            port_frontend_rules.entry(port).or_insert(rule);
+        }
+    }
+    for cv in client_validation_from_listeners(&config.listeners) {
+        let Some(&rule) = port_frontend_rules.get(&cv.port) else {
+            continue;
+        };
+        for pem in &cv.ca_cert_pems {
+            for cert in CertificateDer::pem_slice_iter(pem.as_bytes()).flatten() {
+                count_anchor_der_violations(cert.as_ref(), rule, CertRole::FrontendCa, &mut counts);
+            }
+        }
+    }
+
+    // 4. Backend client cert & BackendTLSPolicy CA anchors.
+    if let Some(backend_rule) =
+        gateway_tls_policy.and_then(|p| p.audit_backend.as_deref().or(p.enforce_backend.as_deref()))
+    {
+        if let Some(info) = new_backend_client_cert.and_then(|id| id.cert_info.as_ref()) {
+            count_cert_info_violations(info, backend_rule, CertRole::BackendClient, &mut counts);
+        }
+        for entry in new_backend_tls.values() {
+            if let crate::router::BackendTlsEntry::Valid(info) = entry {
+                for der in info.ca_certs_der.iter() {
+                    count_anchor_der_violations(
+                        der.as_slice(),
+                        backend_rule,
+                        CertRole::BackendCa,
+                        &mut counts,
+                    );
+                }
+            }
+        }
+    }
+
+    counts
+}
+
+fn publish_config_for_gateway_with_recorder(
     config: &minkgw_types::CompiledConfig,
     state: &ProxyState,
     gateway: (&str, &str),
+    recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
+    precompiled_policies: Option<
+        HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    >,
 ) -> Result<(), String> {
     let current_snap = state.snapshot.load();
 
@@ -2011,25 +2333,65 @@ fn publish_config(
             &current_snap.namespaced_lbs,
             &current_snap.namespaced_lb_signatures,
         );
-    let tls_policies = compile_gateway_tls_policies(config)?;
-    let mut new_l4 = build_l4_config_from_proto_with_reuse_and_policies(
+    let tls_policies = match precompiled_policies {
+        Some(policies) => policies,
+        None => compile_gateway_tls_policies(config)?,
+    };
+    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    let (frontend_enforce_digest, backend_enforce_digest, applied_enforce, applied_audit) =
+        match gateway_tls_policy.as_deref() {
+            Some(p) => (
+                p.frontend_enforce_digest().to_string(),
+                p.backend_enforce_digest().to_string(),
+                p.enforce_digest.clone(),
+                p.audit_digest.clone(),
+            ),
+            None => (
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_NONE.to_string(),
+            ),
+        };
+    let pending_epochs = recorder.map(|rec| {
+        (
+            rec.prepare_enforce_policy_swap(
+                crate::tls_compliance::TlsDirection::Frontend,
+                &frontend_enforce_digest,
+            ),
+            rec.prepare_enforce_policy_swap(
+                crate::tls_compliance::TlsDirection::Backend,
+                &backend_enforce_digest,
+            ),
+        )
+    });
+    let frontend_epoch = pending_epochs.as_ref().map(|(fe, _)| fe.epoch());
+    let backend_epoch = pending_epochs.as_ref().map(|(_, be)| be.epoch());
+
+    let mut new_l4 = build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
         config,
         new_namespaced_lbs.clone(),
         &state.l4_config.load(),
         &tls_policies,
+        recorder,
     );
 
     // Frontend TLS goes first: a withdrawn port must stop completing
     // handshakes, and a new policy must be in force, before anything else of
     // this config is visible.
-    state
-        .frontend_tls
-        .install(port_tls_from_listeners_with_policies(
-            &new_l4.https_ports,
-            &config.listeners,
-            &tls_policies,
-        ))
-        .map_err(|e| format!("failed to install frontend TLS: {e}"))?;
+    let port_tls = port_tls_from_listeners_with_policies(
+        &new_l4.https_ports,
+        &config.listeners,
+        &tls_policies,
+    );
+    let install_res = if frontend_epoch.is_some() {
+        state
+            .frontend_tls
+            .install_with_epoch(port_tls, frontend_epoch.clone())
+    } else {
+        state.frontend_tls.install(port_tls)
+    };
+    install_res.map_err(|e| format!("failed to install frontend TLS: {e}"))?;
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::FrontendTls);
 
@@ -2039,20 +2401,36 @@ fn publish_config(
     let new_backend_tls = new_l4.backend_tls.clone();
     let new_backend_client_cert = build_backend_client_cert_from_proto(config, gateway);
     let new_backend_client_cert_blocked = is_backend_client_cert_blocked(config, gateway);
-    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
     let backend_enforce = gateway_tls_policy
         .as_deref()
         .and_then(|p| p.enforce_backend.as_ref());
-    let new_mirror_tls_configs = build_mirror_tls_configs_from_proto(
+    let backend_audit = gateway_tls_policy
+        .as_deref()
+        .and_then(|p| p.audit_backend.as_ref());
+    let new_mirror_tls_configs = build_mirror_tls_configs_from_proto_with_audit(
         &config.routes,
         &new_backend_tls,
         new_backend_client_cert.as_deref(),
         backend_enforce,
+        backend_audit,
+        recorder,
         new_backend_client_cert_blocked,
     );
+    let noncompliant_certs = recorder.map(|_| {
+        compute_noncompliant_certs(
+            config,
+            &new_l4,
+            &new_backend_tls,
+            new_backend_client_cert.as_deref(),
+            &tls_policies,
+            gateway_tls_policy.as_deref(),
+        )
+    });
     new_l4.client_identity = new_backend_client_cert.clone();
     new_l4.client_cert_blocked = new_backend_client_cert_blocked;
     new_l4.tls_policy = gateway_tls_policy.clone();
+    new_l4.frontend_enforce_epoch = frontend_epoch;
+    new_l4.backend_enforce_epoch = backend_epoch.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::Lbs);
@@ -2068,6 +2446,7 @@ fn publish_config(
         tls_policy: gateway_tls_policy,
         backend_client_cert_blocked: new_backend_client_cert_blocked,
         policy_generation: next_policy_generation(),
+        backend_enforce_epoch: backend_epoch,
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));
@@ -2076,6 +2455,15 @@ fn publish_config(
     state.l4_config.store(Arc::new(new_l4));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::L4);
+
+    if let (Some(rec), Some((fe_pending, be_pending))) = (recorder, pending_epochs) {
+        rec.commit_enforce_policy_swap(fe_pending);
+        rec.commit_enforce_policy_swap(be_pending);
+        rec.set_applied_policy(&applied_enforce, &applied_audit);
+        if let Some(counts) = noncompliant_certs.as_ref() {
+            rec.set_noncompliant_certs(counts);
+        }
+    }
 
     info!(
         "applied config v{} (schema {}): {} routes, {} backend groups, {} TLS passthrough, {} TCP proxy, {} UDP proxy",
@@ -2730,7 +3118,7 @@ fn handle_config(
     }
 
     let unsupported_auth = has_unsupported_external_auth(&config);
-    let tls_policy_support = evaluate_tls_crypto_policy_support(&config);
+    let (tls_policy_support, compiled_policies) = preflight_tls_crypto_policies(&config);
     match &tls_policy_support {
         TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(reason) => {
             log::error!(
@@ -2788,7 +3176,13 @@ fn handle_config(
             .with_label_values(&[group.service_name.as_str()])
             .set(group.endpoints.len() as i64);
     }
-    let result = apply_config_inner(config, state, gateway);
+    let result = apply_config_for_gateway_with_recorder(
+        config,
+        state,
+        gateway,
+        Some(&metrics.tls_compliance),
+        Some(compiled_policies),
+    );
     #[cfg(all(test, not(coverage)))]
     let result = result.or_else(|e| {
         let claimed = Mutation::ClaimFailedInstall.is_active();
@@ -2850,23 +3244,19 @@ fn handle_config(
         return false;
     }
 
-    // Read the digest straight from the installed snapshot so reported and
-    // installed policy can never diverge.
-    let installed_enforce_digest = state
-        .snapshot
-        .load()
-        .tls_policy
-        .as_ref()
-        .map(|p| p.enforce_digest.clone())
-        .unwrap_or_else(|| minkgw_types::DIGEST_DEFAULT.to_string());
-    let (enforce_digest, audit_digest) = match &tls_policy_support {
-        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => {
-            (installed_enforce_digest, String::new())
-        }
-        TlsCryptoPolicySupport::Supported => (
-            installed_enforce_digest,
+    // Read both digests straight from the installed snapshot so reported and
+    // installed policy can never diverge. Legacy v0.8.0 incompatible audit
+    // rules leave applied_audit_digest unset.
+    let (enforce_digest, installed_audit_digest) = match state.snapshot.load().tls_policy.as_ref() {
+        Some(p) => (p.enforce_digest.clone(), p.audit_digest.clone()),
+        None => (
+            minkgw_types::DIGEST_DEFAULT.to_string(),
             minkgw_types::DIGEST_NONE.to_string(),
         ),
+    };
+    let audit_digest = match &tls_policy_support {
+        TlsCryptoPolicySupport::UnsupportedAuditOnly(_) => String::new(),
+        TlsCryptoPolicySupport::Supported => installed_audit_digest,
         TlsCryptoPolicySupport::UnsupportedEnforceOrInvalid(_) => unreachable!(),
     };
 
@@ -7738,10 +8128,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(matches!(
+        assert_eq!(
             evaluate_tls_crypto_policy_support(&valid_both),
-            TlsCryptoPolicySupport::UnsupportedAuditOnly(_)
-        ));
+            TlsCryptoPolicySupport::Supported
+        );
 
         // Missing enforce_policy_digest is rejected by compile_from_proto.
         let missing_digest = CompiledConfig {
@@ -10849,16 +11239,16 @@ mod tests {
         assert_eq!(rep[2].applied_audit_digest, "none");
         assert_eq!(rep[3].fingerprint, 0xbbb5);
         assert_eq!(rep[3].applied_enforce_digest, "deadbeef12345678");
-        assert!(rep[3].applied_audit_digest.is_empty());
+        assert_eq!(rep[3].applied_audit_digest, "0123456789abcdef");
         assert_eq!(
             metrics
                 .watcher_errors_total
                 .with_label_values(&["unsupported_tls_crypto_audit"])
                 .get(),
-            before_aud + 1
+            before_aud
         );
 
-        // Reconnect sends last_applied_enforce_digest="deadbeef12345678" and empty last_applied_audit_digest.
+        // Reconnect sends last_applied_enforce_digest="deadbeef12345678" and last_applied_audit_digest="0123456789abcdef".
         drop(tx_srv2);
         stream_from_client(
             &mut client,
@@ -10877,7 +11267,7 @@ mod tests {
         let last_req = reqs.last().unwrap();
         assert_eq!(last_req.last_applied_fingerprint, 0xbbb5);
         assert_eq!(last_req.last_applied_enforce_digest, "deadbeef12345678");
-        assert!(last_req.last_applied_audit_digest.is_empty());
+        assert_eq!(last_req.last_applied_audit_digest, "0123456789abcdef");
 
         server_task.abort();
     }

@@ -780,6 +780,7 @@ impl ProxyService {
                 max_request_body_bytes,
                 cors,
                 reply,
+                blocked_backend_tls,
             } => {
                 let overall_deadline = request_timeout.map(|d| clock::now() + d);
                 if !external_auth_filters.is_empty()
@@ -812,6 +813,18 @@ impl ProxyService {
                         deny,
                         cors.as_ref(),
                         &auth_response_headers,
+                    );
+                }
+                if let Some(blocked) = blocked_backend_tls {
+                    minkgw_dataplane_core::tls_compliance::record_controller_blocked_client_cert(
+                        &self.metrics.tls_compliance,
+                        Some(blocked.service_name.as_ref()),
+                        Some(blocked.port),
+                        blocked.sni.as_deref(),
+                    );
+                    warn!(
+                        "Gateway backend client certificate is blocked by TLS crypto policy; rejecting request to {}/{}:{} with 502",
+                        blocked.service_namespace, blocked.service_name, blocked.port
                     );
                 }
                 let status = reply.status;
@@ -1029,6 +1042,13 @@ impl ProxyService {
                 })
             && req.headers().contains_key(UPGRADE);
         let downstream_upgrade = is_upgrade.then(|| handle_upgrade(&req));
+        let frontend_stale_guard = if is_upgrade {
+            req.extensions()
+                .get_ref::<super::tls::FrontendStalePolicyGuard>()
+                .cloned()
+        } else {
+            None
+        };
 
         let (parts, body) = req.into_parts();
         // Content-Length bodies were checked when planning; this bounds the
@@ -1306,6 +1326,7 @@ impl ProxyService {
             let service = plan.service_name.clone();
             let idle = self.upgrade_idle;
             self.upgrades.spawn_task(async move {
+                let _frontend_stale = frontend_stale_guard;
                 match tokio::join!(downstream, upstream) {
                     (Ok(mut down), Ok(mut up)) => {
                         if let Err(e) = copy_upgraded(&mut down, &mut up, idle).await {
@@ -1514,13 +1535,17 @@ impl ProxyService {
                 0u8.hash(&mut hasher);
             }
             plan.backend_tls_policy_key.hash(&mut hasher);
+            plan.audit_backend_key.hash(&mut hasher);
             ext.insert(UpstreamTlsRequest {
                 server_name: sni.to_string(),
                 mode,
                 client_identity: plan.client_identity.clone(),
                 enforce: plan.enforce_backend.clone(),
+                audit: plan.audit_backend.clone(),
+                enforce_epoch: plan.backend_enforce_epoch.clone(),
                 policy_key: plan.backend_tls_policy_key,
-                client_cert_blocked: false,
+                backend_service: Some(Arc::clone(&plan.service_name)),
+                backend_port: Some(plan.port),
             });
             // Plaintext and TLS never share a key even when nothing else differs.
             tls_key = hasher.finish() | (1 << 63);
@@ -2047,6 +2072,9 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
+            backend_enforce_epoch: None,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3264,6 +3292,9 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
+            backend_enforce_epoch: None,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3317,6 +3348,9 @@ mod tests {
                 client_identity: None,
                 enforce_backend: None,
                 backend_tls_policy_key: 0,
+                audit_backend: None,
+                audit_backend_key: 0,
+                backend_enforce_epoch: None,
                 upstream_tls: false,
                 upstream_sni: Arc::from(""),
                 upstream_verify: false,
@@ -3549,6 +3583,9 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
+            backend_enforce_epoch: None,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -3631,6 +3668,9 @@ mod tests {
             client_identity: None,
             enforce_backend: None,
             backend_tls_policy_key: 0,
+            audit_backend: None,
+            audit_backend_key: 0,
+            backend_enforce_epoch: None,
             upstream_tls: false,
             upstream_sni: Arc::from(""),
             upstream_verify: false,
@@ -6483,6 +6523,169 @@ mod tests {
         );
 
         assert_eq!(auth_hits.load(Ordering::SeqCst), 5);
+        assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn post_auth_blocked_backend_client_cert_recorded_only_on_allow() {
+        use minkgw_dataplane_core::outlier::OutlierConfig;
+        use minkgw_dataplane_core::pool::Pool;
+        use minkgw_dataplane_core::router::{HostRoutes, ListenerBucket};
+        use minkgw_types::proto::envoy::service::auth::v3::{
+            CheckResponse, DeniedHttpResponse, OkHttpResponse, check_response::HttpResponse,
+        };
+        use minkgw_types::proto::envoy::r#type::v3::HttpStatus;
+        use minkgw_types::proto::google::rpc::Status as RpcStatus;
+        use rama::rt::Executor;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let allow = Arc::new(AtomicBool::new(false));
+        let allow_srv = Arc::clone(&allow);
+        let (auth_addr, auth_hits) = spawn_proxy_auth_server(Arc::new(move |_| {
+            let allow_now = allow_srv.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if allow_now {
+                    Ok(tonic::Response::new(CheckResponse {
+                        status: Some(RpcStatus {
+                            code: 0,
+                            message: "ok".to_string(),
+                            details: Vec::new(),
+                        }),
+                        http_response: Some(HttpResponse::OkResponse(OkHttpResponse::default())),
+                    }))
+                } else {
+                    Ok(tonic::Response::new(CheckResponse {
+                        status: Some(RpcStatus {
+                            code: 7,
+                            message: "denied".to_string(),
+                            details: Vec::new(),
+                        }),
+                        http_response: Some(HttpResponse::DeniedResponse(DeniedHttpResponse {
+                            status: Some(HttpStatus { code: 403 }),
+                            headers: Vec::new(),
+                            body: "denied".to_string(),
+                        })),
+                    }))
+                }
+            })
+        }))
+        .await;
+        let (backend_addr, backend_hits, _) = spawn_http_capture_backend().await;
+
+        let filter = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth-ns"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+
+        let mut blocked_auth_route = simple_route("default", "svc-blocked", backend_addr.port());
+        blocked_auth_route.path = Arc::from("/blocked-tls");
+        blocked_auth_route.upstream_tls = true;
+        blocked_auth_route.upstream_sni = Arc::from("backend.example.com");
+        blocked_auth_route.external_auth_filters = filter;
+
+        let mut blocked_no_auth_route = simple_route("default", "svc-blocked", backend_addr.port());
+        blocked_no_auth_route.path = Arc::from("/blocked-tls-no-auth");
+        blocked_no_auth_route.upstream_tls = true;
+        blocked_no_auth_route.upstream_sni = Arc::from("backend.example.com");
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: [(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: std::iter::empty().collect(),
+                    rules: vec![blocked_auth_route, blocked_no_auth_route],
+                    catch_all: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            domain_wildcards: std::iter::empty().collect(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.backend_client_cert_blocked = true;
+        snap.namespaced_lbs.insert(
+            (Arc::from("auth-ns"), Arc::from("bridge"), 9001),
+            Arc::new(Pool::new([auth_addr])),
+        );
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("svc-blocked"),
+                backend_addr.port(),
+            ),
+            Arc::new(Pool::new([backend_addr])),
+        );
+
+        let (metrics_val, _reg) = minkgw_dataplane_core::metrics::ProxyMetrics::isolated();
+        let metrics = Arc::new(metrics_val);
+        let slot = SnapshotSlot::default();
+        slot.store(Arc::new(snap));
+        let proxy = ProxyService::new(
+            slot,
+            Arc::clone(&metrics),
+            Arc::new(Outliers::new(OutlierConfig::default())),
+            Upstream::new(Executor::default()),
+        );
+
+        let make_req = |path: &str| {
+            Request::builder()
+                .method("GET")
+                .version(Version::HTTP_11)
+                .uri(format!("http://app.example.com{path}"))
+                .header("host", "app.example.com")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let counts = || {
+            (
+                metrics
+                    .tls_handshake_failures_total
+                    .with_label_values(&["backend", "client_cert_key"])
+                    .get(),
+                metrics
+                    .tls_policy_violations_total
+                    .with_label_values(&["backend", "rejected", "client_cert_key", "other"])
+                    .get(),
+            )
+        };
+
+        // 1. Auth denies -> 403, zero TLS failures/violations.
+        let resp = proxy.handle(make_req("/blocked-tls")).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(counts(), (0, 0));
+
+        // 2. Auth allows -> 502, exactly one TLS failure and one violation.
+        allow.store(true, Ordering::SeqCst);
+        let resp = proxy.handle(make_req("/blocked-tls")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(counts(), (1, 1));
+
+        // 3. Auth denies again -> 403, counters stay at (1, 1).
+        allow.store(false, Ordering::SeqCst);
+        let resp = proxy.handle(make_req("/blocked-tls")).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(counts(), (1, 1));
+
+        // 4. Route without auth -> immediate 502, auth skipped, counters increment to (2, 2).
+        let resp = proxy.handle(make_req("/blocked-tls-no-auth")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(auth_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(counts(), (2, 2));
+
         assert_eq!(backend_hits.load(Ordering::SeqCst), 0);
     }
 
