@@ -2022,3 +2022,456 @@ async fn tls_route_terminate_backend_audit_uses_resolved_upstream_ip() {
         "backend event must NOT carry downstream client IP {client_ip}: {be_ips:?}"
     );
 }
+
+fn mixed_p384_then_p256_sig_client_config(ca_pem: &str) -> Arc<ClientConfig> {
+    let provider = minkgw_dataplane_core::tls_policy::CompiledRuleSet::compile(&TlsCryptoRuleSet {
+        min_tls_version: "TLS1_2".to_string(),
+        signature_algorithms: vec![
+            "ecdsa_secp384r1_sha384".to_string(),
+            "ecdsa_secp256r1_sha256".to_string(),
+        ],
+        ..Default::default()
+    })
+    .unwrap()
+    .provider;
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(root_store(ca_pem))
+        .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+#[tokio::test]
+async fn mixed_sig_offer_on_p256_listener_audits_full_and_resumed_frontends() {
+    let p256_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P256_SHA256,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("mixed-sig").await;
+    let cli_cfg = mixed_p384_then_p256_sig_client_config(&p256_srv.ca_pem);
+
+    // 1. HTTPS frontend
+    let (metrics_val, _reg) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let port = 443u16;
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &p256_srv,
+            backend,
+            Some(p384_sig_only_audit_policy("aud-mixed-https-1")),
+            None,
+            None,
+            None,
+        ),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+    let connector = TlsConnector::from(cli_cfg);
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+
+    let mut s1 = connector
+        .connect(name.clone(), TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s1.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    s1.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = s1.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("mixed-sig"));
+
+    let sig_counter = metrics.tls_policy_violations_total.with_label_values(&[
+        "frontend",
+        "audited",
+        "signature_scheme",
+        "ecdsa_secp256r1_sha256",
+    ]);
+    assert_eq!(sig_counter.get(), 1);
+
+    let mut s2 = connector
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s2.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    s2.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = s2.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("mixed-sig"));
+    assert_eq!(
+        sig_counter.get(),
+        2,
+        "resumed mixed-offer HTTPS handshake on P-256 listener must audit ecdsa_secp256r1_sha256"
+    );
+
+    // 2. TLSRoute Terminate frontend
+    let p256_term = issue_with_alg(
+        "term.example.com",
+        &PKCS_ECDSA_P256_SHA256,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let term_cli_cfg = mixed_p384_then_p256_sig_client_config(&p256_term.ca_pem);
+    let (metrics_t_val, _reg2) = ProxyMetrics::isolated();
+    let metrics_t = Arc::new(metrics_t_val);
+    let term_state = make_proxy_state(&metrics_t);
+    let term_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let term_cfg = CompiledConfig {
+        version: 1,
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+        listeners: vec![Listener {
+            name: "tls-term".to_string(),
+            port: u32::from(term_port),
+            protocol: "TLS".to_string(),
+            hostname: "term.example.com".to_string(),
+            ..Default::default()
+        }],
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            listener_name: "tls-term".to_string(),
+            listener_port: u32::from(term_port),
+            listener_hostname: "term.example.com".to_string(),
+            sni_hostnames: vec!["term.example.com".to_string()],
+            route_hostnames: vec!["term.example.com".to_string()],
+            backend_namespace: "default".to_string(),
+            backend_service: "app".to_string(),
+            backend_port: u32::from(backend.port()),
+            tls_mode: "Terminate".to_string(),
+            cert_pem: p256_term.cert_pem.clone(),
+            key_pem: p256_term.key_pem.clone(),
+            ..Default::default()
+        }],
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: u32::from(backend.port()),
+            endpoints: vec![BackendEndpoint {
+                address: backend.ip().to_string(),
+                port: u32::from(backend.port()),
+            }],
+            backend_tls: None,
+        }],
+        gateway_tls_crypto_policies: vec![p384_sig_only_audit_policy("aud-mixed-term-01")],
+        ..Default::default()
+    };
+    apply_config_with_recorder(term_cfg, &term_state, Some(&metrics_t.tls_compliance)).unwrap();
+    let (http_tx, _http_rx) = mpsc::channel(4);
+    let (https_tx, _https_rx) = mpsc::channel(4);
+    let drain = Drain::default();
+    let l4_task = tokio::spawn(run_l4_proxy_with_recorder(
+        term_state.l4_config.clone(),
+        term_state.lbs.clone(),
+        Handoffs {
+            http: http_tx,
+            https: https_tx,
+        },
+        drain.clone(),
+        Some(Arc::clone(&metrics_t.tls_compliance)),
+    ));
+    let term_addr: SocketAddr = (Ipv4Addr::LOCALHOST, term_port).into();
+    let term_connector = TlsConnector::from(term_cli_cfg);
+    let term_name = ServerName::try_from("term.example.com".to_string()).unwrap();
+
+    let mut t1 = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(tcp) = TcpStream::connect(term_addr).await {
+                return term_connector
+                    .connect(term_name.clone(), tcp)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        t1.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    t1.write_all(b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = t1.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("mixed-sig"));
+
+    let term_sig_counter = metrics_t.tls_policy_violations_total.with_label_values(&[
+        "frontend",
+        "audited",
+        "signature_scheme",
+        "ecdsa_secp256r1_sha256",
+    ]);
+    assert_eq!(term_sig_counter.get(), 1);
+
+    let mut t2 = term_connector
+        .connect(term_name, TcpStream::connect(term_addr).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        t2.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    t2.write_all(b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = t2.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("mixed-sig"));
+    assert_eq!(
+        term_sig_counter.get(),
+        2,
+        "resumed mixed-offer TLSRoute Terminate handshake on P-256 listener must audit ecdsa_secp256r1_sha256"
+    );
+    drain.start();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l4_task).await;
+}
+
+#[tokio::test]
+async fn tls13_only_client_rejected_by_tls12_only_suites_records_tls13_label() {
+    let p384_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("unused").await;
+    let (metrics_val, _reg) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let port = 443u16;
+    let policy = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec!["TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".to_string()],
+            ..Default::default()
+        }),
+        audit: None,
+        enforce_policy_digest: "enf-tls12-suites".into(),
+        audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+    };
+    apply_config_with_recorder(
+        https_config(port, &p384_srv, backend, Some(policy), None, None, None),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+    let cli_cfg = client_config_with_groups(
+        &p384_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let err = TlsConnector::from(cli_cfg)
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await;
+    assert!(err.is_err());
+    let rejected = metrics.tls_policy_violations_total.with_label_values(&[
+        "frontend",
+        "rejected",
+        "tls_version",
+        "TLSv1.3",
+    ]);
+    for _ in 0..50 {
+        if rejected.get() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        rejected.get(),
+        1,
+        "TLS 1.3-only client rejected by effective TLS 1.2-only policy must record algorithm=TLSv1.3"
+    );
+}
+
+#[tokio::test]
+async fn expired_backend_cert_without_policy_counts_as_other_and_silent_upstream_counts_as_timeout()
+{
+    // 1. Expired backend cert with NO policy -> failure="other" == 1, backend_cert_key == 0.
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, &ca_key);
+
+    let mut leaf_params = CertificateParams::new(vec!["backend.example.com".to_string()]).unwrap();
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+    leaf_params.not_after = rcgen::date_time_ymd(2020, 1, 2);
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let expired_srv = Issued {
+        ca_pem: ca_cert.pem(),
+        cert_pem: leaf_cert.pem(),
+        key_pem: leaf_key.serialize_pem(),
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_acceptor = TlsAcceptor::from(server_config_from_issued(&expired_srv, Vec::new()));
+    let _exp_srv = tokio::spawn(async move {
+        if let Ok((tcp, _)) = backend_listener.accept().await {
+            let _ = backend_acceptor.accept(tcp).await;
+        }
+    });
+
+    let front_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let (m1_val, _r1) = ProxyMetrics::isolated();
+    let m1 = Arc::new(m1_val);
+    let s1 = make_proxy_state(&m1);
+    apply_config_with_recorder(
+        https_config(
+            443,
+            &front_srv,
+            backend_addr,
+            None,
+            None,
+            Some(&expired_srv),
+            None,
+        ),
+        &s1,
+        Some(&m1.tls_compliance),
+    )
+    .unwrap();
+    let front = spawn_https_frontend(Arc::clone(&s1), Arc::clone(&m1), 443).await;
+    let cli_cfg = client_config_with_groups(
+        &front_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let mut tls = TlsConnector::from(cli_cfg)
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = tls.read_to_end(&mut buf).await;
+    assert_eq!(
+        m1.tls_handshake_failures_total
+            .with_label_values(&["backend", "other"])
+            .get(),
+        1,
+        "expired backend cert without policy must count as backend failure=other"
+    );
+    assert_eq!(
+        m1.tls_handshake_failures_total
+            .with_label_values(&["backend", "backend_cert_key"])
+            .get(),
+        0,
+        "expired backend cert without policy must NOT count as backend_cert_key"
+    );
+
+    // 2. Silent upstream backend with ConnectLimit::from_secs(1) -> failure="timeout" == 1.
+    let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent_listener.local_addr().unwrap();
+    let _silent_srv = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = silent_listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+    let (m2_val, _r2) = ProxyMetrics::isolated();
+    let m2 = Arc::new(m2_val);
+    let s2 = make_proxy_state(&m2);
+    let port = 443u16;
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &front_srv,
+            silent_addr,
+            None,
+            None,
+            Some(&front_srv),
+            None,
+        ),
+        &s2,
+        Some(&m2.tls_compliance),
+    )
+    .unwrap();
+    let exec = Executor::default();
+    let upstream = Upstream::new_with_snapshot_and_compliance(
+        exec.clone(),
+        s2.snapshot.clone(),
+        Some(Arc::clone(&m2.tls_compliance)),
+    )
+    .with_connect_limit(minkgw_dataplane_core::connect::ConnectLimit::from_secs(1));
+    let proxy = Arc::new(ProxyService::new(
+        s2.snapshot.clone(),
+        Arc::clone(&m2),
+        Arc::new(Outliers::new(OutlierConfig::default())),
+        upstream,
+    ));
+    let acceptor = PortTlsAcceptor::new(
+        Arc::clone(&s2.frontend_tls),
+        HttpServer::auto(exec).service(proxy),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front_timeout = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, peer)) = listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let rama_tcp = rama::tcp::TcpStream::new(tcp);
+                let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                rama_tcp
+                    .extensions()
+                    .insert(SocketInfo::new(Some(local.into()), peer.into()));
+                let _ = acc.serve(rama_tcp).await;
+            });
+        }
+    });
+    let cli_cfg2 = client_config_with_groups(
+        &front_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name2 = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let mut tls2 = TlsConnector::from(cli_cfg2)
+        .connect(name2, TcpStream::connect(front_timeout).await.unwrap())
+        .await
+        .unwrap();
+    tls2.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = tls2.read_to_end(&mut buf).await;
+    let resp_str = String::from_utf8_lossy(&buf);
+    assert!(
+        resp_str.contains("502") || resp_str.contains("504"),
+        "expected 502 or 504 from silent TLS upstream, got: {resp_str}"
+    );
+    assert_eq!(
+        m2.tls_handshake_failures_total
+            .with_label_values(&["backend", "timeout"])
+            .get(),
+        1,
+        "silent TLS upstream hitting ConnectLimit must record backend failure=timeout"
+    );
+}

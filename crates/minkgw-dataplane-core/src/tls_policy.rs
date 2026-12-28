@@ -90,20 +90,53 @@ impl CertKeyInfo {
     /// Map the leaf certificate's key algorithm to `rustls::SignatureAlgorithm`
     /// for key-aware `ClientHello` signature-scheme auditing.
     pub fn leaf_signature_algorithm(&self) -> Option<rustls::SignatureAlgorithm> {
-        match &self.leaf {
-            CertKeyAlgorithm::Rsa(_) => Some(rustls::SignatureAlgorithm::RSA),
-            CertKeyAlgorithm::P256 | CertKeyAlgorithm::P384 | CertKeyAlgorithm::P521 => {
-                Some(rustls::SignatureAlgorithm::ECDSA)
-            }
-            CertKeyAlgorithm::Ed25519 => Some(rustls::SignatureAlgorithm::ED25519),
-            CertKeyAlgorithm::Other(_) => None,
-        }
+        cert_key_to_sig_alg(&self.leaf)
     }
 
     /// Return the first violation label if any certificate in the chain violates `rs`.
     pub fn first_blocked_by(&self, rs: &CompiledRuleSet) -> Option<String> {
         rs.blocks_key(&self.leaf)
             .or_else(|| self.intermediates.iter().find_map(|a| rs.blocks_key(a)))
+    }
+}
+
+/// Map a [`CertKeyAlgorithm`] to its `rustls::SignatureAlgorithm`.
+pub fn cert_key_to_sig_alg(alg: &CertKeyAlgorithm) -> Option<rustls::SignatureAlgorithm> {
+    match alg {
+        CertKeyAlgorithm::Rsa(_) => Some(rustls::SignatureAlgorithm::RSA),
+        CertKeyAlgorithm::P256 | CertKeyAlgorithm::P384 | CertKeyAlgorithm::P521 => {
+            Some(rustls::SignatureAlgorithm::ECDSA)
+        }
+        CertKeyAlgorithm::Ed25519 => Some(rustls::SignatureAlgorithm::ED25519),
+        CertKeyAlgorithm::Other(_) => None,
+    }
+}
+
+/// Whether a certificate leaf key of `key` algorithm can produce a TLS
+/// handshake signature with `scheme` under `protocol_version` (matching
+/// `rustls` + `aws-lc-rs` `SigningKey::choose_scheme`, side-effect-free).
+pub fn key_usable_for_scheme(
+    key: &CertKeyAlgorithm,
+    scheme: SignatureScheme,
+    protocol_version: rustls::ProtocolVersion,
+) -> bool {
+    match key {
+        CertKeyAlgorithm::P256 => scheme == SignatureScheme::ECDSA_NISTP256_SHA256,
+        CertKeyAlgorithm::P384 => scheme == SignatureScheme::ECDSA_NISTP384_SHA384,
+        CertKeyAlgorithm::P521 => scheme == SignatureScheme::ECDSA_NISTP521_SHA512,
+        CertKeyAlgorithm::Ed25519 => scheme == SignatureScheme::ED25519,
+        CertKeyAlgorithm::Rsa(_) => match scheme {
+            SignatureScheme::RSA_PSS_SHA256
+            | SignatureScheme::RSA_PSS_SHA384
+            | SignatureScheme::RSA_PSS_SHA512 => true,
+            SignatureScheme::RSA_PKCS1_SHA256
+            | SignatureScheme::RSA_PKCS1_SHA384
+            | SignatureScheme::RSA_PKCS1_SHA512 => {
+                protocol_version != rustls::ProtocolVersion::TLSv1_3
+            }
+            _ => false,
+        },
+        CertKeyAlgorithm::Other(_) => true,
     }
 }
 
@@ -1008,7 +1041,10 @@ impl fmt::Display for TlsPolicyRejection {
 
 impl std::error::Error for TlsPolicyRejection {}
 
-fn policy_cert_tls_error(reason: Option<FailureReason>, msg: impl Into<String>) -> TlsError {
+pub(crate) fn policy_cert_tls_error(
+    reason: Option<FailureReason>,
+    msg: impl Into<String>,
+) -> TlsError {
     TlsError::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(
         Arc::new(TlsPolicyRejection::new(reason, msg)),
     )))
@@ -1623,6 +1659,46 @@ fn chain_valid_without_policy(
     chain_valid_with_policy(end_entity, intermediates, now, anchors, all_algs, usage)
 }
 
+fn verified_anchor_key_alg_without_policy(
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+    anchors: &[TrustAnchor<'static>],
+    usage: impl webpki::ExtendedKeyUsageValidator,
+) -> Option<Option<CertKeyAlgorithm>> {
+    let all_algs = crate::tls::crypto_provider()
+        .signature_verification_algorithms
+        .all;
+    let ee = webpki::EndEntityCert::try_from(end_entity).ok()?;
+    let verified = ee
+        .verify_for_usage(all_algs, anchors, intermediates, now, usage, None, None)
+        .ok()?;
+    let alg = wrap_der_sequence(verified.anchor().subject_public_key_info.as_ref())
+        .ok()
+        .and_then(|w| inspect_spki_der(&w).ok());
+    Some(alg)
+}
+
+fn record_rejected_trust_anchor_violation(
+    reject_ctx: Option<(TlsDirection, ViolationReason, &TlsComplianceRecorder)>,
+    anchor_alg: Option<&CertKeyAlgorithm>,
+    end_entity: &CertificateDer<'_>,
+) {
+    let Some((dir, _cert_reason, recorder)) = reject_ctx else {
+        return;
+    };
+    let (serial, cn) = extract_cert_log_metadata(end_entity.as_ref());
+    let mut event = ComplianceEvent::new(
+        dir,
+        ComplianceAction::Rejected,
+        ViolationReason::TrustAnchorKey,
+        anchor_alg.map_or("other", algorithm_label),
+    );
+    event.cert_serial = serial;
+    event.cert_subject_cn = cn;
+    recorder.record_violation(&event);
+}
+
 /// For failure attribution only: when `policy_err` lacks a typed reason,
 /// compare stock verification against `compliant_anchors` vs `unfiltered_anchors`.
 /// Only when the chain fails stock verification against `compliant_anchors` yet
@@ -1636,20 +1712,23 @@ fn reclassify_filtered_anchor_error(
     now: UnixTime,
     compliant_anchors: &[TrustAnchor<'static>],
     unfiltered_anchors: &[TrustAnchor<'static>],
-    unfiltered_already_valid: bool,
+    unfiltered_anchor_alg: Option<Option<CertKeyAlgorithm>>,
+    reject_ctx: Option<(TlsDirection, ViolationReason, &TlsComplianceRecorder)>,
     usage: impl webpki::ExtendedKeyUsageValidator + Copy,
 ) -> TlsError {
     if extract_tls_policy_rejection_reason(&policy_err).is_none()
         && !chain_valid_without_policy(end_entity, intermediates, now, compliant_anchors, usage)
-        && (unfiltered_already_valid
-            || chain_valid_without_policy(
+        && let Some(anchor_alg) = unfiltered_anchor_alg.or_else(|| {
+            verified_anchor_key_alg_without_policy(
                 end_entity,
                 intermediates,
                 now,
                 unfiltered_anchors,
                 usage,
-            ))
+            )
+        })
     {
+        record_rejected_trust_anchor_violation(reject_ctx, anchor_alg.as_ref(), end_entity);
         let msg =
             extract_tls_policy_rejection(&policy_err).unwrap_or_else(|| policy_err.to_string());
         return policy_cert_tls_error(Some(FailureReason::TrustAnchorKey), msg);
@@ -1856,7 +1935,7 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                     &self.compliant_anchors,
                     enforce.webpki_algs.all,
                     webpki::KeyUsage::client_auth(),
-                ) && chain_valid_without_policy(
+                ) && let Some(unfiltered_anchor_alg) = verified_anchor_key_alg_without_policy(
                     end_entity,
                     intermediates,
                     now,
@@ -1871,6 +1950,13 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                         webpki::KeyUsage::client_auth(),
                     ))
                     .then_some(FailureReason::TrustAnchorKey);
+                    if reason == Some(FailureReason::TrustAnchorKey) {
+                        record_rejected_trust_anchor_violation(
+                            self.reject_ctx(),
+                            unfiltered_anchor_alg.as_ref(),
+                            end_entity,
+                        );
+                    }
                     return Err(policy_cert_tls_error(
                         reason,
                         format!("certificate chain rejected by TLS crypto policy: {inner_err}"),
@@ -1902,7 +1988,8 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                     now,
                     &self.compliant_anchors,
                     &self.unfiltered_anchors,
-                    false,
+                    None,
+                    self.reject_ctx(),
                     webpki::KeyUsage::client_auth(),
                 ));
             }
@@ -1946,14 +2033,14 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                 // store with stock algorithms, it failed specifically due to
                 // policy (e.g., blocked trust anchor or blocked issuer signature
                 // algorithm). Reject instead of downgrading to anonymous.
-                let failed_only_policy = chain_valid_without_policy(
+                let unfiltered_anchor_alg = verified_anchor_key_alg_without_policy(
                     end_entity,
                     intermediates,
                     now,
                     &self.unfiltered_anchors,
                     webpki::KeyUsage::client_auth(),
                 );
-                if failed_only_policy {
+                if unfiltered_anchor_alg.is_some() {
                     if let (Some(recorder), Some(ev)) =
                         (&self.recorder, policy_failure.violation.as_deref())
                     {
@@ -1966,7 +2053,8 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                         now,
                         &self.compliant_anchors,
                         &self.unfiltered_anchors,
-                        true,
+                        unfiltered_anchor_alg,
+                        self.reject_ctx(),
                         webpki::KeyUsage::client_auth(),
                     ))
                 } else {
@@ -2344,13 +2432,15 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                                 compliant_anchors,
                                 enforce.webpki_algs.all,
                                 webpki::KeyUsage::server_auth(),
-                            ) && chain_valid_without_policy(
-                                end_entity,
-                                intermediates,
-                                now,
-                                unfiltered_anchors,
-                                webpki::KeyUsage::server_auth(),
-                            ) {
+                            ) && let Some(unfiltered_anchor_alg) =
+                                verified_anchor_key_alg_without_policy(
+                                    end_entity,
+                                    intermediates,
+                                    now,
+                                    unfiltered_anchors,
+                                    webpki::KeyUsage::server_auth(),
+                                )
+                            {
                                 let reason = (!chain_valid_without_policy(
                                     end_entity,
                                     intermediates,
@@ -2359,6 +2449,13 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                                     webpki::KeyUsage::server_auth(),
                                 ))
                                 .then_some(FailureReason::TrustAnchorKey);
+                                if reason == Some(FailureReason::TrustAnchorKey) {
+                                    record_rejected_trust_anchor_violation(
+                                        self.reject_ctx(),
+                                        unfiltered_anchor_alg.as_ref(),
+                                        end_entity,
+                                    );
+                                }
                                 return Err(policy_cert_tls_error(
                                     reason,
                                     format!(
@@ -2395,7 +2492,8 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                                 now,
                                 compliant_anchors,
                                 unfiltered_anchors,
-                                false,
+                                None,
+                                self.reject_ctx(),
                                 webpki::KeyUsage::server_auth(),
                             ));
                         }
@@ -5180,5 +5278,167 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(count_anchor_violations(&ctrl_metrics, "frontend"), 1);
+    }
+
+    #[test]
+    fn rejected_trust_anchor_emits_violation_for_client_and_server_verifiers() {
+        let p384_ca = TestCa::new("P384 CA", &PKCS_ECDSA_P384_SHA384);
+        let p256_ca = TestCa::new("P256 CA", &PKCS_ECDSA_P256_SHA256);
+        let client_leaf = p256_ca.issue_leaf("client", &PKCS_ECDSA_P384_SHA384, true);
+        let server_leaf = p256_ca.issue_leaf("backend.local", &PKCS_ECDSA_P384_SHA384, false);
+        let enforce = Arc::new(CompiledRuleSet::compile(&p256_blocked_rule_set()).unwrap());
+        let both_roots = root_store(&[p384_ca.cert_der.clone(), p256_ca.cert_der.clone()]);
+        let single_p256_root = root_store(std::slice::from_ref(&p256_ca.cert_der));
+        let server_name = ServerName::try_from("backend.local".to_string()).unwrap();
+
+        let count_rejected = |m: &crate::metrics::ProxyMetrics, dir: &str| -> u64 {
+            m.tls_policy_violations_total
+                .with_label_values(&[dir, "rejected", "trust_anchor_key", "p256"])
+                .get()
+        };
+
+        // 1. Frontend AllowValidOnly: P-384 leaf signed by P-256 CA.
+        let (m1, _r1) = crate::metrics::ProxyMetrics::isolated();
+        let rec1 = Arc::new(TlsComplianceRecorder::new(&m1));
+        let inner_strict = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(both_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let v_strict = PolicyClientCertVerifier::from_root_store(
+            inner_strict,
+            &both_roots,
+            Arc::clone(&enforce),
+            false,
+        )
+        .with_audit(None, Some(Arc::clone(&rec1)));
+        let err = v_strict
+            .verify_client_cert(&client_leaf.cert_der, &[], UnixTime::now())
+            .unwrap_err();
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(&err, None, None, false),
+            FailureReason::TrustAnchorKey
+        );
+        assert_eq!(count_rejected(&m1, "frontend"), 1);
+
+        // 2. Frontend AllowInsecureFallback: P-384 leaf signed by P-256 CA.
+        let (m2, _r2) = crate::metrics::ProxyMetrics::isolated();
+        let rec2 = Arc::new(TlsComplianceRecorder::new(&m2));
+        let inner_unauth = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(both_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+        let inner_fb = Arc::new(crate::tls::InsecureFallbackVerifier {
+            inner: inner_unauth,
+        });
+        let v_fb = PolicyClientCertVerifier::from_root_store(
+            inner_fb,
+            &both_roots,
+            Arc::clone(&enforce),
+            true,
+        )
+        .with_audit(None, Some(Arc::clone(&rec2)));
+        let err = v_fb
+            .verify_client_cert(&client_leaf.cert_der, &[], UnixTime::now())
+            .unwrap_err();
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(&err, None, None, false),
+            FailureReason::TrustAnchorKey
+        );
+        assert_eq!(count_rejected(&m2, "frontend"), 1);
+
+        // 3. Backend single-CA (P-256 CA only) and dual-CA ([P-384 CA, P-256 CA]).
+        for (label, roots) in [
+            ("single-p256-ca", &single_p256_root),
+            ("dual-ca", &both_roots),
+        ] {
+            let (m, _r) = crate::metrics::ProxyMetrics::isolated();
+            let rec = Arc::new(TlsComplianceRecorder::new(&m));
+            let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots.clone()),
+                crate::tls::crypto_provider(),
+            )
+            .build()
+            .unwrap();
+            let v = PolicyServerCertVerifier::verified(inner, roots, Arc::clone(&enforce))
+                .with_audit(None, Some(rec));
+            let err = v
+                .verify_server_cert(
+                    &server_leaf.cert_der,
+                    &[],
+                    &server_name,
+                    &[],
+                    UnixTime::now(),
+                )
+                .unwrap_err();
+            assert_eq!(
+                crate::tls_compliance::attribute_backend_handshake_error(&err, None),
+                FailureReason::TrustAnchorKey,
+                "{label}: expected TrustAnchorKey failure reason"
+            );
+            assert_eq!(
+                count_rejected(&m, "backend"),
+                1,
+                "{label}: expected 1 rejected trust_anchor_key/p256 violation"
+            );
+        }
+
+        // 4. Production inner_err branch: inner built with compliant-only (P-384) roots
+        //    while wrapper tracks both_roots.
+        let p384_only_roots = root_store(std::slice::from_ref(&p384_ca.cert_der));
+
+        let (m4, _r4) = crate::metrics::ProxyMetrics::isolated();
+        let rec4 = Arc::new(TlsComplianceRecorder::new(&m4));
+        let inner_cli_filtered = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(p384_only_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let v_cli_filtered = PolicyClientCertVerifier::from_root_store(
+            inner_cli_filtered,
+            &both_roots,
+            Arc::clone(&enforce),
+            false,
+        )
+        .with_audit(None, Some(rec4));
+        let err = v_cli_filtered
+            .verify_client_cert(&client_leaf.cert_der, &[], UnixTime::now())
+            .unwrap_err();
+        assert_eq!(
+            crate::tls_compliance::attribute_frontend_handshake_error(&err, None, None, false),
+            FailureReason::TrustAnchorKey
+        );
+        assert_eq!(count_rejected(&m4, "frontend"), 1);
+
+        let (m5, _r5) = crate::metrics::ProxyMetrics::isolated();
+        let rec5 = Arc::new(TlsComplianceRecorder::new(&m5));
+        let inner_srv_filtered = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(p384_only_roots),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let v_srv_filtered =
+            PolicyServerCertVerifier::verified(inner_srv_filtered, &both_roots, enforce)
+                .with_audit(None, Some(rec5));
+        let err = v_srv_filtered
+            .verify_server_cert(
+                &server_leaf.cert_der,
+                &[],
+                &server_name,
+                &[],
+                UnixTime::now(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            crate::tls_compliance::attribute_backend_handshake_error(&err, None),
+            FailureReason::TrustAnchorKey
+        );
+        assert_eq!(count_rejected(&m5, "backend"), 1);
     }
 }

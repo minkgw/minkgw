@@ -978,8 +978,7 @@ struct TerminateTelemetry {
     backend_enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     backend_audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
-    client_identity_info: Option<crate::tls_policy::CertKeyInfo>,
-    client_identity_leaf_der: Option<Vec<u8>>,
+    client_identity: Option<Arc<crate::router::ClientIdentity>>,
 }
 
 fn record_terminate_frontend_audit(
@@ -1000,13 +999,12 @@ fn record_terminate_frontend_audit(
         if let Some(ver) = protocol_version {
             summary.offers_tls13 = ver == rustls::ProtocolVersion::TLSv1_3;
         }
-        let resolved_key_alg = tel
-            .cert_info
-            .as_ref()
-            .and_then(crate::tls_policy::CertKeyInfo::leaf_signature_algorithm);
-        for (reason, alg) in
-            crate::tls_compliance::evaluate_client_hello_audit(&summary, audit, resolved_key_alg)
-        {
+        let listener_key_alg = tel.cert_info.as_ref().map(|info| &info.leaf);
+        for (reason, alg) in crate::tls_compliance::evaluate_client_hello_audit_for_key(
+            &summary,
+            audit,
+            listener_key_alg,
+        ) {
             if signing_callback_ran
                 && reason == crate::tls_compliance::ViolationReason::SignatureScheme
             {
@@ -1192,8 +1190,10 @@ where
                 if tel.frontend_enforce.is_some()
                     && let Some((vreason, alg)) =
                         crate::tls_compliance::frontend_policy_rejection_violation(
+                            &e,
                             reason,
                             tel.client_hello.as_ref(),
+                            tel.frontend_enforce.as_deref(),
                         )
                 {
                     let mut ev = crate::tls_compliance::ComplianceEvent::new(
@@ -1243,19 +1243,41 @@ where
     let idle = l4_idle_timeout();
     Ok(match upstream_tls_params {
         Some((server_name, connector, withheld)) => {
-            let dial = async { connector.connect(server_name, connect.await?).await };
+            let mut recorded_backend_failure = false;
+            let dial = async {
+                let tcp = connect.await?;
+                match connector.connect(server_name, tcp).await {
+                    Ok(s) => Ok(s),
+                    Err(e) => {
+                        if let Some(tel) = telemetry.as_ref() {
+                            let reason = crate::tls_compliance::attribute_backend_handshake_error(
+                                &e,
+                                tel.backend_enforce.as_deref(),
+                            );
+                            recorded_backend_failure = true;
+                            tel.recorder.record_handshake_failure(
+                                crate::tls_compliance::TlsDirection::Backend,
+                                reason,
+                            );
+                        }
+                        Err(e)
+                    }
+                }
+            };
             let upstream_tls = match limit.run(backend_addr, dial).await {
                 Ok(s) => s,
                 Err(e) => {
-                    if let Some(tel) = telemetry.as_ref() {
+                    if !recorded_backend_failure && let Some(tel) = telemetry.as_ref() {
                         let reason = crate::tls_compliance::attribute_backend_handshake_error(
                             &e,
                             tel.backend_enforce.as_deref(),
                         );
-                        tel.recorder.record_handshake_failure(
-                            crate::tls_compliance::TlsDirection::Backend,
-                            reason,
-                        );
+                        if reason == crate::tls_compliance::FailureReason::Timeout {
+                            tel.recorder.record_handshake_failure(
+                                crate::tls_compliance::TlsDirection::Backend,
+                                reason,
+                            );
+                        }
                     }
                     return Err(e.into());
                 }
@@ -1296,8 +1318,14 @@ where
                                 .ok()
                                 .map(|sa| sa.ip())
                         }),
-                        client_identity_info: tel.client_identity_info.as_ref(),
-                        client_identity_leaf_der: tel.client_identity_leaf_der.as_deref(),
+                        client_identity_info: tel
+                            .client_identity
+                            .as_deref()
+                            .and_then(|id| id.cert_info.as_ref()),
+                        client_identity_leaf_der: tel
+                            .client_identity
+                            .as_deref()
+                            .and_then(|id| id.cert_chain_der.first().map(Vec::as_slice)),
                     };
                     crate::tls_compliance::audit_negotiated_backend_params(
                         audit,
@@ -1617,15 +1645,23 @@ async fn handle_l4_connection(
                                 Ok(pair) => pair,
                                 Err(e) => {
                                     if let Some(rec) = recorder {
-                                        let reason = if cfg.client_cert_blocked {
-                                            crate::tls_compliance::FailureReason::ClientCertKey
+                                        if cfg.client_cert_blocked {
+                                            rec.record_handshake_failure(
+                                                crate::tls_compliance::TlsDirection::Backend,
+                                                crate::tls_compliance::FailureReason::ClientCertKey,
+                                            );
                                         } else {
-                                            crate::tls_compliance::FailureReason::TrustAnchorKey
-                                        };
-                                        rec.record_handshake_failure(
-                                            crate::tls_compliance::TlsDirection::Backend,
-                                            reason,
-                                        );
+                                            crate::tls_compliance::record_backend_config_build_failure(
+                                                rec,
+                                                info.ca_certs_der.as_ref(),
+                                                cfg.tls_policy
+                                                    .as_deref()
+                                                    .and_then(|p| p.enforce_backend.as_deref()),
+                                                Some(&service),
+                                                Some(backend_port),
+                                                Some(info.hostname.as_ref()),
+                                            );
+                                        }
                                     }
                                     return Err(format!(
                                         "failed to build BackendTLSPolicy client config for {}/{}:{}: {}",
@@ -1682,14 +1718,7 @@ async fn handle_l4_connection(
                             .as_deref()
                             .and_then(|p| p.audit_backend.clone()),
                         backend_enforce_epoch: cfg.backend_enforce_epoch.clone(),
-                        client_identity_info: cfg
-                            .client_identity
-                            .as_deref()
-                            .and_then(|id| id.cert_info.clone()),
-                        client_identity_leaf_der: cfg
-                            .client_identity
-                            .as_deref()
-                            .and_then(|id| id.cert_chain_der.first().cloned()),
+                        client_identity: cfg.client_identity.clone(),
                     });
                     handle_tls_terminate(stream, server_config, &addr, backend_tls, telemetry)
                         .await?;
@@ -3895,8 +3924,7 @@ mod tests {
             backend_enforce: None,
             backend_audit: None,
             backend_enforce_epoch: None,
-            client_identity_info: None,
-            client_identity_leaf_der: None,
+            client_identity: None,
         };
         let srv_cfg_task = Arc::clone(&server_cfg);
         let srv_task = tokio::spawn(async move {
@@ -3956,8 +3984,7 @@ mod tests {
             backend_enforce: None,
             backend_audit: None,
             backend_enforce_epoch: None,
-            client_identity_info: None,
-            client_identity_leaf_der: None,
+            client_identity: None,
         };
         let timeout_res = terminate_tls_with_telemetry(
             srv_timeout_io,
@@ -3986,6 +4013,104 @@ mod tests {
             "plain timeout must not increment policy violations"
         );
         assert_eq!(metrics.tls_compliance.take_recorded_events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn terminate_tls_with_telemetry_skips_tcp_connection_refused() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use tokio::io::AsyncWriteExt;
+
+        let (metrics, _reg) = crate::metrics::ProxyMetrics::isolated();
+        let (ca_pem, cert_pem, key_pem) =
+            crate::tls::port_config_tests::ca_signed_pair("term.refused.local", false);
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .map(Result::unwrap)
+            .collect();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let front_cfg = {
+            let mut cfg =
+                rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Arc::new(cfg)
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let backend_cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+        let tel = TerminateTelemetry {
+            recorder: Arc::clone(&metrics.tls_compliance),
+            listener_port: 8443,
+            peer_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            backend_peer_ip: None,
+            sni: Some("term.refused.local".to_string()),
+            client_hello: None,
+            cert_info: None,
+            frontend_enforce: None,
+            frontend_audit: None,
+            signing_key_audited: false,
+            frontend_enforce_epoch: None,
+            backend_service: "svc".to_string(),
+            backend_port: 8443,
+            backend_sni: Some("backend.local".to_string()),
+            backend_enforce: None,
+            backend_audit: None,
+            backend_enforce_epoch: None,
+            client_identity: None,
+        };
+        let srv_task = tokio::spawn(async move {
+            terminate_tls_with_telemetry(
+                srv_io,
+                front_cfg,
+                "127.0.0.1:1",
+                ConnectLimit::from_env(),
+                async {
+                    Err::<tokio::io::DuplexStream, _>(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        "connection refused",
+                    ))
+                },
+                Some(("backend.local".to_string(), backend_cli_cfg, None)),
+                Some(tel),
+            )
+            .await
+            .is_err()
+        });
+        let name = ServerName::try_from("term.refused.local".to_string()).unwrap();
+        let mut cli_tls = tokio_rustls::TlsConnector::from(cli_cfg)
+            .connect(name, cli_io)
+            .await
+            .unwrap();
+        let _ = cli_tls.shutdown().await;
+        assert!(srv_task.await.unwrap());
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "other"])
+                .get(),
+            0,
+            "TCP ConnectionRefused must not increment backend TLS handshake failures"
+        );
     }
 
     #[test]

@@ -29,7 +29,7 @@ use minkgw_dataplane_core::tls::SniLookupResult;
 use minkgw_dataplane_core::tls_compliance::{
     ClientHelloSummary, ComplianceAction, ComplianceEvent, StalePolicyEpoch, StalePolicyGuard,
     TlsComplianceRecorder, TlsDirection, ViolationReason, algorithm_label,
-    attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit,
+    attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit_for_key,
     frontend_policy_rejection_violation, kx_group_label, protocol_version_label,
 };
 use minkgw_dataplane_core::tls_policy::{CertKeyInfo, CompiledRuleSet};
@@ -105,12 +105,12 @@ fn record_frontend_audit_on_accept(
     if let Some(ver) = protocol_version {
         summary.offers_tls13 = ver == rustls::ProtocolVersion::TLSv1_3;
     }
-    let resolved_key_alg = match &captured.sni_lookup {
-        SniLookupResult::Cert(info) => info.leaf_signature_algorithm(),
+    let resolved_leaf_key = match &captured.sni_lookup {
+        SniLookupResult::Cert(info) => Some(&info.leaf),
         _ => None,
     };
 
-    for (reason, alg) in evaluate_client_hello_audit(&summary, audit, resolved_key_alg) {
+    for (reason, alg) in evaluate_client_hello_audit_for_key(&summary, audit, resolved_leaf_key) {
         if signing_callback_ran && reason == ViolationReason::SignatureScheme {
             // `PolicySigningKey::choose_scheme` owns signature_scheme auditing
             // on full handshakes; avoid double-counting here.
@@ -248,8 +248,12 @@ fn record_frontend_handshake_error(
     }
 
     if captured.enforce.is_some()
-        && let Some((vreason, alg)) =
-            frontend_policy_rejection_violation(reason, Some(&captured.summary))
+        && let Some((vreason, alg)) = frontend_policy_rejection_violation(
+            err,
+            reason,
+            Some(&captured.summary),
+            captured.enforce.as_deref(),
+        )
     {
         let mut ev = ComplianceEvent::new(
             TlsDirection::Frontend,

@@ -49,7 +49,8 @@ This document records the commits, verification counts, and invariants for MIP-0
 - **Audit-only never rejects and never marks enforce connections stale:** `policy_key` remains strictly `enforce`-only across `Upstream`, `ext_authz`, and `StalePolicyTracker`.
 - **No double-counting:**
   - `verify_tls12_signature` / `verify_tls13_signature` audit only `dss.scheme` (SPKI auditing runs once in `verify_*_cert`).
-  - `PolicySigningKey` and `PolicyClientCertVerifier` emit `ComplianceAction::Rejected` directly; `PortTlsAcceptor` emits `Rejected` only for `PolicyBlocked`, `KxGroup`, `TlsVersion`, and `CipherSuite` (not `SignatureScheme`, `ClientCertKey`, or `TrustAnchorKey`, and never for policy-free `Malformed` tombstones).
+  - `PolicySigningKey` and `PolicyClientCertVerifier` emit `ComplianceAction::Rejected` directly; `PortTlsAcceptor` and `TLSRoute` `Terminate` emit `Rejected` only for `PolicyBlocked`, `KxGroup`, `TlsVersion`, and `CipherSuite` (not `SignatureScheme`, `ClientCertKey`, or `TrustAnchorKey`, and never for policy-free `Malformed` tombstones).
+- **TLS 1.2-only cipher-suite audit caveat:** When `audit` excludes TLS 1.3 (e.g. lists only TLS 1.2 cipher suites) while the active listener still permits TLS 1.3, dual-version clients negotiate TLS 1.3 and emit `tls_version` / `TLSv1.3`; this means "negotiated TLS 1.3", not guaranteed rejection under `enforce` (filtering by offered TLS 1.2 suites would hide TLS 1.3-only clients that also list TLS 1.2 suites).
 - **Ordered publication preserved:** `FrontendTls` -> `Lbs` -> `ProxySnapshot` -> `L4Config` -> compliance recorder updates.
 
 ## `dp_model::startup` Fast-Tier Results

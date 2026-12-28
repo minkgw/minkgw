@@ -683,9 +683,13 @@ impl ExtAuthzClient {
                     ) {
                         Ok(cfg) => cfg,
                         Err(e) => {
-                            recorder.record_handshake_failure(
-                                crate::tls_compliance::TlsDirection::Backend,
-                                crate::tls_compliance::FailureReason::TrustAnchorKey,
+                            crate::tls_compliance::record_backend_config_build_failure(
+                                &recorder,
+                                info.ca_certs_der.as_ref(),
+                                enforce.map(Arc::as_ref),
+                                Some(service_name),
+                                Some(backend_port),
+                                Some(info.hostname.as_ref()),
                             );
                             return Err(e);
                         }

@@ -1064,9 +1064,17 @@ impl Upstream {
         }
         .map_err(|e| {
             if let Some(rec) = self.compliance.as_ref() {
-                rec.record_handshake_failure(
-                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
-                    minkgw_dataplane_core::tls_compliance::FailureReason::TrustAnchorKey,
+                let ca_ders: &[Vec<u8>] = match &tls_req.mode {
+                    UpstreamTlsMode::BackendPolicy(info) => info.ca_certs_der.as_ref(),
+                    _ => &[],
+                };
+                minkgw_dataplane_core::tls_compliance::record_backend_config_build_failure(
+                    rec,
+                    ca_ders,
+                    enforce.map(Arc::as_ref),
+                    tls_req.backend_service.as_deref(),
+                    tls_req.backend_port,
+                    (!tls_req.server_name.is_empty()).then_some(tls_req.server_name.as_str()),
                 );
             }
             Box::new(TlsPolicyError(e)) as BoxError
