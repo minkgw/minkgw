@@ -77,7 +77,7 @@ pub enum SniLookupResult {
 }
 
 enum SniSlot {
-    Certs(Vec<(CertKeyInfo, Arc<CertifiedKey>)>),
+    Certs(Vec<(Option<CertKeyInfo>, Arc<CertifiedKey>)>),
     PolicyBlocked(Option<&'static str>),
     Malformed,
 }
@@ -201,7 +201,7 @@ impl SniCertResolver {
         {
             Some(SniSlot::Certs(certs)) => certs
                 .first()
-                .map(|(info, _)| SniLookupResult::Cert(info.clone()))
+                .and_then(|(info, _)| info.clone().map(SniLookupResult::Cert))
                 .unwrap_or(SniLookupResult::None),
             Some(SniSlot::PolicyBlocked(alg)) => SniLookupResult::PolicyBlocked(*alg),
             Some(SniSlot::Malformed) => SniLookupResult::Malformed,
@@ -765,7 +765,7 @@ impl rustls::server::danger::ClientCertVerifier for RejectAllClientCerts {
 pub fn build_client_cert_verifier(
     spec: &PortClientValidation,
 ) -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
-    build_client_cert_verifiers_with_policy(spec, None).0
+    build_client_cert_verifiers_with_policy_and_audit(spec, None, None, None).0
 }
 
 /// Build the rustls client certificate verifier for one port's policy,
@@ -1053,12 +1053,14 @@ fn build_port_config(
             Some((hostname.clone(), slot))
         })
         .collect();
-    let expiry = earliest_expiry(listeners.values().flat_map(|slot| match slot {
-        SniSlot::Certs(certs) => certs
-            .iter()
-            .map(|(_, ck)| Arc::as_ref(ck))
-            .collect::<Vec<_>>(),
-        SniSlot::PolicyBlocked(_) | SniSlot::Malformed => Vec::new(),
+    let expiry = earliest_expiry(listeners.values().flat_map(|slot| {
+        match slot {
+            SniSlot::Certs(certs) => certs
+                .iter()
+                .map(|(_, ck)| Arc::as_ref(ck))
+                .collect::<Vec<_>>(),
+            SniSlot::PolicyBlocked(_) | SniSlot::Malformed => Vec::new(),
+        }
     }));
     let selected_fallback = tls
         .fallback

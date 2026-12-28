@@ -4,42 +4,46 @@ This document records the commits, verification counts, and invariants for MIP-0
 
 ## Stacked Commits
 
-- **Base (Phase 2):** `9651bfe` (`chore(dataplane): handle Result from intersect_rule_sets after PR #123 rebase`)
-- **PR 3a:** `a5f8f3b` (`feat(tls): add MIP-0002 Phase 3a compliance metrics, logger, stale tracker, and audit callbacks`)
-- **PR 3b branch:** `agy/mip-0002-p3b-wire-audit-and-telemetry` (stacked on `a5f8f3b`; PR against `main` deferred until Phase 2 + PR 3a merge)
+- **Base (Phase 2 / PR 2d):** **Merged** ([PR #141](https://github.com/minkgw/minkgw/pull/141), `10d9fb890cfedbc9232a073bcb38ebaa1589764f`)
+- **PR 3a:** **Merged** ([PR #144](https://github.com/minkgw/minkgw/pull/144), `77a2445d1b587e21a08d6576db507a0eb4fe4c60`)
+- **PR 3b branch:** `agy/mip-0002-p3b-wire-audit-and-telemetry` (rebased onto `origin/main` `77a2445d1b587e21a08d6576db507a0eb4fe4c60`)
 
 ## Scope Delivered in PR 3b
 
-1. **`ProxyMetrics::tls_compliance`:** Embedded `Arc<TlsComplianceRecorder>` inside `ProxyMetrics::register_in` so `ProxyMetrics::isolated()` automatically provides a private-registry recorder with zero changes to `ProxyState { ... }` literals.
+1. **`ProxyMetrics::tls_compliance`:** Embedded `Arc<TlsComplianceRecorder>` inside `ProxyMetrics::register_in` so `ProxyMetrics::isolated()` automatically provides a private-registry recorder with zero changes to `ProxyState { ... }` literals. Preserves the monotonic-epoch help text on `minkgw_tls_connections_stale_policy`.
 2. **Audit-Only & Enforce-Recording Verifiers (`tls_policy.rs`):**
    - `PolicyClientCertVerifier::enforce` and `PolicyServerCertVerifier::enforce` changed to `Option<Arc<CompiledRuleSet>>`.
    - Added `PolicyClientCertVerifier::audit_only`, `PolicyServerCertVerifier::audit_only_verified`, `PolicyServerCertVerifier::audit_only_no_chain_check`, and `.with_recorder(...)` on `PolicySigningKey`, `PolicyClientCertVerifier`, and `PolicyServerCertVerifier`.
+   - Preserves `main`'s typed `TlsPolicyRejection`, `reclassify_filtered_anchor_error`, unconditional `unfiltered_anchors`, `ServerVerifyMode::NoChainCheck { skip_inner_sig_verify }`, and cross-signed alternate-path check in **both** `verify_path_policy` and `audit_verified_path_only`.
    - Audit-only mode leaves `supported_verify_schemes()` and `root_hint_subjects()` unfiltered and never rejects handshakes.
-   - Removed duplicate leaf-SPKI audit check from `audit_handshake_scheme_and_spki` (now audits only `dss.scheme`; SPKI auditing happens once in `verify_*_cert`).
-   - Added `CompiledTlsPolicy::frontend_enforce_digest(&self) -> &str` and `CompiledTlsPolicy::audit_backend_key(&self) -> u64`.
+   - Single-count `audit_handshake_scheme` (audits only `dss.scheme`; SPKI auditing happens once in `verify_*_cert`).
+   - Added `CertKeyInfo::leaf_signature_algorithm(&self) -> Option<rustls::SignatureAlgorithm>`, `CompiledTlsPolicy::frontend_enforce_digest(&self) -> &str`, and `CompiledTlsPolicy::audit_backend_key(&self) -> u64`.
 3. **Shared Compliance Helpers (`tls_compliance.rs`):**
-   - Refined `attribute_tls_error` inside `attribute_frontend_handshake_error` (`trust anchor` -> `TrustAnchorKey`; peer/client/chain policy rejections -> `ClientCertKey`; SNI/server rejections -> `ServerCertKey`).
-   - Added `attribute_backend_handshake_error`.
-   - Added `TlsComplianceRecorder::record_handshake_success_opt` (records `"resumed"` when `kx_group` is `None`).
-   - Added `BackendAuditContext`, `audit_negotiated_backend_params`, and `TrackedTlsStream<S>`.
+   - Preserves `main`'s typed `attribute_tls_error` (`incompatible signing key` -> `SignatureScheme`, `no server certificate` -> `ServerCertKey`, other `General` -> `Other`).
+   - `attribute_backend_tls_error` checks `extract_tls_policy_rejection_reason` first for exact `BackendCertKey` / `TrustAnchorKey` / `SignatureScheme` attribution.
+   - Two-part post-handshake version verification (Claude PR #144 review `5069391405`):
+     1. `evaluate_client_hello_audit` checks `!audit_rule_set.protocol_versions.iter().any(|v| v.version == ProtocolVersion::TLSv1_2)` instead of `min_tls_version == TLS1_3` so a TLS 1.3-only cipher suite list paired with `min_tls_version: TLS1_2` also flags `TlsVersion`.
+     2. Both `rama/tls.rs::record_frontend_audit_on_accept` and `l4_proxy.rs` (`TLSRoute` `Terminate`) clone `ClientHelloSummary`, override `offers_tls13 = (ver == ProtocolVersion::TLSv1_3)`, pass `CertKeyInfo::leaf_signature_algorithm()` to `evaluate_client_hello_audit`, and emit `TlsVersion` when `!emitted_tls_version && protocol_version.is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))`.
+   - Added `TlsComplianceRecorder::record_handshake_success_opt` (records `"resumed"` when `kx_group` is `None`), `BackendAuditContext`, `audit_negotiated_backend_params`, and `TrackedTlsStream<S>`.
 4. **Frontend HTTPS, `TLSRoute` `Terminate`, Backend `Upstream`, `RequestMirror`, `ext_authz`:**
-   - `PortServerConfigs` stores `PortTlsEntry { config, enforce, audit, resolver }` and `SniCertResolver::lookup_entry` distinguishes `PolicyBlocked(Option<&'static str>)` from policy-free `Malformed` tombstones and pre-classified `Cert(CertKeyInfo)`.
-   - `PortTlsAcceptor` classifies `ClientHello` upfront via shared `OnceLock<ClientHelloCapture>`, records success/failure/audit/rejected events, and attaches `FrontendStalePolicyGuard` (cloned into WebSocket upgrade tasks in `rama/proxy.rs`).
-   - `l4_proxy.rs` (`TLSRoute` `Terminate` only; `Passthrough` untouched) captures `ClientHelloSummary` from the existing peek buffer (zero extra socket reads), records frontend/backend telemetry, and holds both `_frontend_stale` and `_backend_stale` guards across `copy_bidirectional_idle`.
-   - `UpstreamTlsIo<S>` holds `Option<StalePolicyGuard>` covering HTTP/1 pool, HTTP/2 multiplexed, gRPC, and upgraded WebSocket backend sockets. `audit_backend_key` is mixed into `UpstreamTarget::tls_key` while keeping `policy_key` strictly `enforce`-only so audit-only changes dial fresh audited connections without marking old connections stale.
-   - `mirror.rs` and `ext_authz.rs` wrap TLS streams in `TrackedTlsStream`, include `audit_digest` in `ext_authz::tls_fingerprint`, and record handshake/withheld/audit telemetry.
+   - `PortServerConfigs` stores `PortTlsEntry { handshake: PortHandshake, enforce, audit, resolver }` preserving `PortHandshake::client_cert_validates`, and `SniCertResolver::lookup_entry` distinguishes `PolicyBlocked(Option<&'static str>)` from policy-free `Malformed` tombstones and `Option<CertKeyInfo>`.
+   - `PortTlsAcceptor` allocates `OnceLock<ClientHelloCapture>` only when `compliance_recorder()` is `Some` (zero-alloc recorder-less fast path), records success/failure/audit/rejected events, and attaches `FrontendStalePolicyGuard` (cloned into WebSocket upgrade tasks in `rama/proxy.rs`).
+   - `l4_proxy.rs` (`TLSRoute` `Terminate` only; `Passthrough` untouched) captures `ClientHelloSummary` from the existing peek buffer (zero extra socket reads), records frontend/backend telemetry, and holds both `_frontend_stale` and `_backend_stale` guards across `copy_bidirectional_idle`. `config_receiver.rs` skips SPKI denial for unclassifiable `TLSRoute` `Terminate` intermediates when `enforce` is `None`.
+   - `UpstreamTlsIo<S>` preserves vectored write forwarding and holds `Option<StalePolicyGuard>` covering HTTP/1 pool, HTTP/2 multiplexed, gRPC, and upgraded WebSocket backend sockets. `audit_backend_key` is mixed into `UpstreamTarget::tls_key` while keeping `policy_key` strictly `enforce`-only so audit-only changes dial fresh audited connections without marking old connections stale.
+   - `mirror.rs` (preserving `Result<CachedBackendTlsConfig, String>`) and `ext_authz.rs` (preserving `policy_generation`, `evict_superseded_policy_at`, TTL-only prune) wrap TLS streams in `TrackedTlsStream`, include `audit_digest` in `ext_authz::tls_fingerprint`, and record handshake/withheld/audit telemetry.
    - `ClientIdentity` caches pre-classified `cert_info: Option<CertKeyInfo>` at config load time.
-5. **Dual-Digest ACKs & Non-Compliant Cert Inventory (`config_receiver.rs`, `bootstrap.rs`):**
-   - Removed `TlsCryptoPolicySupport::UnsupportedAuditOnly`; valid `audit` rulesets (and valid `enforce ∩ audit` intersections) return `TlsCryptoPolicySupport::Supported`.
+5. **Single-Pass Preflight, Dual-Digest ACKs & Non-Compliant Cert Inventory (`config_receiver.rs`, `bootstrap.rs`, Helm):**
+   - Implemented `preflight_tls_crypto_policies(config) -> (TlsCryptoPolicySupport, HashMap<...>)` (Astra PR #141 deferred cleanup `5066193516`) so `handle_config` -> `publish_config_for_gateway_with_recorder` compiles each `CompiledTlsPolicy` once instead of twice. `evaluate_tls_crypto_policy_support(config)` delegates to `.0`.
+   - Valid `audit` rulesets (and valid `enforce ∩ audit` intersections) return `TlsCryptoPolicySupport::Supported` and ACK both `applied_enforce_digest` and `applied_audit_digest`. `UnsupportedAuditOnly` is retained solely for legacy `v0.8.0` cross-version-incompatible `audit` rules (applies `enforce`, leaves `applied_audit_digest` empty).
    - `publish_config_for_gateway_with_recorder` updates `on_enforce_policy_swap`, `set_applied_policy`, and `set_noncompliant_certs` immediately after the 4 ordered `ArcSwap::store` calls (`FrontendTls` -> `Lbs` -> `ProxySnapshot` -> `L4Config`).
    - `minkgw_tls_noncompliant_certs` short-circuits to empty when `tls_policies.is_empty()` and excludes the self-signed bootstrap placeholder.
-   - `handle_config` reads both `installed_enforce_digest` and `installed_audit_digest` straight from `state.snapshot.load().tls_policy`.
    - `dp_model::startup::Config::Audit.audit_digest()` updated to `"0123456789abcdef"`.
+   - Updated `deploy/helm/values.yaml` and `deploy/helm/templates/tls-policy-configmap.yaml` comments for live Phase 3 `audit` dry-run telemetry.
 
 ## Key Invariants
 
 - **Zero `unsafe`, zero `.unwrap()` in production code, zero dead code.**
-- **Zero-regression policy-free fast path:** `apply_config` passes `recorder: None` so `perf-gate` sees no telemetry overhead.
+- **Zero-regression policy-free fast path:** `apply_config` passes `recorder: None` and `PortTlsAcceptor` skips `OnceLock` allocation when no recorder is attached.
 - **No `webpki` or `CertifiedKey::keys_match()` on MinkGW's own server/client certificates.** Own certificates are classified via `x509-parser` (`CertKeyInfo`).
 - **Stale-policy gauge never dips negative:** `StalePolicyEpoch` uses packed `STALE_BIT | live_count` with `stale_mu` serializing stale transitions and gauge updates.
 - **Audit-only never rejects and never marks enforce connections stale:** `policy_key` remains strictly `enforce`-only across `Upstream`, `ext_authz`, and `StalePolicyTracker`.
@@ -55,16 +59,16 @@ Command:
 CARGO_TARGET_DIR=/home/antigravity/minkgw/target-p2c cargo test -p minkgw-dataplane-core --lib dp_model::startup -- --test-threads=1 --nocapture
 ```
 
-Result: `13 passed; 0 failed; 2 ignored` (`143.27s`)
+Result: `13 passed; 0 failed; 2 ignored` (`124.97s`)
 
 | Scenario | States | Edges | Runtime | Verdict |
 |---|---:|---:|---:|---|
-| `cold start` | 1057 | 3802 | 2.71s | PASS |
-| `rollback` | 1274 | 4414 | 3.81s | PASS |
-| `skipped and failed configs` | 3047 | 9965 | 11.54s | PASS |
-| `lost controller` | 2500 | 11912 | 12.74s | PASS |
-| `acknowledged listener` | 6732 | 23335 | 22.66s | PASS |
-| `policy outcomes` | 2559 | 8961 | 10.11s | PASS |
+| `cold start` | 1057 | 3802 | 2.56s | PASS |
+| `rollback` | 1274 | 4414 | 3.52s | PASS |
+| `skipped and failed configs` | 3047 | 9965 | 8.38s | PASS |
+| `lost controller` | 2500 | 11912 | 8.59s | PASS |
+| `acknowledged listener` | 6732 | 23335 | 18.64s | PASS |
+| `policy outcomes` | 2559 | 8961 | 8.56s | PASS |
 
 `equal_startup_keys_have_equal_futures`:
 - `cold start unmerged to depth 6: 192 keys, 697 revisits`
@@ -72,11 +76,25 @@ Result: `13 passed; 0 failed; 2 ignored` (`143.27s`)
 
 ## Integration Tests Added (`crates/minkgw-dataplane/src/rama/tls_compliance_tests.rs`)
 
-All tests use `ProxyMetrics::isolated()` for parallel/process isolation:
+All 6 tests use `ProxyMetrics::isolated()` for parallel/process isolation:
 1. `live_audit_to_enforce_flip_tracks_stale_policy_and_zero_allowed_semantics`
 2. `websocket_upgrade_over_https_holds_frontend_stale_policy_guard_until_closed`
 3. `audit_only_mode_covers_mtls_upstream_tlsroute_mirror_ext_authz_and_noncompliant_certs`
 4. `applied_policy_info_label_swap_and_bootstrap_exclusion`
+5. `tls12_only_client_audited_post_handshake_without_false_negatives_or_positives`
+6. `min_tls12_with_tls13_only_cipher_suites_flags_tls_version_for_tls12_client`
+
+## Rebased Verification Counts (on `origin/main` `77a2445`)
+
+- `cargo fmt --all -- --check`: PASS
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings)
+- `cargo test -p minkgw-types -q`: `15 passed; 0 failed` (`1.42s`)
+- `cargo test -p minkgw-dataplane-core -- --test-threads=1 -q`: `647 passed; 0 failed; 11 ignored` (`169.11s`), `conformance_v1_7_rule_order.rs`: `1 passed; 0 failed` (`0.00s`)
+- `cargo test -p minkgw-dataplane-core --lib dp_model::startup -- --test-threads=1 --nocapture`: `13 passed; 0 failed; 2 ignored` (`124.97s`)
+- `cargo test -p minkgw-dataplane --bins -- --test-threads=1 -q`: `187 passed; 0 failed; 16 ignored` (`186` full run + `6/6` `tls_compliance_tests`)
+- `cargo test -p minkgw-controller -q`: `976 passed; 0 failed; 33 ignored` (`297.41s`)
+- `python3 .github/scripts/test_docs_and_release_drift.py`: `7/7 OK`
+- `python3 .github/scripts/test_helm_chart.py`: `25/25 OK (skipped=173)`
 
 ## Performance Gate (vs `9db811d`, callgrind 3-run median)
 

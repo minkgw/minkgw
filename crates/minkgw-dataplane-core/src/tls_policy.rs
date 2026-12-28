@@ -91,10 +91,10 @@ impl CertKeyInfo {
     /// for key-aware `ClientHello` signature-scheme auditing.
     pub fn leaf_signature_algorithm(&self) -> Option<rustls::SignatureAlgorithm> {
         match &self.leaf {
-            CertKeyAlgorithm::Rsa { .. } => Some(rustls::SignatureAlgorithm::RSA),
-            CertKeyAlgorithm::EcdsaP256
-            | CertKeyAlgorithm::EcdsaP384
-            | CertKeyAlgorithm::EcdsaP521 => Some(rustls::SignatureAlgorithm::ECDSA),
+            CertKeyAlgorithm::Rsa(_) => Some(rustls::SignatureAlgorithm::RSA),
+            CertKeyAlgorithm::P256 | CertKeyAlgorithm::P384 | CertKeyAlgorithm::P521 => {
+                Some(rustls::SignatureAlgorithm::ECDSA)
+            }
             CertKeyAlgorithm::Ed25519 => Some(rustls::SignatureAlgorithm::ED25519),
             CertKeyAlgorithm::Other(_) => None,
         }
@@ -1377,8 +1377,8 @@ fn verify_path_policy(
         violation: None,
     })?;
 
-    let last_rejection: RefCell<Option<(FailureReason, String, Option<Box<ComplianceEvent>>)>> =
-        RefCell::new(None);
+    type PathRejection = (FailureReason, String, Option<Box<ComplianceEvent>>);
+    let last_rejection: RefCell<Option<PathRejection>> = RefCell::new(None);
     let check_path = |path: &webpki::VerifiedPath<'_>| -> Result<(), webpki::Error> {
         let reject = |kind: FailureReason, msg: String, violation: Option<Box<ComplianceEvent>>| {
             *last_rejection.borrow_mut() = Some((kind, msg, violation));
@@ -1737,7 +1737,7 @@ impl PolicyClientCertVerifier {
             audit_rule_set: Some(audit),
             recorder: Some(recorder),
             compliant_anchors: Vec::new(),
-            unfiltered_anchors: Some(raw_roots.roots.clone()),
+            unfiltered_anchors: raw_roots.roots.clone(),
             root_hint_subjects,
             allow_insecure_fallback,
         }

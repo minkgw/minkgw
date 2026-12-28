@@ -3408,8 +3408,11 @@ mod tests {
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
             enforce: None,
+            audit: None,
             policy_key: 0,
             client_cert_blocked: false,
+            backend_service: None,
+            backend_port: None,
         });
         let resp_ok = upstream
             .send(
@@ -3548,8 +3551,11 @@ mod tests {
             mode: UpstreamTlsMode::Unverified,
             client_identity: None,
             enforce: block_p256.enforce_backend.clone(),
+            audit: None,
             policy_key: block_p256.backend_enforce_key(),
             client_cert_blocked: false,
+            backend_service: None,
+            backend_port: None,
         });
         let chain_err = upstream
             .send(

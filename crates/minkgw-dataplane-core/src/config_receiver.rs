@@ -1648,22 +1648,43 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                     entry.terminate_config_key = prev.terminate_config_key.clone();
                 } else {
                     match load_certified_key_from_pem(&tls_route.cert_pem, &tls_route.key_pem) {
-                        Ok(ck) => match crate::tls_policy::CertKeyInfo::from_chain_der(&ck.cert) {
-                            Ok(info) => {
-                                let blocked_reason =
-                                    enforce.and_then(|rs| info.first_blocked_by(rs));
-                                if let Some(reason) = blocked_reason {
+                        Ok(ck) => {
+                            let classified = match enforce {
+                                Some(rs) => {
+                                    match crate::tls_policy::CertKeyInfo::from_chain_der(&ck.cert) {
+                                        Ok(info) => {
+                                            if let Some(reason) = info.first_blocked_by(rs) {
+                                                Err((
+                                                    Some(info),
+                                                    format!(
+                                                        "blocked by TLS crypto policy: {reason}"
+                                                    ),
+                                                ))
+                                            } else {
+                                                Ok(Some(info))
+                                            }
+                                        }
+                                        Err(e) => Err((None, e)),
+                                    }
+                                }
+                                None => Ok(audit.and_then(|_| {
+                                    crate::tls_policy::CertKeyInfo::from_chain_der(&ck.cert).ok()
+                                })),
+                            };
+                            match classified {
+                                Err((info, reason)) => {
                                     warn!(
-                                        "listener '{}' on port {listener_port}: denying TLS connections (access_denied): blocked by TLS crypto policy: {reason}",
+                                        "listener '{}' on port {listener_port}: denying TLS connections (access_denied): {reason}",
                                         tls_route.listener_name
                                     );
                                     entry.cert_blocked = true;
                                     entry.cert = None;
-                                    entry.cert_info = Some(info);
+                                    entry.cert_info = info;
                                     entry.terminate_config_key = None;
                                     entry.terminate_server_config =
                                         build_deny_all_server_config(enforce).ok();
-                                } else {
+                                }
+                                Ok(info) => {
                                     let raw_ck = Arc::new(ck);
                                     match build_tls_terminate_server_config_with_audit(
                                         Arc::clone(&raw_ck),
@@ -1673,7 +1694,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                                     ) {
                                         Ok(server_cfg) => {
                                             entry.cert = Some(raw_ck);
-                                            entry.cert_info = Some(info);
+                                            entry.cert_info = info;
                                             entry.terminate_server_config = Some(server_cfg);
                                             entry.terminate_config_key =
                                                 Some(Arc::new(candidate_key));
@@ -1687,19 +1708,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                                     }
                                 }
                             }
-                            Err(e) => {
-                                warn!(
-                                    "listener '{}' on port {listener_port}: denying TLS connections (access_denied): {e}",
-                                    tls_route.listener_name
-                                );
-                                entry.cert_blocked = true;
-                                entry.cert = None;
-                                entry.cert_info = None;
-                                entry.terminate_config_key = None;
-                                entry.terminate_server_config =
-                                    build_deny_all_server_config(enforce).ok();
-                            }
-                        },
+                        }
                         Err(e) => {
                             warn!(
                                 "listener '{}' on port {listener_port}: rejecting TLS connections, its certificate cannot be served: {e}",

@@ -1017,7 +1017,8 @@ fn record_terminate_frontend_audit(
     }
 
     if !emitted_tls_version
-        && protocol_version.is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
+        && protocol_version
+            .is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
     {
         let ver_label = tls_ver_label.unwrap_or("TLSv1.2");
         let mut ev = crate::tls_compliance::ComplianceEvent::new(

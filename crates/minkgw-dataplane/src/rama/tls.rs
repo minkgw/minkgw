@@ -24,7 +24,6 @@ use minkgw_dataplane_core::router::{BackendTlsInfo, ClientIdentity};
 use minkgw_dataplane_core::tls::{PortHandshake, PortServerConfigs, limit_handshake};
 
 use std::net::IpAddr;
-use std::sync::OnceLock;
 
 use minkgw_dataplane_core::tls::SniLookupResult;
 use minkgw_dataplane_core::tls_compliance::{
@@ -128,7 +127,8 @@ fn record_frontend_audit_on_accept(
     }
 
     if !emitted_tls_version
-        && protocol_version.is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
+        && protocol_version
+            .is_some_and(|v| !audit.protocol_versions.iter().any(|pv| pv.version == v))
     {
         let ver_label = tls_ver_label.unwrap_or("TLSv1.2");
         let mut ev = ComplianceEvent::new(

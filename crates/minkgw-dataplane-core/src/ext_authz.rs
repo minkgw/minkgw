@@ -2948,7 +2948,7 @@ mod tests {
         client.evict_superseded_policy_at(key_b, snap_b.policy_generation);
         let cache_b = (
             "127.0.0.1:50051".parse().unwrap(),
-            tls_fingerprint(Some(&btls), None, Some("enf-b"), false),
+            tls_fingerprint(Some(&btls), None, Some("enf-b"), None, false),
         );
         client.channels.insert(
             cache_b,
@@ -3025,20 +3025,26 @@ mod tests {
         race_client.evict_superseded_policy_at(key_a, 1);
         let cache_a = (
             tls_addr,
-            tls_fingerprint(Some(&btls), None, Some("enf-a"), false),
+            tls_fingerprint(Some(&btls), None, Some("enf-a"), None, false),
         );
         let dial_client = Arc::clone(&race_client);
         let dial_btls = Arc::clone(&btls);
         let dial_pol_a = Arc::clone(&pol_a);
+        let (dial_metrics, _dial_reg) = ProxyMetrics::isolated();
+        let dial_recorder = Arc::clone(&dial_metrics.tls_compliance);
         let dial_task = tokio::spawn(async move {
             dial_client
                 .get_or_connect_channel(
                     tls_addr,
                     cache_a,
                     key_a,
+                    "auth",
+                    tls_addr.port(),
                     Some(&dial_btls),
                     None,
                     dial_pol_a.enforce_backend.as_ref(),
+                    None,
+                    dial_recorder,
                 )
                 .await
         });
@@ -3113,8 +3119,20 @@ mod tests {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             l.local_addr().unwrap()
         };
+        let (test_metrics, _reg) = ProxyMetrics::isolated();
         let _ = client
-            .get_or_connect_channel(closed_addr, (closed_addr, key_a), key_a, None, None, None)
+            .get_or_connect_channel(
+                closed_addr,
+                (closed_addr, key_a),
+                key_a,
+                "auth",
+                closed_addr.port(),
+                None,
+                None,
+                None,
+                None,
+                Arc::clone(&test_metrics.tls_compliance),
+            )
             .await;
 
         assert!(

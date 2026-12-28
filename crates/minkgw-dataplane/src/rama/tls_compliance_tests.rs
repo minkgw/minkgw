@@ -1150,3 +1150,196 @@ fn applied_policy_info_label_swap_and_bootstrap_exclusion() {
         vec![("default".into(), "none".into(), 1)]
     );
 }
+
+fn tls12_only_client_config(ca_pem: &str) -> Arc<ClientConfig> {
+    let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .with_root_certificates(root_store(ca_pem))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+#[tokio::test]
+async fn tls12_only_client_audited_post_handshake_without_false_negatives_or_positives() {
+    let (metrics_val, _registry) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let server_cert = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("tls12").await;
+    let port = 443u16;
+
+    // 1. Audit policy requiring TLS 1.3 must flag a TLS 1.2-only client post-handshake.
+    let tls13_audit = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: None,
+        audit: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            ..Default::default()
+        }),
+        enforce_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        audit_policy_digest: "aud-tls13-00000001".into(),
+    };
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &server_cert,
+            backend,
+            Some(tls13_audit),
+            None,
+            None,
+            None,
+        ),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+    let connector = TlsConnector::from(tls12_only_client_config(&server_cert.ca_pem));
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+
+    let mut s = connector
+        .connect(name.clone(), TcpStream::connect(front).await.unwrap())
+        .await
+        .expect("TLS 1.2-only client must succeed in audit-only mode");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut tmp = Vec::new();
+    let _ = s.read_to_end(&mut tmp).await;
+    assert_eq!(
+        metrics
+            .tls_policy_violations_total
+            .with_label_values(&["frontend", "audited", "tls_version", "TLSv1.2"])
+            .get(),
+        1,
+        "TLS 1.2-only client must be flagged post-handshake under TLS 1.3 audit policy"
+    );
+
+    // 2. Audit policy permitting TLS 1.2 (with ECDSA P-384 cert) must emit ZERO violations
+    //    for the same TLS 1.2-only client (no false positives).
+    let tls12_ok_audit = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: None,
+        audit: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            ..Default::default()
+        }),
+        enforce_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        audit_policy_digest: "aud-tls12-ok-00001".into(),
+    };
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &server_cert,
+            backend,
+            Some(tls12_ok_audit),
+            None,
+            None,
+            None,
+        ),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+
+    let mut s2 = connector
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    s2.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    tmp.clear();
+    let _ = s2.read_to_end(&mut tmp).await;
+    assert_eq!(
+        metrics
+            .tls_policy_violations_total
+            .with_label_values(&["frontend", "audited", "tls_version", "TLSv1.2"])
+            .get(),
+        1,
+        "TLS 1.2-only client must NOT trigger tls_version when TLS 1.2 is permitted"
+    );
+    assert_eq!(
+        metrics
+            .tls_policy_violations_total
+            .with_label_values(&["frontend", "audited", "server_cert_key", "p384"])
+            .get(),
+        0
+    );
+    assert_eq!(
+        metrics
+            .tls_policy_violations_total
+            .with_label_values(&["frontend", "audited", "signature_scheme", "other"])
+            .get(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn min_tls12_with_tls13_only_cipher_suites_flags_tls_version_for_tls12_client() {
+    let (metrics_val, _registry) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let server_cert = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("tls13-suites-only").await;
+    let port = 443u16;
+
+    // `min_tls_version: TLS1_2` paired with a TLS 1.3-only cipher suite list
+    // excludes TLS 1.2 from `CompiledRuleSet::protocol_versions`, so a TLS 1.2
+    // client must still be flagged as `reason="tls_version"`.
+    let policy = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: None,
+        audit: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+            ..Default::default()
+        }),
+        enforce_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        audit_policy_digest: "aud-13suites-00001".into(),
+    };
+    apply_config_with_recorder(
+        https_config(port, &server_cert, backend, Some(policy), None, None, None),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+    let connector = TlsConnector::from(tls12_only_client_config(&server_cert.ca_pem));
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+
+    let mut s = connector
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await
+        .expect("TLS 1.2 client must succeed in audit-only mode");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut tmp = Vec::new();
+    let _ = s.read_to_end(&mut tmp).await;
+
+    assert_eq!(
+        metrics
+            .tls_policy_violations_total
+            .with_label_values(&["frontend", "audited", "tls_version", "TLSv1.2"])
+            .get(),
+        1,
+        "min_tls_version=TLS1_2 with TLS 1.3-only cipher_suites must flag TLSv1.2 client"
+    );
+}
