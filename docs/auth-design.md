@@ -190,7 +190,7 @@ Build both client and server stubs in `minkgw-types` (server stub is used by in-
 
 ### 5.3 Controller -> Dataplane Config Proto (`proto/minkgw/v1/config.proto`)
 
-Add `ExternalAuthConfig` and carry the **Service namespace** (`service_namespace`) on both `ExternalAuthConfig` and `BackendGroup` so identically named Services in different namespaces never collide during scoping or dataplane lookup (reusing the controller's `ServiceKey` `(namespace, name, port)` semantics end-to-end). Also add `invalid` on `BackendTlsConfig` (shared with [`docs/conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) Task 3) so an invalid `BackendTLSPolicy` never downgrades to plaintext:
+Add `ExternalAuthConfig` and carry the **Service namespace** (`service_namespace`) on both `ExternalAuthConfig` and `BackendGroup` so identically named Services in different namespaces never collide during scoping or dataplane lookup (reusing the controller's `ServiceKey` `(namespace, name, port)` semantics end-to-end). Also add `invalid` on `BackendTlsConfig` so an invalid `BackendTLSPolicy` never downgrades to plaintext:
 
 ```protobuf
 message ExternalAuthConfig {
@@ -258,8 +258,8 @@ Because `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace
 
 To enforce hard boundaries even when the v1.7.0 conformance milestone and the auth milestone ship independently:
 - **Distinct schema major versions per milestone:**
-  - **`"2.0.0"` (v1.7.0 Conformance milestone, [`conformance-1.7-task-plan.md`](./conformance-1.7-task-plan.md) Task 3):** adds `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, and `BackendTlsConfig.invalid`. `1.x` dataplanes reject `"2.0.0"` snapshots; a `2.0.0` controller rejects `1.x` dataplanes (`Code::FailedPrecondition`).
-  - **`"3.0.0"` (Auth milestone, [`auth-task-plan.md`](./auth-task-plan.md)):** adds `ExternalAuthConfig` on `Listener` and `RouteConfig`. Both `1.x` and TLS-only `2.0.0` dataplanes reject `"3.0.0"` snapshots in `config_receiver::is_schema_compatible`; a `3.0.0` controller rejects any dataplane with major version `< 3` (`Code::FailedPrecondition`).
+  - **`"2.0.0"` (v1.7.0 Conformance milestone):** adds `BackendGroup.service_namespace`, `TlsPassthroughRoute.backend_namespace`, and `BackendTlsConfig.invalid`. `1.x` dataplanes reject `"2.0.0"` snapshots; a `2.0.0` controller rejects `1.x` dataplanes (`Code::FailedPrecondition`).
+  - **`"3.0.0"` (Auth milestone):** adds `ExternalAuthConfig` on `Listener` and `RouteConfig`. Both `1.x` and TLS-only `2.0.0` dataplanes reject `"3.0.0"` snapshots in `config_receiver::is_schema_compatible`; a `3.0.0` controller rejects any dataplane with major version `< 3` (`Code::FailedPrecondition`).
   - *(If both milestones are shipped together in a single release before any `2.0.0` dataplane is released, a single jump to `"2.0.0"` suffices; allocating `"2.0.0"` and `"3.0.0"` keeps independent releases safe by construction.)*
 - **Controller-side stream gate (`crates/minkgw-controller/src/grpc_server.rs`):** `StreamConfig` inspects `ConfigRequest.schema_version` and rejects any dataplane presenting a major version below the controller's `SCHEMA_VERSION` with `tonic::Code::FailedPrecondition`, preventing older pods from receiving configs they cannot enforce or ACKing `ReportApplied`.
 - **Concrete rollout verification (do *not* rely on `Gateway` `Programmed=True`):**
