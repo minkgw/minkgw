@@ -25,6 +25,53 @@ Only the latest release receives security updates. We do not backport fixes to o
 | Latest  | Yes       |
 | < Latest | No       |
 
+## Verifying a Release
+
+Releases after `0.8.2` are signed. The release workflow signs the two images and the Helm chart with [cosign](https://github.com/sigstore/cosign), without a long-lived key: the certificate names the workflow and the release tag. Verify an image with cosign 3:
+
+```bash
+VERSION=X.Y.Z
+cosign verify "ghcr.io/minkgw/controller:$VERSION" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/minkgw/minkgw/.github/workflows/release.yml@refs/tags/v$VERSION"
+```
+
+The same command verifies `ghcr.io/minkgw/dataplane` and the chart, `ghcr.io/minkgw/charts/minkgw`. Flux 2.8 or later checks the chart's signature by itself if its `OCIRepository` has the snippet below. Older versions cannot read cosign 3 signatures and would reject the chart.
+
+```yaml
+spec:
+  verify:
+    provider: cosign
+    matchOIDCIdentity:
+      - issuer: ^https://token\.actions\.githubusercontent\.com$
+        subject: ^https://github\.com/minkgw/minkgw/\.github/workflows/release\.yml@refs/tags/v.*$
+```
+
+Images and chart also have a build provenance attestation, which says from which commit and by which workflow run they were built:
+
+```bash
+gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/minkgw \
+  --signer-workflow minkgw/minkgw/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION"
+```
+
+**SBOM.** There is one SPDX document per image and architecture, which lists the crates that are compiled into the binary. The image itself has a single static binary, so scanning the image finds no crates. Take the SBOM from its signed attestation, which belongs to the digest of that architecture's image, and scan that:
+
+```bash
+ARCH=amd64 # or arm64
+IMAGE=ghcr.io/minkgw/controller
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --raw |
+  jq -r --arg arch "$ARCH" '.manifests[] | select(.platform.architecture == $arch).digest')
+gh attestation verify "oci://$IMAGE@$DIGEST" --repo minkgw/minkgw \
+  --signer-workflow minkgw/minkgw/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION" \
+  --predicate-type https://spdx.dev/Document/v2.3 \
+  --format json --jq '.[0].verificationResult.statement.predicate' > sbom.spdx.json
+trivy sbom sbom.spdx.json # or: grype sbom:sbom.spdx.json
+```
+
+The same documents are attached to the GitHub release for convenience. Those files are not signed and can be replaced, so do not rely on them alone.
+
+**Licenses.** The images contain the licenses of minkgw, all crates, Rust's standard library and musl in `/licenses`. The SBOM lists only the crates.
+
 ## Security Model
 
 minkgw has three trust domains with different threat exposure:

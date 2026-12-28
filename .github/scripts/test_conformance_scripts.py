@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py, check-gateway-crds.py)."""
+"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, delete-ci-versions.py, generate-sbom.py, extract-report.py, check-gateway-crds.py)."""
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -212,6 +213,131 @@ class ResolveTargetTests(unittest.TestCase):
             bad_env = {**env_50, "CHART_VERSION_INPUT": "v"}
             bad = subprocess.run(["python3", script], env=bad_env, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
+
+
+class DeleteCiVersionsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = _load_module("delete_ci_versions", os.path.join(SCRIPTS_DIR, "delete-ci-versions.py"))
+
+    @staticmethod
+    def _version(ident: int, tags: list[str], age_days: float) -> dict:
+        updated = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=age_days)
+        return {
+            "id": ident,
+            "updated_at": updated.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "metadata": {"container": {"tags": tags}},
+        }
+
+    def _run(
+        self,
+        versions: list[dict],
+        delete: str,
+        fail_ids: tuple[int, ...] = (),
+        changed: dict[int, dict | None] | None = None,
+    ) -> tuple[int, list[str]]:
+        """Run the script. `changed` has the versions that differ when read again; None is a deleted one."""
+        deleted: list[str] = []
+        current = {v["id"]: v for v in versions} | (changed or {})
+
+        def api(*args: str) -> str:
+            if args[0] == "--method":
+                self.assertEqual(args[1], "DELETE")
+                if int(args[2].rsplit("/", 1)[1]) in fail_ids:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")
+                deleted.append(args[2])
+                return ""
+            if "?" not in args[0]:
+                version = current[int(args[0].rsplit("/", 1)[1])]
+                if version is None:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="gh: Not Found (HTTP 404)")
+                return json.dumps(version)
+            page = int(args[0].rsplit("page=", 1)[1])
+            return json.dumps(versions[(page - 1) * 100 : page * 100])
+
+        env = {"RETENTION_DAYS": "7", "DELETE": delete}
+        with (
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = self.module.main(["charts/minkgw"], api)
+        return code, [path.rsplit("/", 1)[1] for path in deleted]
+
+    def test_deletes_only_old_versions_with_nothing_but_ci_tags(self) -> None:
+        versions = [
+            self._version(1, ["ci-6f40f145be63"], 8),
+            self._version(2, ["0.0.0-ci-6f40f145be63"], 8),
+            self._version(3, ["ci-6f40f145be63"], 6),
+            self._version(4, ["0.8.2", "latest"], 400),
+            self._version(5, ["ci-6f40f145be63", "0.8.2"], 400),
+            self._version(6, [], 400),
+            self._version(7, ["sha256-" + "0" * 64], 400),
+            self._version(8, ["1.0.0-ci-6f40f145be63"], 400),
+            self._version(9, ["ci-6f40f145be63-fix"], 400),
+        ]
+        self.assertEqual(self._run(versions, "true"), (0, ["1", "2"]))
+
+    def test_reads_each_version_again_before_deleting_it(self) -> None:
+        versions = [self._version(n, [f"ci-{n:012x}"], 8) for n in range(4)]
+        changed = {
+            0: self._version(0, [f"ci-{0:012x}", "0.9.0"], 0),
+            1: self._version(1, [], 8),
+            2: None,
+        }
+        self.assertEqual(self._run(versions, "true", changed=changed), (0, ["3"]))
+
+    def test_deletes_nothing_unless_told_to(self) -> None:
+        for delete in ("false", ""):
+            self.assertEqual(self._run([self._version(1, ["ci-6f40f145be63"], 8)], delete), (0, []))
+
+    def test_reads_every_page_and_continues_after_a_failed_delete(self) -> None:
+        versions = [self._version(n, [f"ci-{n:012x}"], 8) for n in range(250)]
+        code, deleted = self._run(versions, "true", fail_ids=(3,))
+        self.assertEqual(code, 1)
+        self.assertEqual(deleted, [str(n) for n in range(250) if n != 3])
+
+
+class GenerateSbomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = _load_module("generate_sbom", os.path.join(SCRIPTS_DIR, "generate-sbom.py"))
+
+    def test_lists_each_crate_once_with_its_source(self) -> None:
+        crates = self.module.parse_tree(
+            "app v0.8.2 (/src/crates/app)\tApache-2.0\n"
+            "b v1.0.0+x\tMIT/Apache-2.0\n"
+            "a v2.0.0\tMIT\n"
+            "a v2.0.0\tMIT\n"
+            "g v0.1.0 (https://github.com/x/g?rev=1#1)\t\n"
+        )
+        registry = {"source": self.module.CRATES_IO, "checksum": "c0"}
+        lock = {
+            "package": [
+                {"name": "app", "version": "0.8.2"},
+                {"name": "a", "version": "2.0.0", **registry},
+                {"name": "a", "version": "1.0.0", **registry},
+                {"name": "b", "version": "1.0.0+x", **registry},
+                {"name": "g", "version": "0.1.0", "source": "git+https://github.com/x/g?rev=1#1"},
+            ]
+        }
+        document = self.module.spdx("app", "t", crates, lock, "2026-01-01T00:00:00Z", "abc")
+        found = {p["name"]: p for p in document["packages"]}
+        self.assertEqual([p["name"] for p in document["packages"]], ["a", "app", "b", "g"])
+        self.assertEqual(found["b"]["licenseDeclared"], "MIT OR Apache-2.0")
+        self.assertEqual(found["b"]["externalRefs"][0]["referenceLocator"], "pkg:cargo/b@1.0.0%2Bx")
+        self.assertEqual(found["a"]["checksums"][0]["checksumValue"], "c0")
+        self.assertEqual(found["g"]["licenseDeclared"], "NOASSERTION")
+        self.assertEqual(found["g"]["downloadLocation"], "git+https://github.com/x/g?rev=1#1")
+        self.assertNotIn("externalRefs", found["app"])
+        described = [r["relatedSpdxElement"] for r in document["relationships"] if r["relationshipType"] == "DESCRIBES"]
+        self.assertEqual(described, [found["app"]["SPDXID"]])
+
+    def test_rejects_output_it_does_not_understand(self) -> None:
+        with self.assertRaises(ValueError):
+            self.module.parse_tree("a 1.0.0\tMIT\n")
+        with self.assertRaises(ValueError):
+            self.module.spdx("app", "t", [], {"package": []}, "", "")
 
 
 class HelmPushOciTests(unittest.TestCase):

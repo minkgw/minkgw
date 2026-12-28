@@ -1,0 +1,44 @@
+# Deletes old CI builds from the public GHCR packages. conformance.yml publishes
+# `ci-<sha>` images and `0.0.0-ci-<sha>` charts next to the releases, and
+# without this they outnumber the releases in the package's version list.
+#
+# Only versions with nothing but CI tags are deleted, and only after
+# RETENTION_DAYS, so that failed jobs can be run again. A manual run only lists
+# what it would delete, unless `delete` is set.
+name: ci-image-cleanup
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: "Delete the versions instead of only listing them"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-image-cleanup
+
+jobs:
+  cleanup:
+    name: delete old CI builds
+    if: github.repository == 'minkgw/minkgw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Delete CI versions of the images and the chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETENTION_DAYS: "7"
+          DELETE: ${{ github.event_name == 'schedule' || inputs.delete }}
+        run: python3 -W error .github/scripts/delete-ci-versions.py controller dataplane charts/minkgw

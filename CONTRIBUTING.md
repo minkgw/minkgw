@@ -59,6 +59,10 @@ cargo deny --locked check advisories
 
 `cargo audit` reads the whole lockfile, so it also reports crates that only other targets or `cfg(loom)` builds compile. `cargo deny` leaves those out.
 
+CI also fails when a dependency has a license that `about.toml` does not list. The images contain the license texts of all crates. With [cargo-about](https://github.com/EmbarkStudios/cargo-about) installed, `.github/scripts/third-party-licenses.sh THIRD-PARTY-LICENSES.txt` runs the same check.
+
+Workflows pin every action to a commit, with its version in a comment. Dependabot opens the pull requests that update them.
+
 CI also fails when a hot path executes over 5% more instructions than on the parent commit. On Linux with valgrind installed, `make perf-gate` runs the same comparison against the merge base with `origin/main`. `scripts/ci/perf-gate.toml` describes how to accept an intended regression.
 
 ### Building Container Images

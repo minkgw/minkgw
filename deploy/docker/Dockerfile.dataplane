@@ -17,7 +17,21 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build --release -p minkgw-dataplane \
     && mkdir -p /out && cp /src/target/release/minkgw-dataplane /out/minkgw-dataplane
 
+# The binary contains Rust's standard library.
+RUN cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /out/rust-library-COPYRIGHT.html
+
 FROM scratch
+
+LABEL org.opencontainers.image.title="minkgw dataplane" \
+      org.opencontainers.image.description="minkgw dataplane: Kubernetes Gateway API implementation in Rust" \
+      org.opencontainers.image.url="https://github.com/minkgw/minkgw" \
+      org.opencontainers.image.source="https://github.com/minkgw/minkgw" \
+      org.opencontainers.image.documentation="https://github.com/minkgw/minkgw/tree/main/docs" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# The release workflow writes THIRD-PARTY-LICENSES.txt; other builds may not have it.
+COPY LICENSE THIRD-PARTY-LICENSES.txt* deploy/docker/licenses/ /licenses/
+COPY --from=builder /out/rust-library-COPYRIGHT.html /licenses/
 
 COPY --from=builder /out/minkgw-dataplane /dataplane
 COPY --from=builder --chown=1000:1000 /tmp /tmp
