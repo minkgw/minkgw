@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, extract-report.py, check-gateway-crds.py)."""
+"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, delete-ci-versions.py, extract-report.py, check-gateway-crds.py)."""
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -214,7 +215,89 @@ class ResolveTargetTests(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
 
 
+class DeleteCiVersionsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = _load_module("delete_ci_versions", os.path.join(SCRIPTS_DIR, "delete-ci-versions.py"))
+
+    @staticmethod
+    def _version(ident: int, tags: list[str], age_days: float) -> dict:
+        updated = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=age_days)
+        return {
+            "id": ident,
+            "updated_at": updated.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "metadata": {"container": {"tags": tags}},
+        }
+
+    def _run(self, versions: list[dict], delete: str, fail_ids: tuple[int, ...] = ()) -> tuple[int, list[str]]:
+        deleted: list[str] = []
+
+        def api(*args: str) -> str:
+            if args[0] == "--method":
+                self.assertEqual(args[1], "DELETE")
+                if int(args[2].rsplit("/", 1)[1]) in fail_ids:
+                    raise subprocess.CalledProcessError(1, "gh")
+                deleted.append(args[2])
+                return ""
+            page = int(args[0].rsplit("page=", 1)[1])
+            return json.dumps(versions[(page - 1) * 100 : page * 100])
+
+        env = {"RETENTION_DAYS": "7", "DELETE": delete}
+        with (
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = self.module.main(["charts/minkgw"], api)
+        return code, [path.rsplit("/", 1)[1] for path in deleted]
+
+    def test_deletes_only_old_versions_with_nothing_but_ci_tags(self) -> None:
+        versions = [
+            self._version(1, ["ci-6f40f145be63"], 8),
+            self._version(2, ["0.0.0-ci-6f40f145be63"], 8),
+            self._version(3, ["ci-6f40f145be63"], 6),
+            self._version(4, ["0.8.2", "latest"], 400),
+            self._version(5, ["ci-6f40f145be63", "0.8.2"], 400),
+            self._version(6, [], 400),
+            self._version(7, ["sha256-" + "0" * 64], 400),
+            self._version(8, ["1.0.0-ci-6f40f145be63"], 400),
+            self._version(9, ["ci-6f40f145be63-fix"], 400),
+        ]
+        self.assertEqual(self._run(versions, "true"), (0, ["1", "2"]))
+
+    def test_deletes_nothing_unless_told_to(self) -> None:
+        for delete in ("false", ""):
+            self.assertEqual(self._run([self._version(1, ["ci-6f40f145be63"], 8)], delete), (0, []))
+
+    def test_reads_every_page_and_continues_after_a_failed_delete(self) -> None:
+        versions = [self._version(n, [f"ci-{n:012x}"], 8) for n in range(250)]
+        code, deleted = self._run(versions, "true", fail_ids=(3,))
+        self.assertEqual(code, 1)
+        self.assertEqual(deleted, [str(n) for n in range(250) if n != 3])
+
+
 class HelmPushOciTests(unittest.TestCase):
+    def test_sets_the_digest_output(self) -> None:
+        digest = "sha256:" + "ab" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_helm = os.path.join(tmp, "helm")
+            output = os.path.join(tmp, "output")
+            for printed, code in ((f"Pushed: x\nDigest: {digest}", 0), ("Pushed: x", 1)):
+                with self.subTest(printed=printed):
+                    with open(stub_helm, "w", encoding="utf-8") as fh:
+                        fh.write(f"#!/usr/bin/env bash\necho '{printed}' >&2\n")
+                    os.chmod(stub_helm, stat.S_IRWXU)
+                    open(output, "w", encoding="utf-8").close()
+                    res = subprocess.run(
+                        ["bash", os.path.join(SCRIPTS_DIR, "helm-push-oci.sh"), "/tmp/fake.tgz", "oci://x"],
+                        env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_OUTPUT": output},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res.returncode, code, res.stderr)
+                    with open(output, encoding="utf-8") as fh:
+                        self.assertEqual(fh.read(), f"digest={digest}\n" if code == 0 else "")
+
     def test_retries_until_success_and_fails_after_exhaustion(self) -> None:
         push_script = os.path.join(SCRIPTS_DIR, "helm-push-oci.sh")
         with tempfile.TemporaryDirectory() as tmp:
@@ -230,6 +313,7 @@ class HelmPushOciTests(unittest.TestCase):
             os.chmod(stub_helm, stat.S_IRWXU)
 
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL_UNTIL": "3"}
+            env.pop("GITHUB_OUTPUT", None)
             ok = subprocess.run(
                 ["bash", push_script, "/tmp/fake.tgz", "oci://ghcr.io/minkgw/charts", "5", "0"],
                 env=env,
@@ -261,6 +345,7 @@ class HelmPushOciTests(unittest.TestCase):
                 fh.write(f"#!/usr/bin/env bash\ntouch {marker}\nexit 0\n")
             os.chmod(stub_helm, stat.S_IRWXU)
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
+            env.pop("GITHUB_OUTPUT", None)
 
             invalid_args = [
                 ("zero attempts", ["0", "0"]),

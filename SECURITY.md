@@ -25,6 +25,38 @@ Only the latest release receives security updates. We do not backport fixes to o
 | Latest  | Yes       |
 | < Latest | No       |
 
+## Verifying a Release
+
+Releases after `0.8.2` are signed. The release workflow signs the two images and the Helm chart with [cosign](https://github.com/sigstore/cosign), without a long-lived key: the certificate names the workflow and the release tag. Verify an image with cosign 3:
+
+```bash
+VERSION=X.Y.Z
+cosign verify "ghcr.io/minkgw/controller:$VERSION" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity "https://github.com/minkgw/minkgw/.github/workflows/release.yml@refs/tags/v$VERSION"
+```
+
+The same command verifies `ghcr.io/minkgw/dataplane` and the chart, `ghcr.io/minkgw/charts/minkgw`. Flux checks the chart's signature by itself if its `OCIRepository` has:
+
+```yaml
+spec:
+  verify:
+    provider: cosign
+    matchOIDCIdentity:
+      - issuer: ^https://token\.actions\.githubusercontent\.com$
+        subject: ^https://github\.com/minkgw/minkgw/\.github/workflows/release\.yml@refs/tags/v.*$
+```
+
+Images and chart also have a build provenance attestation, which says from which commit and by which workflow run they were built:
+
+```bash
+gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/minkgw
+```
+
+**SBOM.** Each GitHub release has an SPDX file per image and architecture. The binaries also contain their list of crates, so image scanners that read [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable) data, such as Trivy and Grype, find them in the image.
+
+**Licenses.** The images contain minkgw's license and those of all crates in `/licenses`.
+
 ## Security Model
 
 minkgw has three trust domains with different threat exposure:

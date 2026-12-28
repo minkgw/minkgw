@@ -3,6 +3,9 @@
 # GHCR eventual-consistency 404s when Helm immediately tags a newly pushed
 # manifest (helm/helm#31348).
 #
+# In a GitHub Actions step, sets the output `digest` to the digest of the pushed
+# chart.
+#
 # Usage: helm-push-oci.sh <chart-tgz> <oci-destination> [max-attempts] [delay-seconds]
 set -euo pipefail
 
@@ -25,8 +28,16 @@ if ! [[ "$delay_seconds" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+
 for attempt in $(seq 1 "$max_attempts"); do
-  if helm push "$chart_tgz" "$oci_dest"; then
+  if helm push "$chart_tgz" "$oci_dest" 2>&1 | tee "$log"; then
+    if [ -n "${GITHUB_OUTPUT:-}" ]; then
+      digest="$(sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' "$log")"
+      [ -n "$digest" ] || { echo "helm push printed no digest" >&2; exit 1; }
+      echo "digest=$digest" >> "$GITHUB_OUTPUT"
+    fi
     exit 0
   fi
   if [ "$attempt" -eq "$max_attempts" ]; then
