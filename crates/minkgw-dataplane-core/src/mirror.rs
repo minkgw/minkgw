@@ -182,6 +182,7 @@ struct MirrorTlsTelemetry {
     sni: String,
     enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     client_identity_info: Option<crate::tls_policy::CertKeyInfo>,
     client_identity_leaf_der: Option<Vec<u8>>,
 }
@@ -352,6 +353,7 @@ fn resolve(
         sni: info.hostname.to_string(),
         enforce: enforce.cloned(),
         audit: audit.cloned(),
+        enforce_epoch: snap.backend_enforce_epoch.clone(),
         client_identity_info: snap
             .backend_client_cert
             .as_deref()
@@ -640,8 +642,13 @@ impl Mirror {
                             audit, &recorder, ver, kx, cs, &ctx,
                         );
                     }
-                    let guard =
-                        recorder.track_connection(crate::tls_compliance::TlsDirection::Backend);
+                    let guard = tel
+                        .as_ref()
+                        .and_then(|t| t.enforce_epoch.as_ref())
+                        .map(crate::tls_compliance::StalePolicyEpoch::acquire)
+                        .unwrap_or_else(|| {
+                            recorder.track_connection(crate::tls_compliance::TlsDirection::Backend)
+                        });
                     Ok(crate::tls_compliance::TrackedTlsStream::new(
                         stream,
                         Some(guard),

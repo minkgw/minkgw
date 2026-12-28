@@ -1343,3 +1343,682 @@ async fn min_tls12_with_tls13_only_cipher_suites_flags_tls_version_for_tls12_cli
         "min_tls_version=TLS1_2 with TLS 1.3-only cipher_suites must flag TLSv1.2 client"
     );
 }
+
+fn p256_only_sig_client_config(ca_pem: &str) -> Arc<ClientConfig> {
+    let provider = minkgw_dataplane_core::tls_policy::CompiledRuleSet::compile(&TlsCryptoRuleSet {
+        min_tls_version: "TLS1_2".to_string(),
+        signature_algorithms: vec!["ecdsa_secp256r1_sha256".to_string()],
+        ..Default::default()
+    })
+    .unwrap()
+    .provider;
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(root_store(ca_pem))
+        .with_no_client_auth();
+    cfg.resumption = rustls::client::Resumption::in_memory_sessions(16);
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
+fn p384_sig_only_audit_policy(digest: &str) -> GatewayTlsCryptoPolicy {
+    GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: None,
+        audit: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
+            ..Default::default()
+        }),
+        enforce_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        audit_policy_digest: digest.into(),
+    }
+}
+
+async fn flush_client_tls(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream) {
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        out.clear();
+        conn.write_tls(&mut out).unwrap();
+        if !out.is_empty() {
+            tcp.write_all(&out).await.unwrap();
+        }
+    }
+}
+
+async fn read_client_tls_once(conn: &mut rustls::ClientConnection, tcp: &mut TcpStream) {
+    let mut buf = [0u8; 8192];
+    let n = tcp.read(&mut buf).await.unwrap();
+    assert!(n > 0, "server closed connection mid-handshake");
+    let mut rd = &buf[..n];
+    while !rd.is_empty() {
+        let consumed = conn.read_tls(&mut rd).unwrap();
+        conn.process_new_packets().unwrap();
+        if consumed == 0 {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_policy_gauge_tracks_mid_handshake_policy_rotation_until_close() {
+    let (metrics_val, _registry) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let server_cert = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("mid-rotate").await;
+    let port = 443u16;
+
+    let pol_a = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: Some(block_p256_rule()),
+        audit: None,
+        enforce_policy_digest: "enf-a-0000000001".into(),
+        audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+    };
+    let pol_b = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_3".to_string(),
+            blocked_key_algorithms: vec!["P-256".to_string()],
+            ..Default::default()
+        }),
+        audit: None,
+        enforce_policy_digest: "enf-b-0000000002".into(),
+        audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+    };
+
+    apply_config_with_recorder(
+        https_config(port, &server_cert, backend, Some(pol_a), None, None, None),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+
+    // 1. HTTPS mid-handshake rotation: send ClientHello, read server flight so
+    //    PortConfig::get_config has selected policy A and server awaits client Finished.
+    let cli_cfg = client_config_with_groups(
+        &server_cert.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let mut cli_conn = rustls::ClientConnection::new(Arc::clone(&cli_cfg), name.clone()).unwrap();
+    let mut tcp = TcpStream::connect(front).await.unwrap();
+    flush_client_tls(&mut cli_conn, &mut tcp).await;
+    while !cli_conn.wants_write() {
+        read_client_tls_once(&mut cli_conn, &mut tcp).await;
+    }
+    assert!(cli_conn.wants_write());
+
+    // Rotate to Policy B BEFORE finishing the handshake.
+    apply_config_with_recorder(
+        https_config(port, &server_cert, backend, Some(pol_b), None, None, None),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+
+    // Finish handshake and keep connection open via HTTP/1.1 keep-alive.
+    flush_client_tls(&mut cli_conn, &mut tcp).await;
+    std::io::Write::write_all(
+        &mut cli_conn.writer(),
+        b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: keep-alive\r\n\r\n",
+    )
+    .unwrap();
+    flush_client_tls(&mut cli_conn, &mut tcp).await;
+    let mut resp_bytes = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        read_client_tls_once(&mut cli_conn, &mut tcp).await;
+        match std::io::Read::read(&mut cli_conn.reader(), &mut tmp) {
+            Ok(n) if n > 0 => resp_bytes.extend_from_slice(&tmp[..n]),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("unexpected reader error: {e}"),
+        }
+        if String::from_utf8_lossy(&resp_bytes).contains("mid-rotate") {
+            break;
+        }
+    }
+
+    let stale_fe = metrics
+        .tls_connections_stale_policy
+        .with_label_values(&["frontend"]);
+    assert_eq!(
+        stale_fe.get(),
+        1,
+        "HTTPS connection selected under policy A must count as stale after mid-handshake flip to B"
+    );
+    drop(cli_conn);
+    drop(tcp);
+    wait_for_gauge(&stale_fe, 0).await;
+
+    // 2. TLSRoute Terminate mid-handshake rotation: same guarantee via L4Config epoch.
+    let term_cert = issue_with_alg(
+        "term.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let term_cli_cfg = client_config_with_groups(
+        &term_cert.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let term_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let term_cfg = |digest: &str, min_ver: &str| CompiledConfig {
+        version: 1,
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+        listeners: vec![Listener {
+            name: "tls-term".to_string(),
+            port: u32::from(term_port),
+            protocol: "TLS".to_string(),
+            hostname: "term.example.com".to_string(),
+            ..Default::default()
+        }],
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            listener_name: "tls-term".to_string(),
+            listener_port: u32::from(term_port),
+            listener_hostname: "term.example.com".to_string(),
+            sni_hostnames: vec!["term.example.com".to_string()],
+            route_hostnames: vec!["term.example.com".to_string()],
+            backend_namespace: "default".to_string(),
+            backend_service: "app".to_string(),
+            backend_port: u32::from(backend.port()),
+            tls_mode: "Terminate".to_string(),
+            cert_pem: term_cert.cert_pem.clone(),
+            key_pem: term_cert.key_pem.clone(),
+            ..Default::default()
+        }],
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: u32::from(backend.port()),
+            endpoints: vec![BackendEndpoint {
+                address: backend.ip().to_string(),
+                port: u32::from(backend.port()),
+            }],
+            backend_tls: None,
+        }],
+        gateway_tls_crypto_policies: vec![GatewayTlsCryptoPolicy {
+            gateway_namespace: String::new(),
+            gateway_name: String::new(),
+            enforce: Some(TlsCryptoRuleSet {
+                min_tls_version: min_ver.to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            }),
+            audit: None,
+            enforce_policy_digest: digest.into(),
+            audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        }],
+        ..Default::default()
+    };
+    let (metrics_term_val, _reg2) = ProxyMetrics::isolated();
+    let metrics_term = Arc::new(metrics_term_val);
+    let term_state = make_proxy_state(&metrics_term);
+    apply_config_with_recorder(
+        term_cfg("enf-term-a-00001", "TLS1_2"),
+        &term_state,
+        Some(&metrics_term.tls_compliance),
+    )
+    .unwrap();
+    let (http_tx, _http_rx) = mpsc::channel(4);
+    let (https_tx, _https_rx) = mpsc::channel(4);
+    let drain = Drain::default();
+    let l4_task = tokio::spawn(run_l4_proxy_with_recorder(
+        term_state.l4_config.clone(),
+        term_state.lbs.clone(),
+        Handoffs {
+            http: http_tx,
+            https: https_tx,
+        },
+        drain.clone(),
+        Some(Arc::clone(&metrics_term.tls_compliance)),
+    ));
+    let term_addr: SocketAddr = (Ipv4Addr::LOCALHOST, term_port).into();
+    let mut term_tcp = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(s) = TcpStream::connect(term_addr).await {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let term_name = ServerName::try_from("term.example.com".to_string()).unwrap();
+    let mut term_cli = rustls::ClientConnection::new(term_cli_cfg, term_name).unwrap();
+    flush_client_tls(&mut term_cli, &mut term_tcp).await;
+    while !term_cli.wants_write() {
+        read_client_tls_once(&mut term_cli, &mut term_tcp).await;
+    }
+    assert!(term_cli.wants_write());
+
+    // Rotate TLSRoute Terminate policy to B before client Finished.
+    apply_config_with_recorder(
+        term_cfg("enf-term-b-00002", "TLS1_3"),
+        &term_state,
+        Some(&metrics_term.tls_compliance),
+    )
+    .unwrap();
+    flush_client_tls(&mut term_cli, &mut term_tcp).await;
+    std::io::Write::write_all(
+        &mut term_cli.writer(),
+        b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: keep-alive\r\n\r\n",
+    )
+    .unwrap();
+    flush_client_tls(&mut term_cli, &mut term_tcp).await;
+    resp_bytes.clear();
+    loop {
+        read_client_tls_once(&mut term_cli, &mut term_tcp).await;
+        match std::io::Read::read(&mut term_cli.reader(), &mut tmp) {
+            Ok(n) if n > 0 => resp_bytes.extend_from_slice(&tmp[..n]),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("unexpected term reader error: {e}"),
+        }
+        if String::from_utf8_lossy(&resp_bytes).contains("mid-rotate") {
+            break;
+        }
+    }
+    let stale_term = metrics_term
+        .tls_connections_stale_policy
+        .with_label_values(&["frontend"]);
+    assert_eq!(
+        stale_term.get(),
+        1,
+        "TLSRoute Terminate connection selected under policy A must count as stale after flip to B"
+    );
+    drop(term_cli);
+    drop(term_tcp);
+    wait_for_gauge(&stale_term, 0).await;
+    drain.start();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l4_task).await;
+}
+
+#[tokio::test]
+async fn signing_scheme_audit_counted_once_on_full_and_once_on_resumed_frontends() {
+    let p256_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P256_SHA256,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend = spawn_http_backend("sig-once").await;
+    let cli_cfg = p256_only_sig_client_config(&p256_srv.ca_pem);
+
+    // 1. HTTPS frontend
+    let (metrics_val, _reg) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let port = 443u16;
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &p256_srv,
+            backend,
+            Some(p384_sig_only_audit_policy("aud-sig-https-01")),
+            None,
+            None,
+            None,
+        ),
+        &state,
+        Some(&metrics.tls_compliance),
+    )
+    .unwrap();
+    let front = spawn_https_frontend(Arc::clone(&state), Arc::clone(&metrics), port).await;
+    let connector = TlsConnector::from(Arc::clone(&cli_cfg));
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+
+    // First (full) handshake: read full response so TLS 1.3 NewSessionTicket arrives.
+    let mut s1 = connector
+        .connect(name.clone(), TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s1.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    s1.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = s1.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("sig-once"));
+
+    let sig_counter = metrics.tls_policy_violations_total.with_label_values(&[
+        "frontend",
+        "audited",
+        "signature_scheme",
+        "ecdsa_secp256r1_sha256",
+    ]);
+    assert_eq!(
+        sig_counter.get(),
+        1,
+        "HTTPS full handshake must count signature_scheme audit violation exactly once"
+    );
+
+    // Second (resumed) handshake: signing callback does NOT run, offered-set fallback records 1.
+    let mut s2 = connector
+        .connect(name, TcpStream::connect(front).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        s2.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    s2.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = s2.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("sig-once"));
+    assert_eq!(
+        sig_counter.get(),
+        2,
+        "HTTPS resumed handshake must fall back to offered-set audit and increment by exactly 1"
+    );
+
+    // 2. TLSRoute Terminate frontend
+    let p256_term = issue_with_alg(
+        "term.example.com",
+        &PKCS_ECDSA_P256_SHA256,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let term_cli_cfg = p256_only_sig_client_config(&p256_term.ca_pem);
+    let (metrics_t_val, _reg2) = ProxyMetrics::isolated();
+    let metrics_t = Arc::new(metrics_t_val);
+    let term_state = make_proxy_state(&metrics_t);
+    let term_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let term_cfg = CompiledConfig {
+        version: 1,
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+        listeners: vec![Listener {
+            name: "tls-term".to_string(),
+            port: u32::from(term_port),
+            protocol: "TLS".to_string(),
+            hostname: "term.example.com".to_string(),
+            ..Default::default()
+        }],
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            listener_name: "tls-term".to_string(),
+            listener_port: u32::from(term_port),
+            listener_hostname: "term.example.com".to_string(),
+            sni_hostnames: vec!["term.example.com".to_string()],
+            route_hostnames: vec!["term.example.com".to_string()],
+            backend_namespace: "default".to_string(),
+            backend_service: "app".to_string(),
+            backend_port: u32::from(backend.port()),
+            tls_mode: "Terminate".to_string(),
+            cert_pem: p256_term.cert_pem.clone(),
+            key_pem: p256_term.key_pem.clone(),
+            ..Default::default()
+        }],
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: u32::from(backend.port()),
+            endpoints: vec![BackendEndpoint {
+                address: backend.ip().to_string(),
+                port: u32::from(backend.port()),
+            }],
+            backend_tls: None,
+        }],
+        gateway_tls_crypto_policies: vec![p384_sig_only_audit_policy("aud-sig-term-001")],
+        ..Default::default()
+    };
+    apply_config_with_recorder(term_cfg, &term_state, Some(&metrics_t.tls_compliance)).unwrap();
+    let (http_tx, _http_rx) = mpsc::channel(4);
+    let (https_tx, _https_rx) = mpsc::channel(4);
+    let drain = Drain::default();
+    let l4_task = tokio::spawn(run_l4_proxy_with_recorder(
+        term_state.l4_config.clone(),
+        term_state.lbs.clone(),
+        Handoffs {
+            http: http_tx,
+            https: https_tx,
+        },
+        drain.clone(),
+        Some(Arc::clone(&metrics_t.tls_compliance)),
+    ));
+    let term_addr: SocketAddr = (Ipv4Addr::LOCALHOST, term_port).into();
+    let term_connector = TlsConnector::from(term_cli_cfg);
+    let term_name = ServerName::try_from("term.example.com".to_string()).unwrap();
+
+    let mut t1 = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(tcp) = TcpStream::connect(term_addr).await {
+                return term_connector
+                    .connect(term_name.clone(), tcp)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        t1.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    t1.write_all(b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = t1.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("sig-once"));
+
+    let term_sig_counter = metrics_t.tls_policy_violations_total.with_label_values(&[
+        "frontend",
+        "audited",
+        "signature_scheme",
+        "ecdsa_secp256r1_sha256",
+    ]);
+    assert_eq!(
+        term_sig_counter.get(),
+        1,
+        "TLSRoute Terminate full handshake must count signature_scheme audit violation exactly once"
+    );
+
+    let mut t2 = term_connector
+        .connect(term_name, TcpStream::connect(term_addr).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        t2.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed)
+    );
+    t2.write_all(b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = t2.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("sig-once"));
+    assert_eq!(
+        term_sig_counter.get(),
+        2,
+        "TLSRoute Terminate resumed handshake must fall back to offered-set audit and increment by 1"
+    );
+    drain.start();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l4_task).await;
+}
+
+#[tokio::test]
+async fn tls_route_terminate_backend_audit_uses_resolved_upstream_ip() {
+    let (metrics_val, _reg) = ProxyMetrics::isolated();
+    let metrics = Arc::new(metrics_val);
+    let state = make_proxy_state(&metrics);
+    let front_cert = issue_with_alg(
+        "term.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend_cert = issue_with_alg(
+        "backend.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+
+    // Bind backend on 127.0.0.2 while client connects from 127.0.0.1.
+    let backend_ip = std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let client_ip = std::net::IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let backend_listener = TcpListener::bind(SocketAddr::new(backend_ip, 0))
+        .await
+        .unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend_acceptor = TlsAcceptor::from(server_config_from_issued(&backend_cert, Vec::new()));
+    tokio::spawn(async move {
+        if let Ok((tcp, _)) = backend_listener.accept().await
+            && let Ok(mut tls) = backend_acceptor.accept(tcp).await
+        {
+            let mut req = [0u8; 4096];
+            let _ = tls.read(&mut req).await;
+            let _ = tls
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npeer-ok",
+                )
+                .await;
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let term_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let kx_audit = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: None,
+        audit: Some(TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            kx_groups: vec!["secp384r1".to_string()],
+            ..Default::default()
+        }),
+        enforce_policy_digest: minkgw_types::DIGEST_NONE.into(),
+        audit_policy_digest: "aud-kx-peer-ip-001".into(),
+    };
+    let cfg = CompiledConfig {
+        version: 1,
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+        listeners: vec![Listener {
+            name: "tls-term".to_string(),
+            port: u32::from(term_port),
+            protocol: "TLS".to_string(),
+            hostname: "term.example.com".to_string(),
+            ..Default::default()
+        }],
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            listener_name: "tls-term".to_string(),
+            listener_port: u32::from(term_port),
+            listener_hostname: "term.example.com".to_string(),
+            sni_hostnames: vec!["term.example.com".to_string()],
+            route_hostnames: vec!["term.example.com".to_string()],
+            backend_namespace: "default".to_string(),
+            backend_service: "app".to_string(),
+            backend_port: u32::from(backend_addr.port()),
+            tls_mode: "Terminate".to_string(),
+            cert_pem: front_cert.cert_pem.clone(),
+            key_pem: front_cert.key_pem.clone(),
+            ..Default::default()
+        }],
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: u32::from(backend_addr.port()),
+            endpoints: vec![BackendEndpoint {
+                address: backend_addr.ip().to_string(),
+                port: u32::from(backend_addr.port()),
+            }],
+            backend_tls: Some(BackendTlsConfig {
+                ca_cert_pem: backend_cert.ca_pem.clone(),
+                hostname: "backend.example.com".to_string(),
+                ..Default::default()
+            }),
+        }],
+        gateway_tls_crypto_policies: vec![kx_audit],
+        ..Default::default()
+    };
+    apply_config_with_recorder(cfg, &state, Some(&metrics.tls_compliance)).unwrap();
+
+    let (http_tx, _http_rx) = mpsc::channel(4);
+    let (https_tx, _https_rx) = mpsc::channel(4);
+    let drain = Drain::default();
+    let l4_task = tokio::spawn(run_l4_proxy_with_recorder(
+        state.l4_config.clone(),
+        state.lbs.clone(),
+        Handoffs {
+            http: http_tx,
+            https: https_tx,
+        },
+        drain.clone(),
+        Some(Arc::clone(&metrics.tls_compliance)),
+    ));
+
+    let term_addr: SocketAddr = (Ipv4Addr::LOCALHOST, term_port).into();
+    let cli_cfg = client_config_with_groups(
+        &front_cert.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let connector = TlsConnector::from(cli_cfg);
+    let term_name = ServerName::try_from("term.example.com".to_string()).unwrap();
+    let mut s = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(tcp) = TcpStream::connect(term_addr).await {
+                return connector.connect(term_name.clone(), tcp).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: term.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("peer-ok"));
+    drain.start();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l4_task).await;
+
+    let events = metrics.tls_compliance.take_recorded_events();
+    let fe_ips: Vec<_> = events
+        .iter()
+        .filter(|e| e.direction == minkgw_dataplane_core::tls_compliance::TlsDirection::Frontend)
+        .map(|e| e.peer_ip)
+        .collect();
+    let be_ips: Vec<_> = events
+        .iter()
+        .filter(|e| e.direction == minkgw_dataplane_core::tls_compliance::TlsDirection::Backend)
+        .map(|e| e.peer_ip)
+        .collect();
+    assert!(
+        fe_ips.contains(&Some(client_ip)),
+        "expected frontend event with client peer_ip {client_ip}, got {fe_ips:?}"
+    );
+    assert!(
+        be_ips.contains(&Some(backend_ip)),
+        "expected backend event with upstream peer_ip {backend_ip}, got {be_ips:?}"
+    );
+    assert!(
+        !be_ips.contains(&Some(client_ip)),
+        "backend event must NOT carry downstream client IP {client_ip}: {be_ips:?}"
+    );
+}

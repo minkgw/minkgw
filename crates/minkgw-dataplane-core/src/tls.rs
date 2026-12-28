@@ -974,12 +974,13 @@ pub fn build_client_auth_tls_config_with_policy(
 }
 
 /// Snapshot entry for one active HTTPS port, bundling its `PortHandshake`,
-/// compiled frontend rule sets, and read-only `SniCertResolver`.
+/// compiled frontend rule sets, active enforce epoch, and read-only `SniCertResolver`.
 #[derive(Clone)]
 pub struct PortTlsEntry {
     pub handshake: PortHandshake,
     pub enforce: Option<Arc<CompiledRuleSet>>,
     pub audit: Option<Arc<CompiledRuleSet>>,
+    pub enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     pub resolver: Arc<SniCertResolver>,
 }
 
@@ -998,6 +999,7 @@ fn build_port_config(
     bootstrap: &Arc<CertifiedKey>,
     bootstrap_info: Option<&CertKeyInfo>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
+    enforce_epoch: Option<&Arc<crate::tls_compliance::StalePolicyEpoch>>,
 ) -> Result<(PortTlsEntry, Option<f64>), String> {
     let enforce = tls
         .tls_policy
@@ -1175,6 +1177,7 @@ fn build_port_config(
         handshake,
         enforce: enforce.cloned(),
         audit: audit.cloned(),
+        enforce_epoch: enforce_epoch.cloned(),
         resolver,
     };
     Ok((entry, expiry))
@@ -1206,6 +1209,7 @@ pub struct PortServerConfigs {
 struct PortTable {
     inputs: BTreeMap<u16, PortTls>,
     entries: hashbrown::HashMap<u16, PortTlsEntry>,
+    enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     /// Earliest expiry among the loaded certificates, bootstrap excluded.
     cert_expiry: Option<f64>,
 }
@@ -1250,7 +1254,28 @@ impl PortServerConfigs {
     /// port is rebuilt and the table replaced in one store. On error the
     /// installed table stays.
     pub fn install(&self, inputs: BTreeMap<u16, PortTls>) -> Result<(), String> {
-        if self.table.load().inputs == inputs {
+        let epoch = self
+            .recorder
+            .as_ref()
+            .map(|r| r.current_epoch(TlsDirection::Frontend));
+        self.install_with_epoch(inputs, epoch)
+    }
+
+    /// Like [`Self::install`], stamping every installed [`PortTlsEntry`] with
+    /// the caller's prepared frontend `enforce_epoch` so mid-handshake policy
+    /// rotations still attribute live connections to the epoch they selected.
+    pub fn install_with_epoch(
+        &self,
+        inputs: BTreeMap<u16, PortTls>,
+        enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
+    ) -> Result<(), String> {
+        let current = self.table.load();
+        let same_epoch = match (&current.enforce_epoch, &enforce_epoch) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if current.inputs == inputs && same_epoch {
             return Ok(());
         }
         #[cfg(test)]
@@ -1266,6 +1291,7 @@ impl PortServerConfigs {
                 &self.bootstrap,
                 self.bootstrap_info.as_ref(),
                 self.recorder.as_ref(),
+                enforce_epoch.as_ref(),
             )?;
             entries.insert(*port, entry);
             cert_expiry = cert_expiry.into_iter().chain(expiry).reduce(f64::min);
@@ -1281,6 +1307,7 @@ impl PortServerConfigs {
         self.table.store(Arc::new(PortTable {
             inputs,
             entries,
+            enforce_epoch,
             cert_expiry,
         }));
         Ok(())

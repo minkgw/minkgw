@@ -27,10 +27,10 @@ use std::net::IpAddr;
 
 use minkgw_dataplane_core::tls::SniLookupResult;
 use minkgw_dataplane_core::tls_compliance::{
-    ClientHelloSummary, ComplianceAction, ComplianceEvent, FailureReason, StalePolicyGuard,
+    ClientHelloSummary, ComplianceAction, ComplianceEvent, StalePolicyEpoch, StalePolicyGuard,
     TlsComplianceRecorder, TlsDirection, ViolationReason, algorithm_label,
     attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit,
-    kx_group_label, protocol_version_label,
+    frontend_policy_rejection_violation, kx_group_label, protocol_version_label,
 };
 use minkgw_dataplane_core::tls_policy::{CertKeyInfo, CompiledRuleSet};
 
@@ -57,6 +57,7 @@ struct ClientHelloCapture {
     summary: ClientHelloSummary,
     enforce: Option<Arc<CompiledRuleSet>>,
     audit: Option<Arc<CompiledRuleSet>>,
+    enforce_epoch: Option<Arc<StalePolicyEpoch>>,
     sni_lookup: SniLookupResult,
 }
 
@@ -88,6 +89,7 @@ fn record_frontend_audit_on_accept(
     tel: &HandshakeTelemetry,
     protocol_version: Option<rustls::ProtocolVersion>,
     kx_group: Option<rustls::NamedGroup>,
+    signing_callback_ran: bool,
 ) {
     let Some(captured) = tel.capture.get() else {
         return;
@@ -109,6 +111,11 @@ fn record_frontend_audit_on_accept(
     };
 
     for (reason, alg) in evaluate_client_hello_audit(&summary, audit, resolved_key_alg) {
+        if signing_callback_ran && reason == ViolationReason::SignatureScheme {
+            // `PolicySigningKey::choose_scheme` owns signature_scheme auditing
+            // on full handshakes; avoid double-counting here.
+            continue;
+        }
         if reason == ViolationReason::TlsVersion {
             emitted_tls_version = true;
         }
@@ -240,49 +247,20 @@ fn record_frontend_handshake_error(
         SniLookupResult::Cert(_) | SniLookupResult::None => {}
     }
 
-    if captured.enforce.is_some() {
-        let violation = match reason {
-            FailureReason::KxGroup => Some((
-                ViolationReason::KxGroup,
-                captured
-                    .summary
-                    .named_groups
-                    .iter()
-                    .copied()
-                    .find(|g| kx_group_label(*g) != "other")
-                    .map(kx_group_label)
-                    .unwrap_or("other"),
-            )),
-            FailureReason::TlsVersion => Some((ViolationReason::TlsVersion, "TLSv1.2")),
-            FailureReason::CipherSuite => Some((
-                ViolationReason::CipherSuite,
-                captured
-                    .summary
-                    .cipher_suites
-                    .iter()
-                    .copied()
-                    .find(|c| {
-                        minkgw_dataplane_core::tls_compliance::cipher_suite_label(*c) != "other"
-                    })
-                    .map(minkgw_dataplane_core::tls_compliance::cipher_suite_label)
-                    .unwrap_or("other"),
-            )),
-            // SignatureScheme, ClientCertKey, and TrustAnchorKey rejections are
-            // already recorded directly inside PolicySigningKey / PolicyClientCertVerifier.
-            _ => None,
-        };
-        if let Some((vreason, alg)) = violation {
-            let mut ev = ComplianceEvent::new(
-                TlsDirection::Frontend,
-                ComplianceAction::Rejected,
-                vreason,
-                alg,
-            );
-            ev.listener_port = tel.port;
-            ev.sni = sni;
-            ev.peer_ip = tel.peer_ip;
-            tel.recorder.record_violation(&ev);
-        }
+    if captured.enforce.is_some()
+        && let Some((vreason, alg)) =
+            frontend_policy_rejection_violation(reason, Some(&captured.summary))
+    {
+        let mut ev = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Rejected,
+            vreason,
+            alg,
+        );
+        ev.listener_port = tel.port;
+        ev.sni = sni;
+        ev.peer_ip = tel.peer_ip;
+        tel.recorder.record_violation(&ev);
     }
 }
 
@@ -305,7 +283,7 @@ where
 
     async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
         let raw: rama::tls::rustls::dep::tokio_rustls::server::TlsStream<TcpStream> = stream.into();
-        let (peer_certs, ver, kx, cs) = {
+        let (peer_certs, ver, kx, cs, handshake_kind) = {
             let conn = raw.get_ref().1;
             let certs = conn
                 .peer_certificates()
@@ -331,14 +309,25 @@ where
                 conn.protocol_version(),
                 conn.negotiated_key_exchange_group().map(|g| g.name()),
                 conn.negotiated_cipher_suite().map(|c| c.suite()),
+                conn.handshake_kind(),
             )
         };
+        let signing_callback_ran = matches!(
+            handshake_kind,
+            Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest)
+        );
         let stream = TlsStream::new(raw);
         let _stale_guard = self.telemetry.as_ref().map(|tel| {
             tel.recorder
                 .record_handshake_success_opt(TlsDirection::Frontend, ver, kx, cs);
-            record_frontend_audit_on_accept(tel, ver, kx);
-            let guard = Arc::new(tel.recorder.track_connection(TlsDirection::Frontend));
+            record_frontend_audit_on_accept(tel, ver, kx, signing_callback_ran);
+            let guard = Arc::new(
+                tel.capture
+                    .get()
+                    .and_then(|c| c.enforce_epoch.as_ref())
+                    .map(StalePolicyEpoch::acquire)
+                    .unwrap_or_else(|| tel.recorder.track_connection(TlsDirection::Frontend)),
+            );
             stream
                 .extensions()
                 .insert(FrontendStalePolicyGuard(Arc::clone(&guard)));
@@ -455,6 +444,7 @@ impl DynamicConfigProvider for PortConfig {
                 summary,
                 enforce: entry.enforce.clone(),
                 audit: entry.audit.clone(),
+                enforce_epoch: entry.enforce_epoch.clone(),
                 sni_lookup,
             });
         }

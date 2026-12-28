@@ -1630,6 +1630,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                     cert_pem: tls_route.cert_pem.clone(),
                     key_pem: tls_route.key_pem.clone(),
                     policy: policy.clone(),
+                    has_recorder: recorder.is_some(),
                 };
                 let reused = previous.tls_listeners.iter().find(|prev| {
                     prev.listener_port == listener_port
@@ -2332,6 +2333,37 @@ fn publish_config_for_gateway_with_recorder(
         Some(policies) => policies,
         None => compile_gateway_tls_policies(config)?,
     };
+    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
+    let (frontend_enforce_digest, backend_enforce_digest, applied_enforce, applied_audit) =
+        match gateway_tls_policy.as_deref() {
+            Some(p) => (
+                p.frontend_enforce_digest().to_string(),
+                p.backend_enforce_digest().to_string(),
+                p.enforce_digest.clone(),
+                p.audit_digest.clone(),
+            ),
+            None => (
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_DEFAULT.to_string(),
+                minkgw_types::DIGEST_NONE.to_string(),
+            ),
+        };
+    let pending_epochs = recorder.map(|rec| {
+        (
+            rec.prepare_enforce_policy_swap(
+                crate::tls_compliance::TlsDirection::Frontend,
+                &frontend_enforce_digest,
+            ),
+            rec.prepare_enforce_policy_swap(
+                crate::tls_compliance::TlsDirection::Backend,
+                &backend_enforce_digest,
+            ),
+        )
+    });
+    let frontend_epoch = pending_epochs.as_ref().map(|(fe, _)| fe.epoch());
+    let backend_epoch = pending_epochs.as_ref().map(|(_, be)| be.epoch());
+
     let mut new_l4 = build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
         config,
         new_namespaced_lbs.clone(),
@@ -2343,14 +2375,19 @@ fn publish_config_for_gateway_with_recorder(
     // Frontend TLS goes first: a withdrawn port must stop completing
     // handshakes, and a new policy must be in force, before anything else of
     // this config is visible.
-    state
-        .frontend_tls
-        .install(port_tls_from_listeners_with_policies(
-            &new_l4.https_ports,
-            &config.listeners,
-            &tls_policies,
-        ))
-        .map_err(|e| format!("failed to install frontend TLS: {e}"))?;
+    let port_tls = port_tls_from_listeners_with_policies(
+        &new_l4.https_ports,
+        &config.listeners,
+        &tls_policies,
+    );
+    let install_res = if frontend_epoch.is_some() {
+        state
+            .frontend_tls
+            .install_with_epoch(port_tls, frontend_epoch.clone())
+    } else {
+        state.frontend_tls.install(port_tls)
+    };
+    install_res.map_err(|e| format!("failed to install frontend TLS: {e}"))?;
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::FrontendTls);
 
@@ -2360,7 +2397,6 @@ fn publish_config_for_gateway_with_recorder(
     let new_backend_tls = new_l4.backend_tls.clone();
     let new_backend_client_cert = build_backend_client_cert_from_proto(config, gateway);
     let new_backend_client_cert_blocked = is_backend_client_cert_blocked(config, gateway);
-    let gateway_tls_policy = lookup_gateway_policy(&tls_policies, gateway.0, gateway.1).cloned();
     let backend_enforce = gateway_tls_policy
         .as_deref()
         .and_then(|p| p.enforce_backend.as_ref());
@@ -2386,24 +2422,11 @@ fn publish_config_for_gateway_with_recorder(
             gateway_tls_policy.as_deref(),
         )
     });
-    let (frontend_enforce_digest, backend_enforce_digest, applied_enforce, applied_audit) =
-        match gateway_tls_policy.as_deref() {
-            Some(p) => (
-                p.frontend_enforce_digest().to_string(),
-                p.backend_enforce_digest().to_string(),
-                p.enforce_digest.clone(),
-                p.audit_digest.clone(),
-            ),
-            None => (
-                minkgw_types::DIGEST_DEFAULT.to_string(),
-                minkgw_types::DIGEST_DEFAULT.to_string(),
-                minkgw_types::DIGEST_DEFAULT.to_string(),
-                minkgw_types::DIGEST_NONE.to_string(),
-            ),
-        };
     new_l4.client_identity = new_backend_client_cert.clone();
     new_l4.client_cert_blocked = new_backend_client_cert_blocked;
     new_l4.tls_policy = gateway_tls_policy.clone();
+    new_l4.frontend_enforce_epoch = frontend_epoch;
+    new_l4.backend_enforce_epoch = backend_epoch.clone();
     state.lbs.store(Arc::new(new_lbs.clone()));
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::Lbs);
@@ -2419,6 +2442,7 @@ fn publish_config_for_gateway_with_recorder(
         tls_policy: gateway_tls_policy,
         backend_client_cert_blocked: new_backend_client_cert_blocked,
         policy_generation: next_policy_generation(),
+        backend_enforce_epoch: backend_epoch,
         lb_signatures: new_lb_signatures,
         namespaced_lb_signatures: new_namespaced_lb_signatures,
     }));
@@ -2428,15 +2452,9 @@ fn publish_config_for_gateway_with_recorder(
     #[cfg(test)]
     publication_tests::after_store(publication_tests::Stored::L4);
 
-    if let Some(rec) = recorder {
-        rec.on_enforce_policy_swap(
-            crate::tls_compliance::TlsDirection::Frontend,
-            &frontend_enforce_digest,
-        );
-        rec.on_enforce_policy_swap(
-            crate::tls_compliance::TlsDirection::Backend,
-            &backend_enforce_digest,
-        );
+    if let (Some(rec), Some((fe_pending, be_pending))) = (recorder, pending_epochs) {
+        rec.commit_enforce_policy_swap(fe_pending);
+        rec.commit_enforce_policy_swap(be_pending);
         rec.set_applied_policy(&applied_enforce, &applied_audit);
         if let Some(counts) = noncompliant_certs.as_ref() {
             rec.set_noncompliant_certs(counts);

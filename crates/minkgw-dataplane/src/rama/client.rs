@@ -153,6 +153,7 @@ pub struct UpstreamTlsRequest {
     pub client_identity: Option<Arc<ClientIdentity>>,
     pub enforce: Option<Arc<CompiledRuleSet>>,
     pub audit: Option<Arc<CompiledRuleSet>>,
+    pub enforce_epoch: Option<Arc<minkgw_dataplane_core::tls_compliance::StalePolicyEpoch>>,
     pub policy_key: u64,
     pub client_cert_blocked: bool,
     pub backend_service: Option<Arc<str>>,
@@ -1198,9 +1199,15 @@ impl Upstream {
                                 audit, rec, ver, kx, cs, &ctx,
                             );
                         }
-                        rec.track_connection(
-                            minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
-                        )
+                        tls_req_meta
+                            .as_ref()
+                            .and_then(|r| r.enforce_epoch.as_ref())
+                            .map(minkgw_dataplane_core::tls_compliance::StalePolicyEpoch::acquire)
+                            .unwrap_or_else(|| {
+                                rec.track_connection(
+                                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
+                                )
+                            })
                     });
                     let io = UpstreamTlsIo(tls_stream, Extensions::new(), stale_guard);
                     handshake(io, target.h2, &self.exec, &self.pool.events, policy_key).await
@@ -2881,6 +2888,7 @@ mod tests {
                     client_identity: None,
                     enforce: None,
                     audit: None,
+                    enforce_epoch: None,
                     policy_key: 0,
                     client_cert_blocked: false,
                     backend_service: None,
@@ -3146,6 +3154,7 @@ mod tests {
                 client_identity: None,
                 enforce: pol_a.enforce_backend.clone(),
                 audit: None,
+                enforce_epoch: None,
                 policy_key: policy_key_a,
                 client_cert_blocked: false,
                 backend_service: None,
@@ -3317,6 +3326,7 @@ mod tests {
             client_identity: None,
             enforce: None,
             audit: None,
+            enforce_epoch: None,
             policy_key: 99,
             client_cert_blocked: true,
             backend_service: None,
@@ -3409,6 +3419,7 @@ mod tests {
             client_identity: None,
             enforce: None,
             audit: None,
+            enforce_epoch: None,
             policy_key: 0,
             client_cert_blocked: false,
             backend_service: None,
@@ -3445,6 +3456,7 @@ mod tests {
             client_identity: None,
             enforce: block_p256.enforce_backend.clone(),
             audit: None,
+            enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
             client_cert_blocked: false,
             backend_service: None,
@@ -3552,6 +3564,7 @@ mod tests {
             client_identity: None,
             enforce: block_p256.enforce_backend.clone(),
             audit: None,
+            enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
             client_cert_blocked: false,
             backend_service: None,
@@ -3647,6 +3660,7 @@ mod tests {
                 client_identity: Some(Arc::clone(&identity)),
                 enforce: p384_sig_only.enforce_backend.clone(),
                 audit: None,
+                enforce_epoch: None,
                 policy_key: p384_sig_only.backend_enforce_key(),
                 client_cert_blocked: false,
                 backend_service: None,

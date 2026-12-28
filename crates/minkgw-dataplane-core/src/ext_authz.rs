@@ -538,6 +538,7 @@ impl ExtAuthzClient {
                 client_identity,
                 enforce,
                 audit,
+                snap.backend_enforce_epoch.clone(),
                 Arc::clone(&metrics.tls_compliance),
             ),
         )
@@ -649,6 +650,7 @@ impl ExtAuthzClient {
         client_identity: Option<&ClientIdentity>,
         enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
         audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
+        enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
         recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
     ) -> Result<Channel, String> {
         let now = tokio::time::Instant::now();
@@ -694,6 +696,7 @@ impl ExtAuthzClient {
                 })?;
                 let enforce_owned = enforce.cloned();
                 let audit_owned = audit.cloned();
+                let enforce_epoch_owned = enforce_epoch;
                 let service_owned = service_name.to_string();
                 let client_id_info = client_identity.and_then(|id| id.cert_info.clone());
                 let client_id_leaf_der =
@@ -713,6 +716,7 @@ impl ExtAuthzClient {
                             let recorder = Arc::clone(&recorder);
                             let enforce_owned = enforce_owned.clone();
                             let audit_owned = audit_owned.clone();
+                            let enforce_epoch_owned = enforce_epoch_owned.clone();
                             let service_owned = service_owned.clone();
                             let sni_owned = sni_str.clone();
                             let client_id_info = client_id_info.clone();
@@ -779,8 +783,14 @@ impl ExtAuthzClient {
                                         &ctx,
                                     );
                                 }
-                                let guard = recorder
-                                    .track_connection(crate::tls_compliance::TlsDirection::Backend);
+                                let guard = enforce_epoch_owned
+                                    .as_ref()
+                                    .map(crate::tls_compliance::StalePolicyEpoch::acquire)
+                                    .unwrap_or_else(|| {
+                                        recorder.track_connection(
+                                            crate::tls_compliance::TlsDirection::Backend,
+                                        )
+                                    });
                                 let tracked =
                                     crate::tls_compliance::TrackedTlsStream::new(tls_stream, Some(guard));
                                 Ok::<_, std::io::Error>(TokioIo::new(tracked))
@@ -1275,6 +1285,7 @@ mod tests {
             tls_policy: None,
             backend_client_cert_blocked: false,
             policy_generation: 0,
+            backend_enforce_epoch: None,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }
@@ -2585,6 +2596,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Arc::clone(&test_metrics.tls_compliance),
             )
         };
@@ -3044,6 +3056,7 @@ mod tests {
                     None,
                     dial_pol_a.enforce_backend.as_ref(),
                     None,
+                    None,
                     dial_recorder,
                 )
                 .await
@@ -3127,6 +3140,7 @@ mod tests {
                 key_a,
                 "auth",
                 closed_addr.port(),
+                None,
                 None,
                 None,
                 None,

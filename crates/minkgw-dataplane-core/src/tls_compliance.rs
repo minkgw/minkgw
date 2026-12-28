@@ -611,6 +611,27 @@ fn attribute_peer_incompatible(
     }
 }
 
+/// Map a frontend handshake [`FailureReason`] under an active `enforce` policy
+/// to `(ViolationReason, algorithm_label)` for reasons rejected directly by
+/// `rustls` before policy callbacks run (`KxGroup`, `TlsVersion`, `CipherSuite`).
+pub fn frontend_policy_rejection_violation(
+    reason: FailureReason,
+    summary: Option<&ClientHelloSummary>,
+) -> Option<(ViolationReason, &'static str)> {
+    match reason {
+        FailureReason::KxGroup => Some((
+            ViolationReason::KxGroup,
+            summary.map_or("other", |s| s.sample_named_group_label),
+        )),
+        FailureReason::TlsVersion => Some((ViolationReason::TlsVersion, "TLSv1.2")),
+        FailureReason::CipherSuite => Some((
+            ViolationReason::CipherSuite,
+            summary.map_or("other", |s| s.sample_cipher_suite_label),
+        )),
+        _ => None,
+    }
+}
+
 /// Attribute a frontend TLS handshake failure to a bounded [`FailureReason`].
 pub fn attribute_frontend_handshake_error(
     err: &(dyn StdError + 'static),
@@ -1013,6 +1034,34 @@ impl StalePolicyEpoch {
     }
 }
 
+impl std::fmt::Debug for StalePolicyEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let packed = self.packed.load(Ordering::Relaxed);
+        f.debug_struct("StalePolicyEpoch")
+            .field("stale", &((packed & STALE_BIT) != 0))
+            .field("live", &(packed & !STALE_BIT))
+            .finish()
+    }
+}
+
+/// Pending enforce-policy epoch rotation prepared before publishing new
+/// immutable configs/snapshots so every newly published entry carries the
+/// exact target `Arc<StalePolicyEpoch>`. Dropping without committing aborts
+/// the rotation and leaves the previous active epoch active.
+pub struct PreparedPolicyEpoch {
+    direction: TlsDirection,
+    digest: String,
+    epoch: Arc<StalePolicyEpoch>,
+}
+
+impl PreparedPolicyEpoch {
+    /// Clone the prepared target [`StalePolicyEpoch`] handle to attach to
+    /// immutable configs/snapshots prior to committing the rotation.
+    pub fn epoch(&self) -> Arc<StalePolicyEpoch> {
+        Arc::clone(&self.epoch)
+    }
+}
+
 /// RAII guard tracking a single live TLS connection against its accept/connect
 /// [`StalePolicyEpoch`].
 pub struct StalePolicyGuard {
@@ -1057,9 +1106,46 @@ impl DirectionTracker {
         }
     }
 
+    fn current_epoch(&self) -> Arc<StalePolicyEpoch> {
+        Arc::clone(&self.state.load().epoch)
+    }
+
     fn track(&self) -> StalePolicyGuard {
         let state = self.state.load();
         state.epoch.acquire()
+    }
+
+    fn prepare_swap(&self, direction: TlsDirection, new_digest: &str) -> PreparedPolicyEpoch {
+        let current = self.state.load();
+        if current.digest == new_digest {
+            return PreparedPolicyEpoch {
+                direction,
+                digest: new_digest.to_string(),
+                epoch: Arc::clone(&current.epoch),
+            };
+        }
+        PreparedPolicyEpoch {
+            direction,
+            digest: new_digest.to_string(),
+            epoch: Arc::new(StalePolicyEpoch::new(self.gauge.clone())),
+        }
+    }
+
+    fn commit_swap(&self, prepared: PreparedPolicyEpoch) {
+        let _guard = self
+            .swap_mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old = self.state.load_full();
+        if Arc::ptr_eq(&old.epoch, &prepared.epoch) {
+            return;
+        }
+        let next = Arc::new(DirectionEpochState {
+            digest: prepared.digest,
+            epoch: prepared.epoch,
+        });
+        self.state.store(next);
+        old.epoch.mark_stale();
     }
 
     fn on_swap(&self, new_digest: &str) {
@@ -1099,6 +1185,36 @@ impl StalePolicyTracker {
         }
     }
 
+    /// Return the currently active [`StalePolicyEpoch`] for `direction`.
+    pub fn current_epoch(&self, direction: TlsDirection) -> Arc<StalePolicyEpoch> {
+        match direction {
+            TlsDirection::Frontend => self.frontend.current_epoch(),
+            TlsDirection::Backend => self.backend.current_epoch(),
+        }
+    }
+
+    /// Prepare a rotation to `new_enforce_digest` for `direction` without
+    /// marking the current epoch stale yet.
+    pub fn prepare_enforce_policy_swap(
+        &self,
+        direction: TlsDirection,
+        new_enforce_digest: &str,
+    ) -> PreparedPolicyEpoch {
+        match direction {
+            TlsDirection::Frontend => self.frontend.prepare_swap(direction, new_enforce_digest),
+            TlsDirection::Backend => self.backend.prepare_swap(direction, new_enforce_digest),
+        }
+    }
+
+    /// Commit a previously prepared rotation, swapping the active epoch and
+    /// marking the previous epoch stale.
+    pub fn commit_enforce_policy_swap(&self, prepared: PreparedPolicyEpoch) {
+        match prepared.direction {
+            TlsDirection::Frontend => self.frontend.commit_swap(prepared),
+            TlsDirection::Backend => self.backend.commit_swap(prepared),
+        }
+    }
+
     /// Rotate the active epoch for `direction` when `new_enforce_digest` changes.
     /// Idempotent when `new_enforce_digest` matches the current digest. Each
     /// digest change creates a new monotonic epoch (so a rollback `A -> B -> A`
@@ -1131,6 +1247,8 @@ pub struct TlsComplianceRecorder {
     stale_tracker: StalePolicyTracker,
     applied_policy: Mutex<Option<(String, String)>>,
     active_noncompliant_labels: Mutex<BTreeSet<(CertRole, String)>>,
+    #[cfg(any(test, feature = "test-support"))]
+    recorded_events: Mutex<Vec<ComplianceEvent>>,
 }
 
 impl TlsComplianceRecorder {
@@ -1148,6 +1266,8 @@ impl TlsComplianceRecorder {
             stale_tracker,
             applied_policy: Mutex::new(None),
             active_noncompliant_labels: Mutex::new(BTreeSet::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            recorded_events: Mutex::new(Vec::new()),
         }
     }
 
@@ -1226,7 +1346,23 @@ impl TlsComplianceRecorder {
                 event.algorithm,
             )
             .inc();
+        #[cfg(any(test, feature = "test-support"))]
+        self.recorded_events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event.clone());
         self.logger.log(event)
+    }
+
+    /// Drain all [`ComplianceEvent`]s submitted to this recorder since the last call.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn take_recorded_events(&self) -> Vec<ComplianceEvent> {
+        std::mem::take(
+            &mut *self
+                .recorded_events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// Set `minkgw_tls_policy_applied_info{enforce_digest, audit_digest} = 1` and
@@ -1279,6 +1415,27 @@ impl TlsComplianceRecorder {
             }
         }
         *active = counts.keys().cloned().collect();
+    }
+
+    /// Return the currently active [`StalePolicyEpoch`] for `direction`.
+    pub fn current_epoch(&self, direction: TlsDirection) -> Arc<StalePolicyEpoch> {
+        self.stale_tracker.current_epoch(direction)
+    }
+
+    /// Prepare a rotation to `new_enforce_digest` for `direction` before
+    /// publishing new immutable configs/snapshots.
+    pub fn prepare_enforce_policy_swap(
+        &self,
+        direction: TlsDirection,
+        new_enforce_digest: &str,
+    ) -> PreparedPolicyEpoch {
+        self.stale_tracker
+            .prepare_enforce_policy_swap(direction, new_enforce_digest)
+    }
+
+    /// Commit a previously prepared rotation after publication completes.
+    pub fn commit_enforce_policy_swap(&self, prepared: PreparedPolicyEpoch) {
+        self.stale_tracker.commit_enforce_policy_swap(prepared);
     }
 
     /// Rotate the stale-policy epoch for `direction` when `new_enforce_digest` changes.
@@ -2674,6 +2831,65 @@ subjectAltName=DNS:sigattr.local
                 .get(),
             1,
             "audit_negotiated_backend_params must flag TLSv1.2 when excluded by cipher_suites"
+        );
+    }
+
+    #[test]
+    fn prepare_commit_enforce_policy_swap_binds_epochs_cleanly() {
+        let (metrics, _reg) = crate::metrics::ProxyMetrics::isolated();
+        let rec = &metrics.tls_compliance;
+        let gauge = &metrics
+            .tls_connections_stale_policy
+            .with_label_values(&["frontend"]);
+
+        // 1. Dropping a prepared epoch without committing leaves A active and gauge at 0.
+        let epoch_a = rec.current_epoch(TlsDirection::Frontend);
+        let aborted = rec.prepare_enforce_policy_swap(TlsDirection::Frontend, "enf-aborted");
+        assert!(!Arc::ptr_eq(&epoch_a, &aborted.epoch()));
+        drop(aborted);
+        assert!(Arc::ptr_eq(
+            &epoch_a,
+            &rec.current_epoch(TlsDirection::Frontend)
+        ));
+        assert_eq!(gauge.get(), 0);
+
+        // 2. Prepare B, acquire B BEFORE commit and acquire A AFTER commit:
+        //    only A is stale (gauge == 1), B is active (not stale).
+        let prepared_b = rec.prepare_enforce_policy_swap(TlsDirection::Frontend, "enf-b");
+        let epoch_b = prepared_b.epoch();
+        let guard_b = epoch_b.acquire();
+        assert_eq!(gauge.get(), 0);
+
+        rec.commit_enforce_policy_swap(prepared_b);
+        assert!(Arc::ptr_eq(
+            &epoch_b,
+            &rec.current_epoch(TlsDirection::Frontend)
+        ));
+        assert_eq!(
+            gauge.get(),
+            0,
+            "connection bound to newly committed B must not be stale"
+        );
+
+        let guard_a = epoch_a.acquire();
+        assert_eq!(
+            gauge.get(),
+            1,
+            "connection bound to superseded A must count as stale"
+        );
+
+        drop(guard_b);
+        assert_eq!(
+            gauge.get(),
+            1,
+            "dropping active B guard must not decrement stale gauge"
+        );
+
+        drop(guard_a);
+        assert_eq!(
+            gauge.get(),
+            0,
+            "dropping stale A guard must return gauge to 0"
         );
     }
 }

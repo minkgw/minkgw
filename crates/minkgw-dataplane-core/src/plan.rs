@@ -332,6 +332,9 @@ pub struct Forward {
     pub backend_tls_policy_key: u64,
     /// Precomputed non-zero key for active backend `audit` digest (`0` when none).
     pub audit_backend_key: u64,
+    /// Backend enforce-policy epoch captured from the request's `ProxySnapshot`
+    /// (`None` for plaintext routes to avoid refcount traffic on hot path).
+    pub backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     pub upstream_tls: bool,
     pub upstream_sni: Arc<str>,
     pub upstream_verify: bool,
@@ -723,6 +726,11 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         .as_deref()
         .map_or(0, |p| p.audit_backend_key());
     let backend_tls_policy_key = snap.backend_tls_policy_key();
+    let backend_enforce_epoch = if backend_tls.is_some() || pr.upstream_tls {
+        snap.backend_enforce_epoch.clone()
+    } else {
+        None
+    };
 
     let route_metrics = match &pool {
         Some(p) => p.route_metrics(metrics, &service_name, pr.protocol),
@@ -788,6 +796,7 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         audit_backend,
         backend_tls_policy_key,
         audit_backend_key,
+        backend_enforce_epoch,
         upstream_tls: pr.upstream_tls,
         upstream_sni: Arc::clone(&pr.upstream_sni),
         upstream_verify: pr.upstream_verify,

@@ -295,6 +295,17 @@ pub enum ClientHelloPeek {
 
 /// Classify a prefix of a connection as a (possibly partial) TLS ClientHello.
 pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
+    match classify_client_hello_with_summary(buf, false) {
+        ClientHelloPeekWithSummary::Complete(sni, _) => ClientHelloPeek::Complete(sni),
+        ClientHelloPeekWithSummary::Incomplete => ClientHelloPeek::Incomplete,
+        ClientHelloPeekWithSummary::NotTls => ClientHelloPeek::NotTls,
+    }
+}
+
+fn classify_client_hello_with_summary(
+    buf: &[u8],
+    capture_summary: bool,
+) -> ClientHelloPeekWithSummary {
     let mut acceptor = rustls::server::Acceptor::default();
     let mut rd = buf;
     while !rd.is_empty() {
@@ -303,22 +314,21 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
         match acceptor.read_tls(&mut rd) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(_) => return ClientHelloPeek::NotTls,
+            Err(_) => return ClientHelloPeekWithSummary::NotTls,
         }
         match acceptor.accept() {
             Ok(None) => continue,
             Ok(Some(accepted)) => {
-                return ClientHelloPeek::Complete(
-                    accepted
-                        .client_hello()
-                        .server_name()
-                        .map(|s| s.to_ascii_lowercase()),
-                );
+                let ch = accepted.client_hello();
+                let sni = ch.server_name().map(|s| s.to_ascii_lowercase());
+                let summary =
+                    capture_summary.then(|| crate::tls_compliance::classify_client_hello(&ch));
+                return ClientHelloPeekWithSummary::Complete(sni, summary);
             }
-            Err(_) => return ClientHelloPeek::NotTls,
+            Err(_) => return ClientHelloPeekWithSummary::NotTls,
         }
     }
-    ClientHelloPeek::Incomplete
+    ClientHelloPeekWithSummary::Incomplete
 }
 
 /// Peek the ClientHello from a fresh connection without consuming it, waiting
@@ -362,16 +372,6 @@ async fn peek_client_hello_within(
     }
 }
 
-fn summarize_client_hello_buf(buf: &[u8]) -> Option<crate::tls_compliance::ClientHelloSummary> {
-    let mut acceptor = rustls::server::Acceptor::default();
-    let mut slice = buf;
-    acceptor.read_tls(&mut slice).ok()?;
-    let accepted = acceptor.accept().ok()??;
-    Some(crate::tls_compliance::classify_client_hello(
-        &accepted.client_hello(),
-    ))
-}
-
 async fn peek_client_hello_within_with_summary(
     stream: &tokio::net::TcpStream,
     budget: std::time::Duration,
@@ -398,8 +398,8 @@ async fn peek_client_hello_within_with_summary(
                 "connection closed before ClientHello",
             ));
         }
-        match classify_client_hello(&buf[..n]) {
-            ClientHelloPeek::Incomplete if n < buf.len() => {
+        match classify_client_hello_with_summary(&buf[..n], capture_summary) {
+            ClientHelloPeekWithSummary::Incomplete if n < buf.len() => {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     return Ok(ClientHelloPeekWithSummary::Incomplete);
@@ -414,14 +414,13 @@ async fn peek_client_hello_within_with_summary(
                 }
                 last_n = n;
             }
-            ClientHelloPeek::Complete(sni) => {
-                let summary = capture_summary
-                    .then(|| summarize_client_hello_buf(&buf[..n]))
-                    .flatten();
+            ClientHelloPeekWithSummary::Complete(sni, summary) => {
                 return Ok(ClientHelloPeekWithSummary::Complete(sni, summary));
             }
-            ClientHelloPeek::Incomplete => return Ok(ClientHelloPeekWithSummary::Incomplete),
-            ClientHelloPeek::NotTls => return Ok(ClientHelloPeekWithSummary::NotTls),
+            ClientHelloPeekWithSummary::Incomplete => {
+                return Ok(ClientHelloPeekWithSummary::Incomplete);
+            }
+            ClientHelloPeekWithSummary::NotTls => return Ok(ClientHelloPeekWithSummary::NotTls),
         }
     }
 }
@@ -471,6 +470,10 @@ pub struct L4Config {
     /// Optional compiled per-Gateway TLS crypto policy (used for `TLSRoute`
     /// `Terminate` upstream TLS re-encryption).
     pub tls_policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    /// Frontend enforce-policy epoch bound to this `L4Config` snapshot.
+    pub frontend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
+    /// Backend enforce-policy epoch bound to this `L4Config` snapshot.
+    pub backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     /// Cached upstream TLS client configurations built lazily from `backend_tls`
     /// + `client_identity` + `tls_policy` for this config snapshot.
     pub(crate) tls_client_configs: Arc<
@@ -641,6 +644,7 @@ pub(crate) struct TerminateConfigKey {
     pub cert_pem: String,
     pub key_pem: String,
     pub policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
+    pub has_recorder: bool,
 }
 
 impl Drop for TerminateConfigKey {
@@ -960,16 +964,20 @@ struct TerminateTelemetry {
     recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
     listener_port: u16,
     peer_ip: Option<std::net::IpAddr>,
+    backend_peer_ip: Option<std::net::IpAddr>,
     sni: Option<String>,
     client_hello: Option<crate::tls_compliance::ClientHelloSummary>,
     cert_info: Option<crate::tls_policy::CertKeyInfo>,
     frontend_enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     frontend_audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    signing_key_audited: bool,
+    frontend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     backend_service: String,
     backend_port: u16,
     backend_sni: Option<String>,
     backend_enforce: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     backend_audit: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     client_identity_info: Option<crate::tls_policy::CertKeyInfo>,
     client_identity_leaf_der: Option<Vec<u8>>,
 }
@@ -978,6 +986,7 @@ fn record_terminate_frontend_audit(
     tel: &TerminateTelemetry,
     protocol_version: Option<rustls::ProtocolVersion>,
     kx_group: Option<rustls::NamedGroup>,
+    signing_callback_ran: bool,
 ) {
     let Some(audit) = tel.frontend_audit.as_deref() else {
         return;
@@ -998,6 +1007,13 @@ fn record_terminate_frontend_audit(
         for (reason, alg) in
             crate::tls_compliance::evaluate_client_hello_audit(&summary, audit, resolved_key_alg)
         {
+            if signing_callback_ran
+                && reason == crate::tls_compliance::ViolationReason::SignatureScheme
+            {
+                // `PolicySigningKey::choose_scheme` owns signature_scheme auditing
+                // on full handshakes; avoid double-counting here.
+                continue;
+            }
             if reason == crate::tls_compliance::ViolationReason::TlsVersion {
                 emitted_tls_version = true;
             }
@@ -1173,6 +1189,24 @@ where
                     crate::tls_compliance::TlsDirection::Frontend,
                     reason,
                 );
+                if tel.frontend_enforce.is_some()
+                    && let Some((vreason, alg)) =
+                        crate::tls_compliance::frontend_policy_rejection_violation(
+                            reason,
+                            tel.client_hello.as_ref(),
+                        )
+                {
+                    let mut ev = crate::tls_compliance::ComplianceEvent::new(
+                        crate::tls_compliance::TlsDirection::Frontend,
+                        crate::tls_compliance::ComplianceAction::Rejected,
+                        vreason,
+                        alg,
+                    );
+                    ev.listener_port = Some(tel.listener_port);
+                    ev.sni = tel.sni.clone();
+                    ev.peer_ip = tel.peer_ip;
+                    tel.recorder.record_violation(&ev);
+                }
             }
             return Err(e.into());
         }
@@ -1183,15 +1217,27 @@ where
         let ver = conn.protocol_version();
         let kx = conn.negotiated_key_exchange_group().map(|g| g.name());
         let cs = conn.negotiated_cipher_suite().map(|c| c.suite());
+        let signing_callback_ran = tel.signing_key_audited
+            && matches!(
+                conn.handshake_kind(),
+                Some(
+                    rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest
+                )
+            );
         tel.recorder.record_handshake_success_opt(
             crate::tls_compliance::TlsDirection::Frontend,
             ver,
             kx,
             cs,
         );
-        record_terminate_frontend_audit(tel, ver, kx);
-        tel.recorder
-            .track_connection(crate::tls_compliance::TlsDirection::Frontend)
+        record_terminate_frontend_audit(tel, ver, kx, signing_callback_ran);
+        tel.frontend_enforce_epoch
+            .as_ref()
+            .map(crate::tls_compliance::StalePolicyEpoch::acquire)
+            .unwrap_or_else(|| {
+                tel.recorder
+                    .track_connection(crate::tls_compliance::TlsDirection::Frontend)
+            })
     });
 
     let idle = l4_idle_timeout();
@@ -1244,7 +1290,12 @@ where
                         backend_service: Some(&tel.backend_service),
                         backend_port: Some(tel.backend_port),
                         sni: tel.backend_sni.as_deref(),
-                        peer_ip: tel.peer_ip,
+                        peer_ip: tel.backend_peer_ip.or_else(|| {
+                            backend_addr
+                                .parse::<std::net::SocketAddr>()
+                                .ok()
+                                .map(|sa| sa.ip())
+                        }),
                         client_identity_info: tel.client_identity_info.as_ref(),
                         client_identity_leaf_der: tel.client_identity_leaf_der.as_deref(),
                     };
@@ -1257,8 +1308,13 @@ where
                         &ctx,
                     );
                 }
-                tel.recorder
-                    .track_connection(crate::tls_compliance::TlsDirection::Backend)
+                tel.backend_enforce_epoch
+                    .as_ref()
+                    .map(crate::tls_compliance::StalePolicyEpoch::acquire)
+                    .unwrap_or_else(|| {
+                        tel.recorder
+                            .track_connection(crate::tls_compliance::TlsDirection::Backend)
+                    })
             });
             copy_bidirectional_idle(tls_stream, upstream_tls, idle).await
         }
@@ -1596,10 +1652,13 @@ async fn handle_l4_connection(
                         addr,
                         backend_tls.is_some()
                     );
+                    let backend_peer_ip =
+                        addr.parse::<std::net::SocketAddr>().ok().map(|sa| sa.ip());
                     let telemetry = recorder.map(|rec| TerminateTelemetry {
                         recorder: Arc::clone(rec),
                         listener_port: port,
                         peer_ip: Some(peer.ip()),
+                        backend_peer_ip,
                         sni: sni.clone(),
                         client_hello,
                         cert_info,
@@ -1607,6 +1666,10 @@ async fn handle_l4_connection(
                             .as_deref()
                             .and_then(|p| p.enforce_frontend.clone()),
                         frontend_audit: policy.as_deref().and_then(|p| p.audit_frontend.clone()),
+                        signing_key_audited: policy
+                            .as_deref()
+                            .is_some_and(|p| p.audit_frontend.is_some()),
+                        frontend_enforce_epoch: cfg.frontend_enforce_epoch.clone(),
                         backend_service: service.clone(),
                         backend_port,
                         backend_sni,
@@ -1618,6 +1681,7 @@ async fn handle_l4_connection(
                             .tls_policy
                             .as_deref()
                             .and_then(|p| p.audit_backend.clone()),
+                        backend_enforce_epoch: cfg.backend_enforce_epoch.clone(),
                         client_identity_info: cfg
                             .client_identity
                             .as_deref()
@@ -3674,6 +3738,32 @@ mod tests {
             classify_client_hello(&hello),
             ClientHelloPeek::Complete(Some("multi-pq.example.com".to_string()))
         );
+        match classify_client_hello_with_summary(&hello, true) {
+            ClientHelloPeekWithSummary::Complete(sni, Some(summary)) => {
+                assert_eq!(sni.as_deref(), Some("multi-pq.example.com"));
+                assert!(
+                    summary
+                        .named_groups
+                        .contains(&rustls::NamedGroup::X25519MLKEM768),
+                    "expected X25519MLKEM768 in summary.named_groups: {:?}",
+                    summary.named_groups
+                );
+                assert!(
+                    !summary.cipher_suites.is_empty(),
+                    "expected non-empty summary.cipher_suites"
+                );
+                assert!(summary.offers_tls13, "expected offers_tls13 == true");
+            }
+            other => panic!(
+                "expected Complete with summary for multi-record >4096B ClientHello, got {:?}",
+                match other {
+                    ClientHelloPeekWithSummary::Complete(_, None) => "Complete(_, None)",
+                    ClientHelloPeekWithSummary::Complete(_, Some(_)) => "Complete(_, Some(_))",
+                    ClientHelloPeekWithSummary::Incomplete => "Incomplete",
+                    ClientHelloPeekWithSummary::NotTls => "NotTls",
+                }
+            ),
+        }
         assert_eq!(
             classify_client_hello(&hello[..first_record_end]),
             ClientHelloPeek::Incomplete
@@ -3702,6 +3792,24 @@ mod tests {
         });
 
         let (mut server, _) = listener.accept().await.unwrap();
+        match peek_client_hello_with_summary(&server, true).await.unwrap() {
+            ClientHelloPeekWithSummary::Complete(sni, Some(summary)) => {
+                assert_eq!(sni.as_deref(), Some("multi-pq.example.com"));
+                assert!(
+                    summary
+                        .named_groups
+                        .contains(&rustls::NamedGroup::X25519MLKEM768),
+                    "expected X25519MLKEM768 in peeked summary.named_groups: {:?}",
+                    summary.named_groups
+                );
+                assert!(
+                    !summary.cipher_suites.is_empty(),
+                    "expected non-empty peeked summary.cipher_suites"
+                );
+                assert!(summary.offers_tls13, "expected peeked offers_tls13 == true");
+            }
+            _ => panic!("expected peek_client_hello_with_summary Complete(_, Some(_))"),
+        }
         let result = peek_client_hello(&server).await.unwrap();
         assert_eq!(
             result,
@@ -3712,6 +3820,172 @@ mod tests {
         assert_eq!(got, hello);
         let _ = done_tx.send(());
         client.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminate_tls_with_telemetry_records_policy_rejection_and_skips_timeout() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+        let (ca_pem, cert_pem, key_pem) =
+            crate::tls::port_config_tests::ca_signed_pair("term.reject.local", false);
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+            .map(Result::unwrap)
+            .collect();
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(
+            certs,
+            rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap(),
+        ));
+        let enforce = Arc::new(
+            crate::tls_policy::CompiledRuleSet::compile(&minkgw_types::TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let server_cfg = crate::tls::build_tls_terminate_server_config_with_audit(
+            ck,
+            Some(&enforce),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let (metrics, _reg) = crate::metrics::ProxyMetrics::isolated();
+
+        // 1. P-256-only client rejected under enforce blocking P-256 increments
+        //    both handshake failure and rejected policy violation counters once.
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let mut p256_provider = (*crate::tls::crypto_provider()).clone();
+        p256_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let cli_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(p256_provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let summary = crate::tls_compliance::ClientHelloSummary::from_offered(
+            Some("term.reject.local".to_string()),
+            Some(&[rustls::NamedGroup::secp256r1]),
+            &[rustls::SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[rustls::CipherSuite::TLS13_AES_256_GCM_SHA384],
+        );
+        let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+        let tel_reject = TerminateTelemetry {
+            recorder: Arc::clone(&metrics.tls_compliance),
+            listener_port: 8443,
+            peer_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            backend_peer_ip: None,
+            sni: Some("term.reject.local".to_string()),
+            client_hello: Some(summary),
+            cert_info: None,
+            frontend_enforce: Some(Arc::clone(&enforce)),
+            frontend_audit: None,
+            signing_key_audited: false,
+            frontend_enforce_epoch: None,
+            backend_service: "svc".to_string(),
+            backend_port: 8080,
+            backend_sni: None,
+            backend_enforce: None,
+            backend_audit: None,
+            backend_enforce_epoch: None,
+            client_identity_info: None,
+            client_identity_leaf_der: None,
+        };
+        let srv_cfg_task = Arc::clone(&server_cfg);
+        let srv_task = tokio::spawn(async move {
+            terminate_tls_with_telemetry(
+                srv_io,
+                srv_cfg_task,
+                "127.0.0.1:1",
+                ConnectLimit::from_env(),
+                async { Err::<tokio::io::DuplexStream, _>(std::io::Error::other("unused")) },
+                None,
+                Some(tel_reject),
+            )
+            .await
+            .is_err()
+        });
+        let name = ServerName::try_from("term.reject.local".to_string()).unwrap();
+        let cli_res = tokio_rustls::TlsConnector::from(cli_cfg)
+            .connect(name, cli_io)
+            .await;
+        assert!(cli_res.is_err());
+        assert!(srv_task.await.unwrap());
+
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["frontend", "kx_group"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .tls_policy_violations_total
+                .with_label_values(&["frontend", "rejected", "kx_group", "secp256r1"])
+                .get(),
+            1
+        );
+
+        // 2. Plain timeout under the same enforce policy records failure="timeout"
+        //    and ZERO policy violations.
+        tokio::time::pause();
+        let (srv_timeout_io, _silent_cli_io) = tokio::io::duplex(1024);
+        let tel_timeout = TerminateTelemetry {
+            recorder: Arc::clone(&metrics.tls_compliance),
+            listener_port: 8443,
+            peer_ip: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            backend_peer_ip: None,
+            sni: Some("term.reject.local".to_string()),
+            client_hello: None,
+            cert_info: None,
+            frontend_enforce: Some(enforce),
+            frontend_audit: None,
+            signing_key_audited: false,
+            frontend_enforce_epoch: None,
+            backend_service: "svc".to_string(),
+            backend_port: 8080,
+            backend_sni: None,
+            backend_enforce: None,
+            backend_audit: None,
+            backend_enforce_epoch: None,
+            client_identity_info: None,
+            client_identity_leaf_der: None,
+        };
+        let timeout_res = terminate_tls_with_telemetry(
+            srv_timeout_io,
+            server_cfg,
+            "127.0.0.1:1",
+            ConnectLimit::from_env(),
+            async { Err::<tokio::io::DuplexStream, _>(std::io::Error::other("unused")) },
+            None,
+            Some(tel_timeout),
+        )
+        .await;
+        assert!(timeout_res.is_err());
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["frontend", "timeout"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .tls_policy_violations_total
+                .with_label_values(&["frontend", "rejected", "kx_group", "secp256r1"])
+                .get(),
+            1,
+            "plain timeout must not increment policy violations"
+        );
+        assert_eq!(metrics.tls_compliance.take_recorded_events().len(), 1);
     }
 
     #[test]

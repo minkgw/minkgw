@@ -802,6 +802,8 @@ pub struct ProxySnapshot {
     /// `publish_config` (`0` for hand-built test snapshots). Used to stop
     /// stale in-flight snapshots from rolling `active_policy_key` backwards.
     pub policy_generation: u64,
+    /// Enforce-policy epoch bound to this snapshot for backend TLS dials.
+    pub backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     /// Fingerprint of the endpoint set each `Pool` was built from.
     /// `apply_config` reuses the existing `Pool` (and its health state) when
     /// the signature is unchanged.
@@ -927,6 +929,7 @@ impl Default for ProxySnapshot {
             tls_policy: None,
             backend_client_cert_blocked: false,
             policy_generation: 0,
+            backend_enforce_epoch: None,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }
