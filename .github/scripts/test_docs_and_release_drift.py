@@ -30,7 +30,7 @@ def _load_module(name: str, path: str):
 
 def _iter_user_doc_markdown_files() -> list[pathlib.Path]:
     """Return user-facing docs: root *.md (except historical CHANGELOG.md) plus docs/**/*.md
-    excluding historical design/task-plan docs (`*-task-plan.md`, `*-design.md`)."""
+    excluding historical design docs (`*-design.md`)."""
     root = pathlib.Path(REPO_ROOT)
     files: list[pathlib.Path] = []
     for md in sorted(root.glob("*.md")):
@@ -40,7 +40,7 @@ def _iter_user_doc_markdown_files() -> list[pathlib.Path]:
     docs_dir = root / "docs"
     if docs_dir.is_dir():
         for md in sorted(docs_dir.rglob("*.md")):
-            if md.name.endswith(("-task-plan.md", "-design.md")):
+            if md.name.endswith("-design.md"):
                 continue
             files.append(md)
     return files

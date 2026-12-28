@@ -1,0 +1,54 @@
+name: Bug report
+description: Something does not work as documented or as the Gateway API specifies
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a security vulnerability, do not open an issue. [Report it privately](https://github.com/minkgw/minkgw/security/advisories/new).
+        Remove secrets, tokens and private keys from everything you paste here.
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the exact response, status condition or log line.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest Gateway, routes and Services that show it, and the request you send.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: minkgw version
+      description: The chart version from `helm list -n minkgw`, or the image tag.
+      placeholder: 0.8.2
+    validations:
+      required: true
+  - type: input
+    id: kubernetes
+    attributes:
+      label: Kubernetes version and distribution
+      placeholder: v1.37.2, k3s
+    validations:
+      required: true
+  - type: input
+    id: gateway-api
+    attributes:
+      label: Gateway API CRD version and channel
+      placeholder: v1.7.1, experimental
+  - type: textarea
+    id: details
+    attributes:
+      label: Logs, status and Helm values
+      description: |
+        For example `kubectl get gateway,httproute -A -o yaml` for the affected objects, and the logs of the controller and of the Gateway's dataplane.
