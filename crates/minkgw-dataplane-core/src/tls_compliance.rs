@@ -436,13 +436,15 @@ fn rule_set_allows_cipher_suite(rs: &CompiledRuleSet, suite: CipherSuite) -> boo
     rs.provider.cipher_suites.iter().any(|s| s.suite() == suite)
 }
 
-fn rule_set_allows_cipher_suite_for_key(
+fn rule_set_allows_cipher_suite_for_version(
     rs: &CompiledRuleSet,
     suite: CipherSuite,
+    version: ProtocolVersion,
     resolved_key_alg: Option<SignatureAlgorithm>,
 ) -> bool {
     rs.provider.cipher_suites.iter().any(|s| {
         s.suite() == suite
+            && s.version().version == version
             && resolved_key_alg.is_none_or(|alg| s.usable_for_signature_algorithm(alg))
     })
 }
@@ -450,9 +452,17 @@ fn rule_set_allows_cipher_suite_for_key(
 /// Evaluate a [`ClientHelloSummary`] against an **effective `enforce ∩ audit`**
 /// [`CompiledRuleSet`].
 ///
+/// Restricts cipher-suite overlap to the protocol version that `rustls` will
+/// select from `audit_rule_set.protocol_versions` (TLS 1.3 first when offered
+/// and enabled; otherwise TLS 1.2), matching `rustls`'s negotiation behavior.
+/// Because `rustls 0.23` exposes no `supported_versions()` accessor on
+/// `ClientHello`, `offers_tls13` is a hint inferred from TLS 1.3 cipher suites;
+/// callers with post-handshake access should confirm the negotiated version on
+/// handshake success.
+///
 /// When `resolved_key_alg` is provided, TLS 1.2 cipher suites are only counted
-/// if usable with the resolved listener key's algorithm (matching `rustls`
-/// negotiation; TLS 1.3 suites are usable with any key type).
+/// if usable with the resolved listener key's algorithm (TLS 1.3 suites are
+/// usable with any key type).
 ///
 /// Records a violation for a dimension **only when the offered set contains zero
 /// allowed members**: e.g. `[secp256r1, X25519]` is NOT flagged when `X25519` is
@@ -493,12 +503,30 @@ pub fn evaluate_client_hello_audit(
         ));
     }
 
+    let server_allows_tls13 = audit_rule_set
+        .protocol_versions
+        .iter()
+        .any(|v| v.version == ProtocolVersion::TLSv1_3);
+    let server_allows_tls12 = audit_rule_set
+        .protocol_versions
+        .iter()
+        .any(|v| v.version == ProtocolVersion::TLSv1_2);
+    let effective_version = if server_allows_tls13 && (summary.offers_tls13 || !server_allows_tls12)
+    {
+        ProtocolVersion::TLSv1_3
+    } else {
+        ProtocolVersion::TLSv1_2
+    };
+
     if summary.offered_any_cipher_suite
-        && !summary
-            .cipher_suites
-            .iter()
-            .copied()
-            .any(|c| rule_set_allows_cipher_suite_for_key(audit_rule_set, c, resolved_key_alg))
+        && !summary.cipher_suites.iter().copied().any(|c| {
+            rule_set_allows_cipher_suite_for_version(
+                audit_rule_set,
+                c,
+                effective_version,
+                resolved_key_alg,
+            )
+        })
     {
         violations.push((
             ViolationReason::CipherSuite,
@@ -2271,5 +2299,56 @@ subjectAltName=DNS:sigattr.local
                 version.version
             );
         }
+    }
+
+    #[test]
+    fn audit_client_hello_checks_cipher_overlap_within_selected_protocol_version() {
+        // Mixed-version ClientHello matching classify_client_hello_parses_real_wire_record:
+        // offers TLS 1.3 AES-256 (0x1302) and TLS 1.2 ECDHE-ECDSA-AES-256 (0xc02c).
+        let mixed_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            ],
+        );
+        // TLS 1.2-only control offering only 0xc02c.
+        let tls12_only_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
+        );
+        // Policy allows TLS 1.2+ with TLS 1.3 AES-128 (0x1301) and TLS 1.2 0xc02c.
+        // Rustls selects TLS 1.3 for mixed_summary and finds NO common TLS 1.3 suite.
+        let policy = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec![
+                "TLS13_AES_128_GCM_SHA256".to_string(),
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mixed_violations =
+            evaluate_client_hello_audit(&mixed_summary, &policy, Some(SignatureAlgorithm::ECDSA));
+        assert!(
+            mixed_violations
+                .iter()
+                .any(|(reason, _)| *reason == ViolationReason::CipherSuite),
+            "mixed-version offer must flag cipher_suite when selected TLS 1.3 has no common suite: {mixed_violations:?}"
+        );
+        assert!(
+            evaluate_client_hello_audit(
+                &tls12_only_summary,
+                &policy,
+                Some(SignatureAlgorithm::ECDSA)
+            )
+            .is_empty(),
+            "TLS 1.2-only offer sharing 0xc02c must succeed with zero violations"
+        );
     }
 }

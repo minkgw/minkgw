@@ -1362,6 +1362,7 @@ fn chain_valid_without_policy(
 /// Only when the chain fails stock verification against `compliant_anchors` yet
 /// succeeds against `unfiltered_anchors` was the rejection caused by a filtered
 /// trust anchor; issuer-signature-only failures stay `reason: None`.
+#[allow(clippy::too_many_arguments)]
 fn reclassify_filtered_anchor_error(
     policy_err: TlsError,
     end_entity: &CertificateDer<'_>,
@@ -1369,11 +1370,19 @@ fn reclassify_filtered_anchor_error(
     now: UnixTime,
     compliant_anchors: &[TrustAnchor<'static>],
     unfiltered_anchors: &[TrustAnchor<'static>],
+    unfiltered_already_valid: bool,
     usage: impl webpki::ExtendedKeyUsageValidator + Copy,
 ) -> TlsError {
     if extract_tls_policy_rejection_reason(&policy_err).is_none()
         && !chain_valid_without_policy(end_entity, intermediates, now, compliant_anchors, usage)
-        && chain_valid_without_policy(end_entity, intermediates, now, unfiltered_anchors, usage)
+        && (unfiltered_already_valid
+            || chain_valid_without_policy(
+                end_entity,
+                intermediates,
+                now,
+                unfiltered_anchors,
+                usage,
+            ))
     {
         let msg =
             extract_tls_policy_rejection(&policy_err).unwrap_or_else(|| policy_err.to_string());
@@ -1557,6 +1566,7 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                     now,
                     &self.compliant_anchors,
                     &self.unfiltered_anchors,
+                    false,
                     webpki::KeyUsage::client_auth(),
                 )
             })?;
@@ -1610,6 +1620,7 @@ impl ClientCertVerifier for PolicyClientCertVerifier {
                         now,
                         &self.compliant_anchors,
                         &self.unfiltered_anchors,
+                        true,
                         webpki::KeyUsage::client_auth(),
                     ))
                 } else {
@@ -1957,6 +1968,7 @@ impl ServerCertVerifier for PolicyServerCertVerifier {
                         now,
                         compliant_anchors,
                         unfiltered_anchors,
+                        false,
                         webpki::KeyUsage::server_auth(),
                     )
                 })?;
