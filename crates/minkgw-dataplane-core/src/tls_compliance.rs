@@ -939,6 +939,23 @@ pub fn record_backend_config_build_failure(
     }
 }
 
+/// Record a controller-blocked Gateway backend client certificate
+/// (`GatewayBackendTls.cert_blocked == true`) uniformly across HTTPRoute,
+/// `TLSRoute` `Terminate`, `RequestMirror`, and `ext_authz`.
+#[cold]
+pub fn record_controller_blocked_client_cert(
+    recorder: &TlsComplianceRecorder,
+    backend_service: Option<&str>,
+    backend_port: Option<u16>,
+    sni: Option<&str>,
+) {
+    let err = crate::tls::BackendTlsConfigError::ClientCertBlockedByPolicy {
+        blocked_alg: None,
+        message: "Gateway backend client certificate is blocked by TLS crypto policy".to_string(),
+    };
+    record_backend_config_build_failure(recorder, &err, backend_service, backend_port, sni);
+}
+
 // ---------------------------------------------------------------------------
 // Structured compliance logging (token bucket clocked by tokio::time::Instant)
 // ---------------------------------------------------------------------------

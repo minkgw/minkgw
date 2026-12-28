@@ -1531,7 +1531,6 @@ impl ProxyService {
                 audit: plan.audit_backend.clone(),
                 enforce_epoch: plan.backend_enforce_epoch.clone(),
                 policy_key: plan.backend_tls_policy_key,
-                client_cert_blocked: false,
                 backend_service: Some(Arc::clone(&plan.service_name)),
                 backend_port: Some(plan.port),
             });

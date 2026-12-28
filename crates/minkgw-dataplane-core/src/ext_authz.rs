@@ -463,10 +463,14 @@ impl ExtAuthzClient {
         let policy_key = snap.backend_tls_policy_key();
         self.evict_superseded_policy_at(policy_key, snap.policy_generation);
 
-        if tls_info.is_some() && snap.backend_client_cert_blocked {
-            metrics.tls_compliance.record_handshake_failure(
-                crate::tls_compliance::TlsDirection::Backend,
-                crate::tls_compliance::FailureReason::ClientCertKey,
+        if let Some(info) = tls_info.as_deref()
+            && snap.backend_client_cert_blocked
+        {
+            crate::tls_compliance::record_controller_blocked_client_cert(
+                &metrics.tls_compliance,
+                Some(&filter.service_name),
+                Some(filter.port),
+                Some(info.hostname.as_ref()),
             );
             warn!(
                 "Gateway backend client certificate is blocked by TLS crypto policy; failing closed with 502 for ext_authz backend {}/{}:{}",
@@ -526,47 +530,51 @@ impl ExtAuthzClient {
                 snap.backend_client_cert_blocked,
             ),
         );
-        let tls_phase = tls_info
-            .is_some()
-            .then(crate::tls_compliance::TlsHandshakePhase::new);
-        let channel = match tokio::time::timeout_at(
-            tokio_deadline,
-            self.get_or_connect_channel(
-                addr,
-                cache_key,
-                policy_key,
-                &filter.service_name,
-                filter.port,
-                tls_info.as_deref(),
-                client_identity,
-                enforce,
-                audit,
-                snap.backend_enforce_epoch.clone(),
-                Arc::clone(&metrics.tls_compliance),
-                tls_phase.clone(),
-            ),
-        )
-        .await
-        {
-            Ok(Ok(ch)) => ch,
-            Ok(Err(why)) => {
-                warn!(
-                    "ext_authz connect/TLS setup failed for {}/{}:{} ({addr}): {why}",
-                    filter.service_namespace, filter.service_name, filter.port
-                );
-                self.channels.remove(&cache_key);
-                return ("error", AuthDecision::Deny(Reply::empty(502)));
-            }
-            Err(_) => {
-                if let Some(phase) = tls_phase.as_ref() {
-                    phase.record_timeout_if_in_flight(&metrics.tls_compliance);
+        let channel = if let Some(ch) = self.lookup_cached_channel(cache_key, policy_key) {
+            ch
+        } else {
+            let tls_phase = tls_info
+                .is_some()
+                .then(crate::tls_compliance::TlsHandshakePhase::new);
+            match tokio::time::timeout_at(
+                tokio_deadline,
+                self.get_or_connect_channel(
+                    addr,
+                    cache_key,
+                    policy_key,
+                    &filter.service_name,
+                    filter.port,
+                    tls_info.as_deref(),
+                    client_identity,
+                    enforce,
+                    audit,
+                    snap.backend_enforce_epoch.clone(),
+                    Arc::clone(&metrics.tls_compliance),
+                    tls_phase.clone(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(ch)) => ch,
+                Ok(Err(why)) => {
+                    warn!(
+                        "ext_authz connect/TLS setup failed for {}/{}:{} ({addr}): {why}",
+                        filter.service_namespace, filter.service_name, filter.port
+                    );
+                    self.channels.remove(&cache_key);
+                    return ("error", AuthDecision::Deny(Reply::empty(502)));
                 }
-                warn!(
-                    "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
-                    remaining, filter.service_namespace, filter.service_name, filter.port
-                );
-                self.channels.remove(&cache_key);
-                return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+                Err(_) => {
+                    if let Some(phase) = tls_phase.as_ref() {
+                        phase.record_timeout_if_in_flight(&metrics.tls_compliance);
+                    }
+                    warn!(
+                        "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
+                        remaining, filter.service_namespace, filter.service_name, filter.port
+                    );
+                    self.channels.remove(&cache_key);
+                    return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+                }
             }
         };
 
@@ -639,6 +647,23 @@ impl ExtAuthzClient {
         }
     }
 
+    fn lookup_cached_channel(
+        &self,
+        cache_key: (SocketAddr, u64),
+        policy_key: u64,
+    ) -> Option<Channel> {
+        let now = tokio::time::Instant::now();
+        if let Some(mut cached) = self.channels.get_mut(&cache_key) {
+            if !cached.is_tls || cached.policy_key == policy_key {
+                cached.last_used = now;
+                return Some(cached.channel.clone());
+            }
+            drop(cached);
+            self.channels.remove(&cache_key);
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn get_or_connect_channel(
         &self,
@@ -655,15 +680,10 @@ impl ExtAuthzClient {
         recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
         tls_phase: Option<crate::tls_compliance::TlsHandshakePhase>,
     ) -> Result<Channel, String> {
-        let now = tokio::time::Instant::now();
-        if let Some(mut cached) = self.channels.get_mut(&cache_key) {
-            if !cached.is_tls || cached.policy_key == policy_key {
-                cached.last_used = now;
-                return Ok(cached.channel.clone());
-            }
-            drop(cached);
-            self.channels.remove(&cache_key);
+        if let Some(ch) = self.lookup_cached_channel(cache_key, policy_key) {
+            return Ok(ch);
         }
+        let now = tokio::time::Instant::now();
         if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
             // Policy eviction is owned solely by `evict_superseded_policy_at`
             // under `policy_transition_lock`; keep cache pruning TTL-only so a
@@ -3256,6 +3276,64 @@ mod tests {
                 .get(),
             1,
             "silent ext_authz TLS peer must increment backend TLS timeout failure exactly once"
+        );
+
+        // 3. Successful TLS (ALPN h2) followed by stalled HTTP/2 setup -> backend/timeout stays 1.
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec!["auth.timeout.local".to_string()]).unwrap();
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let mut srv_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![rustls::pki_types::CertificateDer::from(
+                        leaf_cert.der().to_vec(),
+                    )],
+                    rustls::pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
+                )
+                .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let h2_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let _h2_stall = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = h2_listener.accept().await {
+                if let Ok(tls) = h2_acceptor.accept(sock).await {
+                    held.push(tls);
+                }
+            }
+        });
+        let h2_tls = BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("auth.timeout.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }));
+        let snap_h2 = snapshot_with_backend("auth", "bridge", 9001, Some(h2_addr), Some(h2_tls));
+        let decision3 = client
+            .check_with_deadline(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap_h2,
+                &metrics,
+                Some(clock::now() + Duration::from_millis(200)),
+            )
+            .await;
+        assert!(matches!(decision3, AuthDecision::Deny(r) if r.status == 504));
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "timeout"])
+                .get(),
+            1,
+            "stalled HTTP/2 setup after successful TLS handshake must NOT increment backend TLS timeout failure"
         );
     }
 }

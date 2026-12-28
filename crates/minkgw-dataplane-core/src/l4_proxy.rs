@@ -1647,20 +1647,13 @@ async fn handle_l4_connection(
                                 Ok(pair) => pair,
                                 Err(e) => {
                                     if let Some(rec) = recorder {
-                                        if cfg.client_cert_blocked {
-                                            rec.record_handshake_failure(
-                                                crate::tls_compliance::TlsDirection::Backend,
-                                                crate::tls_compliance::FailureReason::ClientCertKey,
-                                            );
-                                        } else {
-                                            crate::tls_compliance::record_backend_config_build_failure(
-                                                rec,
-                                                &e,
-                                                Some(&service),
-                                                Some(backend_port),
-                                                Some(info.hostname.as_ref()),
-                                            );
-                                        }
+                                        crate::tls_compliance::record_backend_config_build_failure(
+                                            rec,
+                                            &e,
+                                            Some(&service),
+                                            Some(backend_port),
+                                            Some(info.hostname.as_ref()),
+                                        );
                                     }
                                     return Err(format!(
                                         "failed to build BackendTLSPolicy client config for {}/{}:{}: {}",

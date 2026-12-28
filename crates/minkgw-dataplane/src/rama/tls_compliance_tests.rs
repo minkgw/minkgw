@@ -2624,3 +2624,276 @@ async fn stalled_tcp_connect_and_unusable_ca_bundle_attribution() {
         "unusable CA bundle must NOT record a policy violation"
     );
 }
+
+#[tokio::test]
+async fn controller_blocked_backend_client_cert_counted_across_all_four_paths() {
+    let front_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let term_srv = issue_with_alg(
+        "term.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let backend_srv = issue_with_alg(
+        "backend.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let p256_client = issue_with_alg(
+        "gw-client",
+        &PKCS_ECDSA_P256_SHA256,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    );
+
+    let enforce_p256 = || GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: Some(block_p256_rule()),
+        audit: None,
+        enforce_policy_digest: "enf-ctrl-blocked-01".into(),
+        audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+    };
+
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let _accept_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = backend_listener.accept().await {
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let assert_counts = |m: &ProxyMetrics, path: &str| {
+        assert_eq!(
+            m.tls_handshake_failures_total
+                .with_label_values(&["backend", "client_cert_key"])
+                .get(),
+            1,
+            "{path}: expected backend/client_cert_key failure == 1"
+        );
+        assert_eq!(
+            m.tls_policy_violations_total
+                .with_label_values(&["backend", "rejected", "client_cert_key", "other"])
+                .get(),
+            1,
+            "{path}: expected backend/rejected/client_cert_key/other violation == 1"
+        );
+    };
+
+    // 1. HTTPRoute with GatewayBackendTls.cert_blocked = true.
+    let (m_http_val, _r1) = ProxyMetrics::isolated();
+    let m_http = Arc::new(m_http_val);
+    let s_http = make_proxy_state(&m_http);
+    let mut cfg_http = https_config(
+        443,
+        &front_srv,
+        backend_addr,
+        Some(enforce_p256()),
+        None,
+        Some(&backend_srv),
+        Some(&p256_client),
+    );
+    cfg_http.gateway_backend_tls[0].cert_blocked = true;
+    apply_config_with_recorder(cfg_http, &s_http, Some(&m_http.tls_compliance)).unwrap();
+    let front_http = spawn_https_frontend(Arc::clone(&s_http), Arc::clone(&m_http), 443).await;
+    let cli_cfg = client_config_with_groups(
+        &front_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let mut tls = TlsConnector::from(cli_cfg)
+        .connect(name, TcpStream::connect(front_http).await.unwrap())
+        .await
+        .unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = tls.read_to_end(&mut buf).await;
+    assert!(String::from_utf8_lossy(&buf).contains("502"));
+    assert_counts(&m_http, "HTTPRoute");
+
+    // 2. TLSRoute Terminate with GatewayBackendTls.cert_blocked = true.
+    let (m_tls_val, _r2) = ProxyMetrics::isolated();
+    let m_tls = Arc::new(m_tls_val);
+    let s_tls = make_proxy_state(&m_tls);
+    let term_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let cfg_tls = CompiledConfig {
+        version: 1,
+        schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+        listeners: vec![Listener {
+            name: "tls-term".to_string(),
+            port: u32::from(term_port),
+            protocol: "TLS".to_string(),
+            hostname: "term.example.com".to_string(),
+            ..Default::default()
+        }],
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            listener_name: "tls-term".to_string(),
+            listener_port: u32::from(term_port),
+            listener_hostname: "term.example.com".to_string(),
+            sni_hostnames: vec!["term.example.com".to_string()],
+            route_hostnames: vec!["term.example.com".to_string()],
+            backend_namespace: "default".to_string(),
+            backend_service: "app".to_string(),
+            backend_port: u32::from(backend_addr.port()),
+            tls_mode: "Terminate".to_string(),
+            cert_pem: term_srv.cert_pem.clone(),
+            key_pem: term_srv.key_pem.clone(),
+            ..Default::default()
+        }],
+        backends: vec![BackendGroup {
+            service_namespace: "default".to_string(),
+            service_name: "app".to_string(),
+            port: u32::from(backend_addr.port()),
+            endpoints: vec![BackendEndpoint {
+                address: backend_addr.ip().to_string(),
+                port: u32::from(backend_addr.port()),
+            }],
+            backend_tls: Some(BackendTlsConfig {
+                ca_cert_pem: backend_srv.ca_pem.clone(),
+                hostname: "backend.example.com".to_string(),
+                ..Default::default()
+            }),
+        }],
+        gateway_backend_tls: vec![GatewayBackendTls {
+            gateway_namespace: String::new(),
+            gateway_name: String::new(),
+            cert_pem: p256_client.cert_pem.clone(),
+            key_pem: p256_client.key_pem.clone(),
+            cert_blocked: true,
+        }],
+        gateway_tls_crypto_policies: vec![enforce_p256()],
+        ..Default::default()
+    };
+    apply_config_with_recorder(cfg_tls, &s_tls, Some(&m_tls.tls_compliance)).unwrap();
+    let (http_tx, _http_rx) = mpsc::channel(4);
+    let (https_tx, _https_rx) = mpsc::channel(4);
+    let drain = Drain::default();
+    let l4_task = tokio::spawn(run_l4_proxy_with_recorder(
+        s_tls.l4_config.clone(),
+        s_tls.lbs.clone(),
+        Handoffs {
+            http: http_tx,
+            https: https_tx,
+        },
+        drain.clone(),
+        Some(Arc::clone(&m_tls.tls_compliance)),
+    ));
+    let term_addr: SocketAddr = (Ipv4Addr::LOCALHOST, term_port).into();
+    let term_cli_cfg = client_config_with_groups(
+        &term_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let term_name = ServerName::try_from("term.example.com".to_string()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(tcp) = TcpStream::connect(term_addr).await {
+                let _ = TlsConnector::from(term_cli_cfg.clone())
+                    .connect(term_name.clone(), tcp)
+                    .await;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    for _ in 0..50 {
+        if m_tls
+            .tls_handshake_failures_total
+            .with_label_values(&["backend", "client_cert_key"])
+            .get()
+            == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drain.start();
+    let _ = tokio::time::timeout(Duration::from_secs(2), l4_task).await;
+    assert_counts(&m_tls, "TLSRoute Terminate");
+
+    // 3. Mirror with backend_client_cert_blocked = true.
+    struct EmptyHeaders;
+    impl RequestHeaders for EmptyHeaders {
+        fn get(&self, _name: &str) -> Option<&[u8]> {
+            None
+        }
+        fn for_each(&self, _f: &mut dyn FnMut(&str, &[u8])) {}
+    }
+    let (m_mir_val, _r3) = ProxyMetrics::isolated();
+    let snap = s_http.snapshot.load();
+    assert!(snap.backend_client_cert_blocked);
+    let target = MirrorTarget {
+        service_namespace: Arc::from("default"),
+        service_name: Arc::from("app"),
+        port: backend_addr.port(),
+        numerator: 1,
+        denominator: 1,
+    };
+    assert!(
+        select_mirrors(
+            &[target],
+            "GET",
+            "/",
+            "app.example.com",
+            &EmptyHeaders,
+            &snap,
+            &m_mir_val,
+        )
+        .is_empty()
+    );
+    assert_counts(&m_mir_val, "Mirror");
+
+    // 4. ext_authz with backend_client_cert_blocked = true.
+    let (m_ea_val, _r4) = ProxyMetrics::isolated();
+    let ea_client = ExtAuthzClient::new();
+    let ea_filter = ExternalAuthFilter::from_proto(&minkgw_types::ExternalAuthConfig {
+        protocol: "GRPC".to_string(),
+        service_namespace: "default".to_string(),
+        service_name: "app".to_string(),
+        port: u32::from(backend_addr.port()),
+        ..Default::default()
+    });
+    let hdrs = EmptyHeaders;
+    let input = AuthCheckInput {
+        method: "GET",
+        path_and_query: "/",
+        host: "app.example.com",
+        socket_is_tls: true,
+        protocol: "HTTP/1.1",
+        headers: &hdrs,
+        body: None,
+        peer_addr: None,
+        local_addr: None,
+        local_port: 8443,
+        sni: Some("app.example.com"),
+        client_cert: None,
+        traceparent: None,
+        time: std::time::SystemTime::now(),
+    };
+    let decision = ea_client
+        .check(&ea_filter, AuthPhase::PreRouting, &input, &snap, &m_ea_val)
+        .await;
+    assert!(matches!(
+        decision,
+        minkgw_dataplane_core::ext_authz::AuthDecision::Deny(r) if r.status == 502
+    ));
+    assert_counts(&m_ea_val, "ext_authz");
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "controller-blocked backend client cert must fail closed before dialing on all 4 paths"
+    );
+}

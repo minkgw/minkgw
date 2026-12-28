@@ -313,9 +313,11 @@ fn resolve(
     };
     if snap.backend_client_cert_blocked {
         if let Some(rec) = recorder {
-            rec.record_handshake_failure(
-                crate::tls_compliance::TlsDirection::Backend,
-                crate::tls_compliance::FailureReason::ClientCertKey,
+            crate::tls_compliance::record_controller_blocked_client_cert(
+                rec,
+                Some(service.as_ref()),
+                Some(port),
+                Some(info.hostname.as_ref()),
             );
         }
         return Err(Failure::InvalidTls(

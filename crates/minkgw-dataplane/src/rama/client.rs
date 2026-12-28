@@ -155,7 +155,6 @@ pub struct UpstreamTlsRequest {
     pub audit: Option<Arc<CompiledRuleSet>>,
     pub enforce_epoch: Option<Arc<minkgw_dataplane_core::tls_compliance::StalePolicyEpoch>>,
     pub policy_key: u64,
-    pub client_cert_blocked: bool,
     pub backend_service: Option<Arc<str>>,
     pub backend_port: Option<u16>,
 }
@@ -1009,17 +1008,6 @@ impl Upstream {
         target: UpstreamTarget,
         tls_req: &UpstreamTlsRequest,
     ) -> Result<(ServerName<'static>, CachedBackendTlsConfig), BoxError> {
-        if tls_req.client_cert_blocked {
-            if let Some(rec) = self.compliance.as_ref() {
-                rec.record_handshake_failure(
-                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
-                    minkgw_dataplane_core::tls_compliance::FailureReason::ClientCertKey,
-                );
-            }
-            return Err(Box::new(TlsPolicyError(
-                "Gateway backend client certificate is blocked by TLS crypto policy; refusing upstream TLS connection".to_string(),
-            )));
-        }
         let server_name = if tls_req.server_name.is_empty() {
             ServerName::from(target.addr.ip())
         } else {
@@ -2892,7 +2880,6 @@ mod tests {
                     audit: None,
                     enforce_epoch: None,
                     policy_key: 0,
-                    client_cert_blocked: false,
                     backend_service: None,
                     backend_port: None,
                 });
@@ -3158,7 +3145,6 @@ mod tests {
                 audit: None,
                 enforce_epoch: None,
                 policy_key: policy_key_a,
-                client_cert_blocked: false,
                 backend_service: None,
                 backend_port: None,
             });
@@ -3322,15 +3308,34 @@ mod tests {
             .uri(format!("https://{addr}/"))
             .body(Body::empty())
             .unwrap();
+        let (_p256_cli_ca, p256_cli_cert, p256_cli_key, _p256_cli_pem) =
+            issue(&PKCS_ECDSA_P256_SHA256, "gw-client-p256", true);
+        let p256_cli_id = Arc::new(minkgw_dataplane_core::router::ClientIdentity::new(
+            vec![p256_cli_cert],
+            p256_cli_key,
+        ));
+        let block_p256 = Arc::new(
+            CompiledTlsPolicy::compile_from_proto(&minkgw_types::GatewayTlsCryptoPolicy {
+                gateway_namespace: "ns".into(),
+                gateway_name: "gw".into(),
+                enforce_policy_digest: "enf-p256".into(),
+                enforce: Some(minkgw_types::TlsCryptoRuleSet {
+                    min_tls_version: "TLS1_2".into(),
+                    blocked_key_algorithms: vec!["P-256".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
         req.extensions().insert(UpstreamTlsRequest {
             server_name: "backend.test".into(),
             mode: UpstreamTlsMode::Unverified,
-            client_identity: None,
-            enforce: None,
+            client_identity: Some(p256_cli_id),
+            enforce: block_p256.enforce_backend.clone(),
             audit: None,
             enforce_epoch: None,
             policy_key: 99,
-            client_cert_blocked: true,
             backend_service: None,
             backend_port: None,
         });
@@ -3423,7 +3428,6 @@ mod tests {
             audit: None,
             enforce_epoch: None,
             policy_key: 0,
-            client_cert_blocked: false,
             backend_service: None,
             backend_port: None,
         });
@@ -3460,7 +3464,6 @@ mod tests {
             audit: None,
             enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
-            client_cert_blocked: false,
             backend_service: None,
             backend_port: None,
         });
@@ -3568,7 +3571,6 @@ mod tests {
             audit: None,
             enforce_epoch: None,
             policy_key: block_p256.backend_enforce_key(),
-            client_cert_blocked: false,
             backend_service: None,
             backend_port: None,
         });
@@ -3664,7 +3666,6 @@ mod tests {
                 audit: None,
                 enforce_epoch: None,
                 policy_key: p384_sig_only.backend_enforce_key(),
-                client_cert_blocked: false,
                 backend_service: None,
                 backend_port: None,
             });

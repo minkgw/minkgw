@@ -704,6 +704,12 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         None => None,
     };
     if (backend_tls.is_some() || pr.upstream_tls) && snap.backend_client_cert_blocked {
+        crate::tls_compliance::record_controller_blocked_client_cert(
+            &metrics.tls_compliance,
+            Some(service_name.as_ref()),
+            Some(port),
+            backend_tls.as_deref().map(|b| b.hostname.as_ref()),
+        );
         log::warn!(
             "Gateway backend client certificate is blocked by TLS crypto policy; rejecting request to {}/{}:{} with 502",
             service_namespace,
