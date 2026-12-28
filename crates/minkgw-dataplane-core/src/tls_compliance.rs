@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use minkgw_types::spki::CertKeyAlgorithm;
-use minkgw_types::tls_policy_schema::{DIGEST_DEFAULT, TLS1_3};
+use minkgw_types::tls_policy_schema::DIGEST_DEFAULT;
 use prometheus::IntGauge;
 use rustls::server::ClientHello;
 use rustls::{
@@ -475,7 +475,16 @@ pub fn evaluate_client_hello_audit(
 ) -> Vec<(ViolationReason, &'static str)> {
     let mut violations = Vec::new();
 
-    if audit_rule_set.rule_set.min_tls_version == TLS1_3 && !summary.offers_tls13 {
+    let server_allows_tls13 = audit_rule_set
+        .protocol_versions
+        .iter()
+        .any(|v| v.version == ProtocolVersion::TLSv1_3);
+    let server_allows_tls12 = audit_rule_set
+        .protocol_versions
+        .iter()
+        .any(|v| v.version == ProtocolVersion::TLSv1_2);
+
+    if !server_allows_tls12 && !summary.offers_tls13 {
         violations.push((ViolationReason::TlsVersion, "TLSv1.2"));
     }
 
@@ -503,14 +512,6 @@ pub fn evaluate_client_hello_audit(
         ));
     }
 
-    let server_allows_tls13 = audit_rule_set
-        .protocol_versions
-        .iter()
-        .any(|v| v.version == ProtocolVersion::TLSv1_3);
-    let server_allows_tls12 = audit_rule_set
-        .protocol_versions
-        .iter()
-        .any(|v| v.version == ProtocolVersion::TLSv1_2);
     let effective_version = if server_allows_tls13 && (summary.offers_tls13 || !server_allows_tls12)
     {
         ProtocolVersion::TLSv1_3
@@ -546,10 +547,15 @@ fn attribute_peer_incompatible(
     summary: Option<&ClientHelloSummary>,
     enforce: Option<&CompiledRuleSet>,
 ) -> FailureReason {
-    // Prefer TLS version mismatch when `enforce` requires TLS 1.3 and the client
-    // offered no TLS 1.3 suites (rustls often surfaces this as NoCipherSuitesInCommon).
+    // Prefer TLS version mismatch when `enforce`'s effective `protocol_versions`
+    // exclude TLS 1.2 (e.g. `min_tls_version: TLS1_3` or TLS 1.3-only suites)
+    // and the client offered no TLS 1.3 suites (rustls often surfaces this as
+    // `NoCipherSuitesInCommon`).
     if let (Some(summary), Some(enforce)) = (summary, enforce)
-        && enforce.rule_set.min_tls_version == TLS1_3
+        && !enforce
+            .protocol_versions
+            .iter()
+            .any(|v| v.version == ProtocolVersion::TLSv1_2)
         && !summary.offers_tls13
     {
         return FailureReason::TlsVersion;
@@ -1334,8 +1340,7 @@ pub fn audit_negotiated_backend_params(
     };
 
     if let Some(ver) = protocol_version
-        && audit.rule_set.min_tls_version == TLS1_3
-        && ver != ProtocolVersion::TLSv1_3
+        && !audit.protocol_versions.iter().any(|pv| pv.version == ver)
     {
         recorder.record_violation(&make_event(
             ViolationReason::TlsVersion,
@@ -2590,6 +2595,85 @@ subjectAltName=DNS:sigattr.local
             )
             .is_empty(),
             "TLS 1.2-only offer sharing 0xc02c must succeed with zero violations"
+        );
+    }
+
+    #[test]
+    fn tls12_excluded_by_cipher_suites_flags_tls_version_across_helpers() {
+        let policy = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec!["TLS13_AES_256_GCM_SHA384".to_string()],
+            ..Default::default()
+        })
+        .expect("min_tls_version=TLS1_2 with TLS 1.3-only cipher suite compiles");
+        assert!(
+            !policy
+                .protocol_versions
+                .iter()
+                .any(|v| v.version == ProtocolVersion::TLSv1_2),
+            "effective protocol_versions must exclude TLS 1.2"
+        );
+
+        let tls12_summary = ClientHelloSummary {
+            sni: Some("app.example.com".to_string()),
+            offers_tls13: false,
+            offered_any_named_group: true,
+            has_named_groups_ext: true,
+            named_groups: vec![NamedGroup::X25519],
+            sample_named_group_label: "x25519",
+            offered_any_signature_scheme: true,
+            signature_schemes: vec![SignatureScheme::ECDSA_NISTP384_SHA384],
+            sample_signature_scheme_label: "ecdsa_secp384r1_sha384",
+            offered_any_cipher_suite: true,
+            cipher_suites: vec![CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
+            sample_cipher_suite_label: "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        };
+
+        // 1. evaluate_client_hello_audit directly emits ViolationReason::TlsVersion.
+        let ch_violations =
+            evaluate_client_hello_audit(&tls12_summary, &policy, Some(SignatureAlgorithm::ECDSA));
+        assert!(
+            ch_violations
+                .iter()
+                .any(|(reason, alg)| *reason == ViolationReason::TlsVersion && *alg == "TLSv1.2"),
+            "expected ViolationReason::TlsVersion for TLSv1.2, got {ch_violations:?}"
+        );
+
+        // 2. attribute_peer_incompatible attributes NoCipherSuitesInCommon as TlsVersion.
+        assert_eq!(
+            attribute_peer_incompatible(
+                &PeerIncompatible::NoCipherSuitesInCommon,
+                Some(&tls12_summary),
+                Some(&policy),
+            ),
+            FailureReason::TlsVersion
+        );
+
+        // 3. audit_negotiated_backend_params emits ViolationReason::TlsVersion for TLSv1.2.
+        let (metrics, _reg) = crate::metrics::ProxyMetrics::isolated();
+        let ctx = BackendAuditContext {
+            backend_service: Some("svc"),
+            backend_port: Some(8443),
+            sni: Some("backend.example.com"),
+            peer_ip: None,
+            client_identity_info: None,
+            client_identity_leaf_der: None,
+        };
+        audit_negotiated_backend_params(
+            &policy,
+            &metrics.tls_compliance,
+            Some(ProtocolVersion::TLSv1_2),
+            Some(NamedGroup::X25519),
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
+            &ctx,
+        );
+        assert_eq!(
+            metrics
+                .tls_policy_violations_total
+                .with_label_values(&["backend", "audited", "tls_version", "TLSv1.2"])
+                .get(),
+            1,
+            "audit_negotiated_backend_params must flag TLSv1.2 when excluded by cipher_suites"
         );
     }
 }

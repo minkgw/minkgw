@@ -100,7 +100,7 @@ All 6 tests use `ProxyMetrics::isolated()` for parallel/process isolation:
 
 Measured split across `minkgw-dataplane-core` (`761791666bbf9803` vs `108dc2a3b46e991b`) and `minkgw-controller` (`92a9d0ff18049d8a` vs `38faea0ea64a458b`, `perf-gate.py` `measure()`):
 
-| Crate | Scenario | Baseline (`9db811d`) | Current (`81e8486`) | Delta | Budget | Verdict |
+| Crate | Scenario | Baseline (`9db811d`) | Pre-rebase (`81e8486`; refresh from PR 3b CI) | Delta | Budget | Verdict |
 |---|---|---:|---:|---:|---:|---|
 | `minkgw-controller` | `compile_config` | `73,092,125` | `73,019,674` | `-0.10%` | `≤ +5%` | PASS |
 | `minkgw-dataplane-core` | `plan_request_exact` | `1,571,011` | `1,617,011` | `+2.93%` | `≤ +5%` | PASS |
