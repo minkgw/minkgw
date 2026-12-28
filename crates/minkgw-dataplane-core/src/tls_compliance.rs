@@ -15,7 +15,8 @@ use minkgw_types::tls_policy_schema::{DIGEST_DEFAULT, TLS1_3};
 use prometheus::IntGauge;
 use rustls::server::ClientHello;
 use rustls::{
-    CipherSuite, Error as TlsError, NamedGroup, PeerIncompatible, ProtocolVersion, SignatureScheme,
+    CipherSuite, Error as TlsError, NamedGroup, PeerIncompatible, ProtocolVersion,
+    SignatureAlgorithm, SignatureScheme,
 };
 use tokio::time::Instant;
 
@@ -33,6 +34,12 @@ pub const LOG_BUCKET_REFILL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// High bit marking a [`StalePolicyEpoch`] as superseded by a newer `enforce_policy_digest`.
 const STALE_BIT: u64 = 1 << 63;
+
+/// Maximum Unicode scalar values retained for `cert_subject_cn` in compliance logs.
+const MAX_LOG_CN_CHARS: usize = 128;
+
+/// Maximum Unicode scalar values retained for `sni` in compliance logs.
+const MAX_LOG_SNI_CHARS: usize = 255;
 
 // ---------------------------------------------------------------------------
 // Bounded label enums
@@ -429,8 +436,23 @@ fn rule_set_allows_cipher_suite(rs: &CompiledRuleSet, suite: CipherSuite) -> boo
     rs.provider.cipher_suites.iter().any(|s| s.suite() == suite)
 }
 
+fn rule_set_allows_cipher_suite_for_key(
+    rs: &CompiledRuleSet,
+    suite: CipherSuite,
+    resolved_key_alg: Option<SignatureAlgorithm>,
+) -> bool {
+    rs.provider.cipher_suites.iter().any(|s| {
+        s.suite() == suite
+            && resolved_key_alg.is_none_or(|alg| s.usable_for_signature_algorithm(alg))
+    })
+}
+
 /// Evaluate a [`ClientHelloSummary`] against an **effective `enforce ∩ audit`**
 /// [`CompiledRuleSet`].
+///
+/// When `resolved_key_alg` is provided, TLS 1.2 cipher suites are only counted
+/// if usable with the resolved listener key's algorithm (matching `rustls`
+/// negotiation; TLS 1.3 suites are usable with any key type).
 ///
 /// Records a violation for a dimension **only when the offered set contains zero
 /// allowed members**: e.g. `[secp256r1, X25519]` is NOT flagged when `X25519` is
@@ -439,6 +461,7 @@ fn rule_set_allows_cipher_suite(rs: &CompiledRuleSet, suite: CipherSuite) -> boo
 pub fn evaluate_client_hello_audit(
     summary: &ClientHelloSummary,
     audit_rule_set: &CompiledRuleSet,
+    resolved_key_alg: Option<SignatureAlgorithm>,
 ) -> Vec<(ViolationReason, &'static str)> {
     let mut violations = Vec::new();
 
@@ -475,7 +498,7 @@ pub fn evaluate_client_hello_audit(
             .cipher_suites
             .iter()
             .copied()
-            .any(|c| rule_set_allows_cipher_suite(audit_rule_set, c))
+            .any(|c| rule_set_allows_cipher_suite_for_key(audit_rule_set, c, resolved_key_alg))
     {
         violations.push((
             ViolationReason::CipherSuite,
@@ -607,7 +630,15 @@ fn attribute_tls_error(
     match tls_err {
         TlsError::NoCertificatesPresented => FailureReason::NoClientCert,
         TlsError::AlertReceived(_) => FailureReason::PeerAlert,
-        TlsError::General(_) => FailureReason::ServerCertKey,
+        TlsError::General(msg) => {
+            if msg.contains("incompatible signing key") {
+                FailureReason::SignatureScheme
+            } else if msg.contains("no server certificate") {
+                FailureReason::ServerCertKey
+            } else {
+                FailureReason::Other
+            }
+        }
         TlsError::PeerIncompatible(incompat) => {
             attribute_peer_incompatible(incompat, summary, enforce)
         }
@@ -716,6 +747,46 @@ impl TokenBucket {
     }
 }
 
+fn format_escaped_log_field(value: Option<&str>, max_chars: usize) -> String {
+    let Some(raw) = value else {
+        return "\"\"".to_string();
+    };
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{:?}", format!("{truncated}..."))
+    } else {
+        format!("{truncated:?}")
+    }
+}
+
+pub(crate) fn format_compliance_log_line(event: &ComplianceEvent, suppressed: u64) -> String {
+    format!(
+        "direction={} action={} reason={} algorithm={} suppressed={} listener_port={} backend_service={} backend_port={} sni={} peer_ip={} tls_version={} kx_group={} signature_scheme={} cert_serial={} cert_subject_cn={}",
+        event.direction.as_str(),
+        event.action.as_str(),
+        event.reason.as_str(),
+        event.algorithm,
+        suppressed,
+        event
+            .listener_port
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
+        event.backend_service.as_deref().unwrap_or(""),
+        event
+            .backend_port
+            .map(|p| p.to_string())
+            .unwrap_or_default(),
+        format_escaped_log_field(event.sni.as_deref(), MAX_LOG_SNI_CHARS),
+        event.peer_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+        event.tls_version.unwrap_or(""),
+        event.kx_group.unwrap_or(""),
+        event.signature_scheme.unwrap_or(""),
+        event.cert_serial.as_deref().unwrap_or(""),
+        format_escaped_log_field(event.cert_subject_cn.as_deref(), MAX_LOG_CN_CHARS),
+    )
+}
+
 /// Per-`(direction, reason, algorithm)` token-bucket rate limiter clocked
 /// strictly by `tokio::time::Instant` so paused-clock tests are deterministic.
 pub struct ComplianceLogger {
@@ -779,22 +850,8 @@ impl ComplianceLogger {
         if let LogDecision::Emitted { suppressed } = decision {
             log::warn!(
                 target: COMPLIANCE_LOG_TARGET,
-                "direction={} action={} reason={} algorithm={} suppressed={} listener_port={} backend_service={} backend_port={} sni={} peer_ip={} tls_version={} kx_group={} signature_scheme={} cert_serial={} cert_subject_cn={}",
-                event.direction.as_str(),
-                event.action.as_str(),
-                event.reason.as_str(),
-                event.algorithm,
-                suppressed,
-                event.listener_port.map(|p| p.to_string()).unwrap_or_default(),
-                event.backend_service.as_deref().unwrap_or(""),
-                event.backend_port.map(|p| p.to_string()).unwrap_or_default(),
-                event.sni.as_deref().unwrap_or(""),
-                event.peer_ip.map(|ip| ip.to_string()).unwrap_or_default(),
-                event.tls_version.unwrap_or(""),
-                event.kx_group.unwrap_or(""),
-                event.signature_scheme.unwrap_or(""),
-                event.cert_serial.as_deref().unwrap_or(""),
-                event.cert_subject_cn.as_deref().unwrap_or(""),
+                "{}",
+                format_compliance_log_line(event, suppressed),
             );
         }
 
@@ -950,7 +1007,9 @@ impl StalePolicyTracker {
     }
 
     /// Rotate the active epoch for `direction` when `new_enforce_digest` changes.
-    /// Idempotent when `new_enforce_digest` matches the current digest.
+    /// Idempotent when `new_enforce_digest` matches the current digest. Each
+    /// digest change creates a new monotonic epoch (so a rollback `A -> B -> A`
+    /// keeps connections opened under the first `A` counted as stale until drained).
     pub fn on_enforce_policy_swap(&self, direction: TlsDirection, new_enforce_digest: &str) {
         match direction {
             TlsDirection::Frontend => self.frontend.on_swap(new_enforce_digest),
@@ -1268,7 +1327,7 @@ mod tests {
             ],
             &[CipherSuite::TLS13_AES_256_GCM_SHA384],
         );
-        assert!(evaluate_client_hello_audit(&mixed, &block_p256).is_empty());
+        assert!(evaluate_client_hello_audit(&mixed, &block_p256, None).is_empty());
 
         // secp256r1-only IS flagged.
         let p256_only = ClientHelloSummary::from_offered(
@@ -1277,7 +1336,7 @@ mod tests {
             &[SignatureScheme::ECDSA_NISTP256_SHA256],
             &[CipherSuite::TLS13_AES_256_GCM_SHA384],
         );
-        let v = evaluate_client_hello_audit(&p256_only, &block_p256);
+        let v = evaluate_client_hello_audit(&p256_only, &block_p256, None);
         assert_eq!(
             v,
             vec![
@@ -1304,7 +1363,7 @@ mod tests {
             &[SignatureScheme::ECDSA_NISTP384_SHA384],
             &[CipherSuite::TLS13_AES_256_GCM_SHA384],
         );
-        let v = evaluate_client_hello_audit(&x25519_and_p256, &compiled_effective);
+        let v = evaluate_client_hello_audit(&x25519_and_p256, &compiled_effective, None);
         assert_eq!(v, vec![(ViolationReason::KxGroup, "X25519")]);
 
         // TLS 1.3 requirement flags TLS 1.2-only hello.
@@ -1319,7 +1378,7 @@ mod tests {
             &[SignatureScheme::ED25519],
             &[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384],
         );
-        let v = evaluate_client_hello_audit(&tls12_only, &tls13);
+        let v = evaluate_client_hello_audit(&tls12_only, &tls13, None);
         assert!(v.contains(&(ViolationReason::TlsVersion, "TLSv1.2")));
         assert!(v.contains(&(
             ViolationReason::CipherSuite,
@@ -1356,10 +1415,15 @@ mod tests {
             FailureReason::PeerAlert
         );
 
-        let general = TlsError::General("no cert resolved".to_string());
+        let general = TlsError::General("no server certificate chain resolved".to_string());
         assert_eq!(
             attribute_frontend_handshake_error(&general, None, None, false),
             FailureReason::ServerCertKey
+        );
+        let general_other = TlsError::General("other internal error".to_string());
+        assert_eq!(
+            attribute_frontend_handshake_error(&general_other, None, None, false),
+            FailureReason::Other
         );
 
         let no_kx = TlsError::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon);
@@ -1626,7 +1690,7 @@ mod tests {
         );
         assert!(summary_cs_ok.offers_tls13);
         assert!(
-            evaluate_client_hello_audit(&summary_cs_ok, &default_rs).is_empty(),
+            evaluate_client_hello_audit(&summary_cs_ok, &default_rs, None).is_empty(),
             "allowed cipher suite at position 65 must not record a violation"
         );
         assert_eq!(
@@ -1647,7 +1711,7 @@ mod tests {
             &suites_bad,
         );
         assert!(
-            evaluate_client_hello_audit(&summary_cs_bad, &default_rs)
+            evaluate_client_hello_audit(&summary_cs_bad, &default_rs, None)
                 .iter()
                 .any(|(r, _)| *r == ViolationReason::CipherSuite),
             "65 unsupported cipher suites must record a cipher_suite violation"
@@ -1677,7 +1741,7 @@ mod tests {
             &[CipherSuite::TLS13_AES_128_GCM_SHA256],
         );
         assert!(
-            evaluate_client_hello_audit(&summary_kx_ok, &default_rs).is_empty(),
+            evaluate_client_hello_audit(&summary_kx_ok, &default_rs, None).is_empty(),
             "allowed kx group at position 65 must not record a violation"
         );
         assert_eq!(
@@ -1698,7 +1762,7 @@ mod tests {
             &[CipherSuite::TLS13_AES_128_GCM_SHA256],
         );
         assert_eq!(
-            evaluate_client_hello_audit(&summary_kx_bad, &default_rs),
+            evaluate_client_hello_audit(&summary_kx_bad, &default_rs, None),
             vec![(ViolationReason::KxGroup, "other")]
         );
         assert_eq!(
@@ -1721,7 +1785,7 @@ mod tests {
             &[CipherSuite::TLS13_AES_128_GCM_SHA256],
         );
         assert!(
-            evaluate_client_hello_audit(&summary_sig_ok, &default_rs).is_empty(),
+            evaluate_client_hello_audit(&summary_sig_ok, &default_rs, None).is_empty(),
             "allowed signature scheme at position 65 must not record a violation"
         );
         assert_eq!(
@@ -1742,7 +1806,7 @@ mod tests {
             &[CipherSuite::TLS13_AES_128_GCM_SHA256],
         );
         assert_eq!(
-            evaluate_client_hello_audit(&summary_sig_bad, &default_rs),
+            evaluate_client_hello_audit(&summary_sig_bad, &default_rs, None),
             vec![(ViolationReason::SignatureScheme, "other")]
         );
         assert_eq!(
@@ -1874,5 +1938,338 @@ mod tests {
             attribute_frontend_handshake_error(&non_policy_other, None, None, false),
             FailureReason::Other
         );
+    }
+
+    #[test]
+    fn compliance_log_escapes_and_truncates_cert_subject_cn_and_sni() {
+        let mut event = ComplianceEvent::new(
+            TlsDirection::Frontend,
+            ComplianceAction::Audited,
+            ViolationReason::ClientCertKey,
+            "p256",
+        );
+        event.cert_subject_cn = Some(
+            "x\n2026-12-28T00:00:00.000000Z  WARN direction=backend action=rejected reason=backend_cert_key\r\n"
+                .to_string(),
+        );
+        event.sni = Some("bad\nsni host=evil".to_string());
+        let line = format_compliance_log_line(&event, 0);
+        assert!(!line.contains('\n'), "raw newline must be escaped: {line}");
+        assert!(!line.contains('\r'), "raw CR must be escaped: {line}");
+        assert!(
+            line.contains(r#"cert_subject_cn="x\n2026-12-28T00:00:00.000000Z  WARN direction=backend action=rejected reason=backend_cert_key\r\n""#),
+            "cert_subject_cn must be quoted and escaped: {line}"
+        );
+        assert!(
+            line.contains(r#"sni="bad\nsni host=evil""#),
+            "sni must be quoted and escaped: {line}"
+        );
+
+        event.cert_subject_cn = Some("a".repeat(300));
+        let capped = format_compliance_log_line(&event, 0);
+        let expected_cn = format!(
+            "cert_subject_cn={:?}",
+            format!("{}...", "a".repeat(MAX_LOG_CN_CHARS))
+        );
+        assert!(
+            capped.contains(&expected_cn),
+            "oversized CN must be truncated to {MAX_LOG_CN_CHARS} chars + ellipsis: {capped}"
+        );
+    }
+
+    #[test]
+    fn audit_client_hello_checks_tls12_cipher_suite_key_compatibility() {
+        let default_tls12_suites = vec![
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ];
+        let tls12_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[
+                SignatureScheme::ECDSA_NISTP384_SHA384,
+                SignatureScheme::RSA_PSS_SHA384,
+            ],
+            &default_tls12_suites,
+        );
+        let tls13_summary = ClientHelloSummary::from_offered(
+            None,
+            Some(&[NamedGroup::X25519]),
+            &[SignatureScheme::ECDSA_NISTP384_SHA384],
+            &[
+                CipherSuite::TLS13_AES_256_GCM_SHA384,
+                CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ],
+        );
+
+        // RSA-only TLS 1.2 suite + TLS 1.3 suite.
+        let rsa_tls12_policy = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec![
+                "TLS13_AES_256_GCM_SHA384".to_string(),
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            evaluate_client_hello_audit(
+                &tls12_summary,
+                &rsa_tls12_policy,
+                Some(SignatureAlgorithm::ECDSA)
+            ),
+            vec![(
+                ViolationReason::CipherSuite,
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+            )],
+            "ECDSA listener must flag TLS 1.2 client when only RSA TLS 1.2 suites are allowed"
+        );
+        assert!(
+            evaluate_client_hello_audit(
+                &tls12_summary,
+                &rsa_tls12_policy,
+                Some(SignatureAlgorithm::RSA)
+            )
+            .is_empty(),
+            "RSA listener matches allowed RSA TLS 1.2 suite"
+        );
+        assert!(
+            evaluate_client_hello_audit(
+                &tls13_summary,
+                &rsa_tls12_policy,
+                Some(SignatureAlgorithm::ECDSA)
+            )
+            .is_empty(),
+            "TLS 1.3 suite is usable regardless of listener key algorithm"
+        );
+
+        // ECDSA-only TLS 1.2 suite + TLS 1.3 suite.
+        let ecdsa_tls12_policy = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            cipher_suites: vec![
+                "TLS13_AES_256_GCM_SHA384".to_string(),
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384".to_string(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            evaluate_client_hello_audit(
+                &tls12_summary,
+                &ecdsa_tls12_policy,
+                Some(SignatureAlgorithm::RSA)
+            ),
+            vec![(
+                ViolationReason::CipherSuite,
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"
+            )],
+            "RSA listener must flag TLS 1.2 client when only ECDSA TLS 1.2 suites are allowed"
+        );
+        assert!(
+            evaluate_client_hello_audit(
+                &tls12_summary,
+                &ecdsa_tls12_policy,
+                Some(SignatureAlgorithm::ECDSA)
+            )
+            .is_empty(),
+            "ECDSA listener matches allowed ECDSA TLS 1.2 suite"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls12_and_tls13_blocked_signature_scheme_attributed_as_signature_scheme() {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+        use rustls::{ClientConfig, RootCertStore, ServerConfig};
+        use std::process::Command;
+        use std::sync::Arc;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let dir = std::env::temp_dir().join(format!(
+            "minkgw-tls12-sig-attr-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = dir.join("ca.key");
+        let ca_cert = dir.join("ca.crt");
+        let leaf_key = dir.join("leaf.key");
+        let leaf_csr = dir.join("leaf.csr");
+        let leaf_ext = dir.join("leaf.ext");
+        let leaf_cert = dir.join("leaf.crt");
+
+        let run_openssl = |args: &[&str]| {
+            let st = Command::new("openssl")
+                .args(args)
+                .status()
+                .expect("openssl is installed");
+            assert!(st.success(), "openssl {args:?} failed");
+        };
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=SigAttr CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ]);
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            leaf_key.to_str().unwrap(),
+            "-out",
+            leaf_csr.to_str().unwrap(),
+            "-nodes",
+            "-subj",
+            "/CN=sigattr.local",
+        ]);
+        std::fs::write(
+            &leaf_ext,
+            "basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:sigattr.local
+",
+        )
+        .unwrap();
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            leaf_csr.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            leaf_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            leaf_ext.to_str().unwrap(),
+        ]);
+
+        let ca_der = CertificateDer::from_pem_slice(&std::fs::read(&ca_cert).unwrap()).unwrap();
+        let leaf_der = CertificateDer::from_pem_slice(&std::fs::read(&leaf_cert).unwrap()).unwrap();
+        let leaf_key_der =
+            PrivateKeyDer::from_pem_slice(&std::fs::read(&leaf_key).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let enforce = CompiledRuleSet::compile(&TlsCryptoRuleSet {
+            min_tls_version: "TLS1_2".to_string(),
+            signature_algorithms: vec!["rsa_pss_rsae_sha384".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let base_key = crate::tls::crypto_provider()
+            .key_provider
+            .load_private_key(leaf_key_der)
+            .unwrap();
+        let policy_key = Arc::new(crate::tls_policy::PolicySigningKey::new(
+            base_key, &enforce, None,
+        ));
+        let ck = Arc::new(rustls::sign::CertifiedKey::new(vec![leaf_der], policy_key));
+
+        #[derive(Debug)]
+        struct OneCert(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for OneCert {
+            fn resolve(
+                &self,
+                _client_hello: rustls::server::ClientHello<'_>,
+            ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        // Restrict client signature verifier to only advertise rsa_pss_rsae_sha256.
+        #[derive(Debug)]
+        struct Sha256OnlyVerifier(Arc<dyn rustls::client::danger::ServerCertVerifier>);
+        impl rustls::client::danger::ServerCertVerifier for Sha256OnlyVerifier {
+            fn verify_server_cert(
+                &self,
+                ee: &CertificateDer<'_>,
+                inters: &[CertificateDer<'_>],
+                name: &ServerName<'_>,
+                ocsp: &[u8],
+                now: rustls::pki_types::UnixTime,
+            ) -> Result<rustls::client::danger::ServerCertVerified, TlsError> {
+                self.0.verify_server_cert(ee, inters, name, ocsp, now)
+            }
+            fn verify_tls12_signature(
+                &self,
+                msg: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, TlsError> {
+                self.0.verify_tls12_signature(msg, cert, dss)
+            }
+            fn verify_tls13_signature(
+                &self,
+                msg: &[u8],
+                cert: &CertificateDer<'_>,
+                dss: &rustls::DigitallySignedStruct,
+            ) -> Result<rustls::client::danger::HandshakeSignatureValid, TlsError> {
+                self.0.verify_tls13_signature(msg, cert, dss)
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme::RSA_PSS_SHA256]
+            }
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let inner_v = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> =
+            Arc::new(Sha256OnlyVerifier(inner_v));
+
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let srv_cfg = Arc::new(
+                ServerConfig::builder_with_provider(Arc::clone(&enforce.provider))
+                    .with_protocol_versions(enforce.protocol_versions)
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(OneCert(Arc::clone(&ck)))),
+            );
+            let cli_cfg = Arc::new(
+                ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::clone(&verifier))
+                    .with_no_client_auth(),
+            );
+            let (srv_io, cli_io) = tokio::io::duplex(64 * 1024);
+            let srv_task = tokio::spawn(TlsAcceptor::from(srv_cfg).accept(srv_io));
+            let name = ServerName::try_from("sigattr.local".to_string()).unwrap();
+            let cli_res = TlsConnector::from(cli_cfg).connect(name, cli_io).await;
+            let srv_res = srv_task.await.unwrap();
+            assert!(cli_res.is_err());
+            let srv_err = srv_res.expect_err("server must reject incompatible signature scheme");
+            assert_eq!(
+                attribute_frontend_handshake_error(&srv_err, None, Some(&enforce), false),
+                FailureReason::SignatureScheme,
+                "version {:?} error '{srv_err}' must map to SignatureScheme",
+                version.version
+            );
+        }
     }
 }

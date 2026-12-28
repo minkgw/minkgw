@@ -1087,6 +1087,27 @@ fn audit_chain_spkis_only(
     }
 }
 
+fn path_has_audit_blocked_key(path: &webpki::VerifiedPath<'_>, audit: &CompiledRuleSet) -> bool {
+    if matches!(
+        audit.blocks_spki_der(path.end_entity().subject_public_key_info().as_ref()),
+        Ok(Some(_))
+    ) {
+        return true;
+    }
+    for inter in path.intermediate_certificates() {
+        if matches!(
+            audit.blocks_spki_der(inter.subject_public_key_info().as_ref()),
+            Ok(Some(_))
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        audit.blocks_anchor_spki_contents(path.anchor().subject_public_key_info.as_ref()),
+        Ok(Some(_))
+    )
+}
+
 fn audit_verified_path(
     end_entity: &CertificateDer<'_>,
     intermediates: &[CertificateDer<'_>],
@@ -1176,7 +1197,7 @@ fn verify_path_policy(
     now: UnixTime,
     enforce: &CompiledRuleSet,
     trust_anchors: &[TrustAnchor<'static>],
-    usage: impl webpki::ExtendedKeyUsageValidator,
+    usage: impl webpki::ExtendedKeyUsageValidator + Copy,
     cert_reason: FailureReason,
     audit_ctx: Option<AuditPathContext<'_>>,
 ) -> Result<(), TlsError> {
@@ -1249,7 +1270,20 @@ fn verify_path_policy(
         Some(&check_path),
     ) {
         Ok(verified_path) => {
-            if let Some(ctx) = audit_ctx {
+            if let Some(ctx) = audit_ctx
+                && path_has_audit_blocked_key(&verified_path, ctx.audit)
+                && verify_path_policy(
+                    end_entity,
+                    intermediates,
+                    now,
+                    ctx.audit,
+                    trust_anchors,
+                    usage,
+                    cert_reason,
+                    None,
+                )
+                .is_err()
+            {
                 audit_verified_path(end_entity, intermediates, &verified_path, ctx);
             }
             Ok(())
@@ -4490,5 +4524,173 @@ mod tests {
             1,
             "with_no_chain_check(skip_inner_sig_verify=true) must still audit handshake signature_scheme"
         );
+    }
+
+    #[test]
+    fn audit_skips_cross_signed_chain_when_compliant_path_exists() {
+        let p256_root = TestCa::new("P256 Root", &PKCS_ECDSA_P256_SHA256);
+        let p384_root = TestCa::new("P384 Root", &PKCS_ECDSA_P384_SHA384);
+        let mut inter_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        inter_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        inter_params
+            .distinguished_name
+            .push(DnType::CommonName, "Cross Inter");
+        let inter_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let inter_by_p256 = inter_params
+            .signed_by(
+                &inter_key,
+                &Issuer::new(p256_root.params.clone(), &p256_root.key),
+            )
+            .unwrap();
+        let inter_by_p384 = inter_params
+            .signed_by(
+                &inter_key,
+                &Issuer::new(p384_root.params.clone(), &p384_root.key),
+            )
+            .unwrap();
+        let inter_ca = TestCa {
+            params: inter_params,
+            key: inter_key,
+            cert_der: inter_by_p384.der().clone().into_owned(),
+        };
+        let server_leaf = inter_ca.issue_leaf("cross.local", &PKCS_ECDSA_P384_SHA384, false);
+        let client_leaf = inter_ca.issue_leaf("cross-cli.local", &PKCS_ECDSA_P384_SHA384, true);
+
+        let enforce_default =
+            Arc::new(CompiledRuleSet::compile(&TlsCryptoRuleSet::default()).unwrap());
+        let audit_p256 = Arc::new(CompiledRuleSet::compile(&p256_blocked_rule_set()).unwrap());
+        let both_roots = root_store(&[p256_root.cert_der.clone(), p384_root.cert_der.clone()]);
+        let cross_name = ServerName::try_from("cross.local".to_string()).unwrap();
+
+        let p256_first = vec![
+            inter_by_p256.der().clone().into_owned(),
+            inter_by_p384.der().clone().into_owned(),
+        ];
+        let p384_first = vec![
+            inter_by_p384.der().clone().into_owned(),
+            inter_by_p256.der().clone().into_owned(),
+        ];
+        let p256_only = vec![inter_by_p256.der().clone().into_owned()];
+
+        let count_anchor_violations = |metrics: &crate::metrics::ProxyMetrics, dir: &str| {
+            metrics
+                .tls_policy_violations_total
+                .with_label_values(&[dir, "audited", "trust_anchor_key", "p256"])
+                .get()
+        };
+
+        // Both orders record 0 violations on backend and frontend verifiers.
+        for (label, chain) in [("p256_first", &p256_first), ("p384_first", &p384_first)] {
+            let (metrics, _reg) = crate::metrics::ProxyMetrics::isolated();
+            let recorder = Arc::new(TlsComplianceRecorder::new(&metrics));
+
+            let srv_inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(both_roots.clone()),
+                crate::tls::crypto_provider(),
+            )
+            .build()
+            .unwrap();
+            let srv_v = PolicyServerCertVerifier::verified(
+                srv_inner,
+                &both_roots,
+                Arc::clone(&enforce_default),
+            )
+            .with_audit(Some(Arc::clone(&audit_p256)), Some(Arc::clone(&recorder)));
+            assert!(
+                srv_v
+                    .verify_server_cert(
+                        &server_leaf.cert_der,
+                        chain,
+                        &cross_name,
+                        &[],
+                        UnixTime::now()
+                    )
+                    .is_ok(),
+                "{label}: backend cross-signed chain must succeed"
+            );
+            assert_eq!(
+                count_anchor_violations(&metrics, "backend"),
+                0,
+                "{label}: backend cross-signed chain with compliant alternate path must not record a violation"
+            );
+
+            let cli_inner = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(both_roots.clone()),
+                crate::tls::crypto_provider(),
+            )
+            .build()
+            .unwrap();
+            let cli_v = PolicyClientCertVerifier::from_root_store(
+                cli_inner,
+                &both_roots,
+                Arc::clone(&enforce_default),
+                false,
+            )
+            .with_audit(Some(Arc::clone(&audit_p256)), Some(Arc::clone(&recorder)));
+            assert!(
+                cli_v
+                    .verify_client_cert(&client_leaf.cert_der, chain, UnixTime::now())
+                    .is_ok(),
+                "{label}: frontend cross-signed chain must succeed"
+            );
+            assert_eq!(
+                count_anchor_violations(&metrics, "frontend"),
+                0,
+                "{label}: frontend cross-signed chain with compliant alternate path must not record a violation"
+            );
+        }
+
+        // Control: only the P-256-signed intermediate (no compliant alternate path)
+        // MUST still record 1 trust_anchor_key/p256 violation on both sides.
+        let (ctrl_metrics, _ctrl_reg) = crate::metrics::ProxyMetrics::isolated();
+        let ctrl_recorder = Arc::new(TlsComplianceRecorder::new(&ctrl_metrics));
+
+        let srv_inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(both_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let srv_v = PolicyServerCertVerifier::verified(
+            srv_inner,
+            &both_roots,
+            Arc::clone(&enforce_default),
+        )
+        .with_audit(
+            Some(Arc::clone(&audit_p256)),
+            Some(Arc::clone(&ctrl_recorder)),
+        );
+        assert!(
+            srv_v
+                .verify_server_cert(
+                    &server_leaf.cert_der,
+                    &p256_only,
+                    &cross_name,
+                    &[],
+                    UnixTime::now()
+                )
+                .is_ok()
+        );
+        assert_eq!(count_anchor_violations(&ctrl_metrics, "backend"), 1);
+
+        let cli_inner = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(both_roots.clone()),
+            crate::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
+        let cli_v = PolicyClientCertVerifier::from_root_store(
+            cli_inner,
+            &both_roots,
+            enforce_default,
+            false,
+        )
+        .with_audit(Some(audit_p256), Some(ctrl_recorder));
+        assert!(
+            cli_v
+                .verify_client_cert(&client_leaf.cert_der, &p256_only, UnixTime::now())
+                .is_ok()
+        );
+        assert_eq!(count_anchor_violations(&ctrl_metrics, "frontend"), 1);
     }
 }

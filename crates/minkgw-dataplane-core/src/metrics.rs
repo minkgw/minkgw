@@ -198,7 +198,7 @@ impl ProxyMetrics {
             .expect("minkgw_tls_noncompliant_certs metric registration failed (duplicate?)"),
             tls_connections_stale_policy: register_int_gauge_vec_with_registry!(
                 "minkgw_tls_connections_stale_policy",
-                "Live TLS connections accepted or dialed under an earlier enforce_policy_digest",
+                "Live TLS connections accepted or dialed under an earlier enforce policy epoch (monotonic across policy swaps, including rollbacks)",
                 &["direction"],
                 registry
             )
