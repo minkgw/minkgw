@@ -6,7 +6,7 @@ Usage: delete-ci-versions.py PACKAGE...
 A package version is deleted only if it has at least one tag, every tag is a CI
 tag (`ci-<12 hex>` or `0.0.0-ci-<12 hex>`), and it is older than RETENTION_DAYS.
 Untagged versions are kept, because the per-architecture images of a release
-have no tag. Without DELETE=true the versions are only listed.
+have no tag. Each version is read again right before it is deleted. Without DELETE=true the versions are only listed.
 """
 import datetime
 import json
@@ -33,7 +33,7 @@ def expired(versions: list[dict], cutoff: datetime.datetime) -> list[dict]:
 
 
 def gh_api(*args: str) -> str:
-    return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+    return subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
 
 
 def list_versions(path: str, api=gh_api) -> list[dict]:
@@ -43,6 +43,21 @@ def list_versions(path: str, api=gh_api) -> list[dict]:
         versions += batch
         page += 1
     return versions
+
+
+def delete_version(path: str, version: dict, cutoff: datetime.datetime, api=gh_api) -> None:
+    """Delete `version` unless it is gone or no longer expired."""
+    url = f"{path}/{version['id']}"
+    try:
+        current = json.loads(api(url))
+        if not expired([current], cutoff):
+            print("    kept, because it changed since it was listed")
+            return
+        api("--method", "DELETE", url)
+    except subprocess.CalledProcessError as error:
+        if "HTTP 404" not in (error.stderr or ""):
+            raise
+        print("    already gone")
 
 
 def main(packages: list[str], api=gh_api) -> int:
@@ -63,9 +78,9 @@ def main(packages: list[str], api=gh_api) -> int:
             print(f"  {'delete' if delete else 'would delete'} {tags}")
             if delete:
                 try:
-                    api("--method", "DELETE", f"{path}/{version['id']}")
+                    delete_version(path, version, cutoff, api)
                 except subprocess.CalledProcessError as error:
-                    print(f"  failed to delete {tags}: {error}", file=sys.stderr)
+                    print(f"  failed to delete {tags}: {error}\n{error.stderr}", file=sys.stderr)
                     failed += 1
     return 1 if failed else 0
 

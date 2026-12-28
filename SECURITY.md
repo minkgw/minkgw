@@ -50,10 +50,25 @@ spec:
 Images and chart also have a build provenance attestation, which says from which commit and by which workflow run they were built:
 
 ```bash
-gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/minkgw
+gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/minkgw \
+  --signer-workflow minkgw/minkgw/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION"
 ```
 
-**SBOM.** Each GitHub release has an SPDX file per binary and architecture, which lists the crates that are compiled into it. Scan it for known vulnerabilities, for example with `trivy sbom FILE` or `grype sbom:FILE`. The images contain a single static binary, so scanning the image itself finds no crates.
+**SBOM.** There is one SPDX document per image and architecture, which lists the crates that are compiled into the binary. The image itself has a single static binary, so scanning the image finds no crates. Take the SBOM from its signed attestation, which belongs to the digest of that architecture's image, and scan that:
+
+```bash
+ARCH=amd64 # or arm64
+IMAGE=ghcr.io/minkgw/controller
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --raw |
+  jq -r --arg arch "$ARCH" '.manifests[] | select(.platform.architecture == $arch).digest')
+gh attestation verify "oci://$IMAGE@$DIGEST" --repo minkgw/minkgw \
+  --signer-workflow minkgw/minkgw/.github/workflows/release.yml --source-ref "refs/tags/v$VERSION" \
+  --predicate-type https://spdx.dev/Document/v2.3 \
+  --format json --jq '.[0].verificationResult.statement.predicate' > sbom.spdx.json
+trivy sbom sbom.spdx.json # or: grype sbom:sbom.spdx.json
+```
+
+The same documents are attached to the GitHub release for convenience. Those files are not signed and can be replaced, so do not rely on them alone.
 
 **Licenses.** The images contain the licenses of minkgw, all crates, Rust's standard library and musl in `/licenses`. The SBOM lists only the crates.
 

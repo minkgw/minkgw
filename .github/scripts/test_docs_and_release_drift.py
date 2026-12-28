@@ -470,6 +470,20 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo deny --locked check advisories", "ci-checks.yml")
 
+        # A release must not get public tags before everything is signed and attested.
+        release_jobs = dict(
+            re.findall(
+                r"^  ([\w-]+):\n((?:    .*\n|\n)+)", self._read(".github", "workflows", "release.yml").split("\njobs:\n")[1], re.M
+            )
+        )
+        for job in ("manifests", "chart"):
+            self._assert_contains(release_jobs[job], "cosign sign --yes", f"release.yml {job}")
+            self._assert_contains(release_jobs[job], "uses: actions/attest@", f"release.yml {job}")
+            for ref in re.findall(r"(?:--tag|-t) (\S+)", release_jobs[job]):
+                self.assertIn("@$digest", ref, f"release.yml {job} must push by digest, not set the tag {ref}")
+        self._assert_contains(release_jobs["publish"], "needs: [manifests, chart]", "release.yml publish")
+        self._assert_contains(release_jobs["release"], "needs: publish", "release.yml release")
+
         # deny.toml must check every Linux target the release images and CI build.
         deny = tomllib.loads(self._read("deny.toml"))
         release = self._read(".github", "workflows", "release.yml")

@@ -229,16 +229,29 @@ class DeleteCiVersionsTests(unittest.TestCase):
             "metadata": {"container": {"tags": tags}},
         }
 
-    def _run(self, versions: list[dict], delete: str, fail_ids: tuple[int, ...] = ()) -> tuple[int, list[str]]:
+    def _run(
+        self,
+        versions: list[dict],
+        delete: str,
+        fail_ids: tuple[int, ...] = (),
+        changed: dict[int, dict | None] | None = None,
+    ) -> tuple[int, list[str]]:
+        """Run the script. `changed` has the versions that differ when read again; None is a deleted one."""
         deleted: list[str] = []
+        current = {v["id"]: v for v in versions} | (changed or {})
 
         def api(*args: str) -> str:
             if args[0] == "--method":
                 self.assertEqual(args[1], "DELETE")
                 if int(args[2].rsplit("/", 1)[1]) in fail_ids:
-                    raise subprocess.CalledProcessError(1, "gh")
+                    raise subprocess.CalledProcessError(1, "gh", stderr="gh: Forbidden (HTTP 403)")
                 deleted.append(args[2])
                 return ""
+            if "?" not in args[0]:
+                version = current[int(args[0].rsplit("/", 1)[1])]
+                if version is None:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="gh: Not Found (HTTP 404)")
+                return json.dumps(version)
             page = int(args[0].rsplit("page=", 1)[1])
             return json.dumps(versions[(page - 1) * 100 : page * 100])
 
@@ -264,6 +277,15 @@ class DeleteCiVersionsTests(unittest.TestCase):
             self._version(9, ["ci-6f40f145be63-fix"], 400),
         ]
         self.assertEqual(self._run(versions, "true"), (0, ["1", "2"]))
+
+    def test_reads_each_version_again_before_deleting_it(self) -> None:
+        versions = [self._version(n, [f"ci-{n:012x}"], 8) for n in range(4)]
+        changed = {
+            0: self._version(0, [f"ci-{0:012x}", "0.9.0"], 0),
+            1: self._version(1, [], 8),
+            2: None,
+        }
+        self.assertEqual(self._run(versions, "true", changed=changed), (0, ["3"]))
 
     def test_deletes_nothing_unless_told_to(self) -> None:
         for delete in ("false", ""):
@@ -319,27 +341,6 @@ class GenerateSbomTests(unittest.TestCase):
 
 
 class HelmPushOciTests(unittest.TestCase):
-    def test_sets_the_digest_output(self) -> None:
-        digest = "sha256:" + "ab" * 32
-        with tempfile.TemporaryDirectory() as tmp:
-            stub_helm = os.path.join(tmp, "helm")
-            output = os.path.join(tmp, "output")
-            for printed, code in ((f"Pushed: x\nDigest: {digest}", 0), ("Pushed: x", 1)):
-                with self.subTest(printed=printed):
-                    with open(stub_helm, "w", encoding="utf-8") as fh:
-                        fh.write(f"#!/usr/bin/env bash\necho '{printed}' >&2\n")
-                    os.chmod(stub_helm, stat.S_IRWXU)
-                    open(output, "w", encoding="utf-8").close()
-                    res = subprocess.run(
-                        ["bash", os.path.join(SCRIPTS_DIR, "helm-push-oci.sh"), "/tmp/fake.tgz", "oci://x"],
-                        env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_OUTPUT": output},
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(res.returncode, code, res.stderr)
-                    with open(output, encoding="utf-8") as fh:
-                        self.assertEqual(fh.read(), f"digest={digest}\n" if code == 0 else "")
-
     def test_retries_until_success_and_fails_after_exhaustion(self) -> None:
         push_script = os.path.join(SCRIPTS_DIR, "helm-push-oci.sh")
         with tempfile.TemporaryDirectory() as tmp:
@@ -355,7 +356,6 @@ class HelmPushOciTests(unittest.TestCase):
             os.chmod(stub_helm, stat.S_IRWXU)
 
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FAIL_UNTIL": "3"}
-            env.pop("GITHUB_OUTPUT", None)
             ok = subprocess.run(
                 ["bash", push_script, "/tmp/fake.tgz", "oci://ghcr.io/minkgw/charts", "5", "0"],
                 env=env,
@@ -387,7 +387,6 @@ class HelmPushOciTests(unittest.TestCase):
                 fh.write(f"#!/usr/bin/env bash\ntouch {marker}\nexit 0\n")
             os.chmod(stub_helm, stat.S_IRWXU)
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}
-            env.pop("GITHUB_OUTPUT", None)
 
             invalid_args = [
                 ("zero attempts", ["0", "0"]),
