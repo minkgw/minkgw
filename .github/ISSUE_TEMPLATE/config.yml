@@ -1,0 +1,7 @@
+# Blank issues stay possible: SECURITY.md asks for one when a private report
+# gets no answer.
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/minkgw/minkgw/security/advisories/new
+    about: Report it privately. Please do not open a public issue.
