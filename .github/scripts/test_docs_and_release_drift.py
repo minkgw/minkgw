@@ -360,29 +360,31 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         self.assertTrue(workflow_files, "expected workflow files in .github/workflows/")
 
         helm_versions: dict[str, str] = {}
-        setup_helm_re = re.compile(r"uses:\s*azure/setup-helm@\S+")
+        setup_helm_re = re.compile(r"uses:\s*azure/setup-helm@.+")
         pinned_helm_re = re.compile(
-            r"uses:\s*azure/setup-helm@\S+\n\s+with:\n\s+version:\s*\$\{\{\s*env\.HELM_VERSION\s*\}\}"
+            r"uses:\s*azure/setup-helm@.+\n\s+with:\n\s+version:\s*\$\{\{\s*env\.HELM_VERSION\s*\}\}"
         )
-        # Exact action refs verified offline to target Node 24 (`runs.using: node24`)
-        # or `runs.using: composite`. Checking the full ref catches sub-major pins
-        # that still target Node 20 (e.g. `Swatinem/rust-cache@v2.7.5`) as well as
-        # newly introduced unreviewed actions.
-        verified_action_refs = frozenset({
-            "actions/checkout@v7",
-            "actions/upload-artifact@v7",
-            "actions/download-artifact@v8",
-            "azure/setup-helm@v5",
-            "azure/setup-kubectl@v5",
-            "docker/setup-buildx-action@v4",
-            "docker/login-action@v4",
-            "docker/build-push-action@v7",
-            "Swatinem/rust-cache@v2",
-            "dtolnay/rust-toolchain@v1",
-            "taiki-e/install-action@v2",
-        })
-        uses_re = re.compile(r"""^\s*(?:-\s*)?uses:\s*['"]?([^\s'"#]+)['"]?""", re.M)
-        seen_action_refs: set[str] = set()
+        # Reviewed actions, each with the first version we use. That version runs
+        # on Node 24 or is a composite action; older ones may need Node 20. Every
+        # use is pinned to a commit, because a tag can be moved, and a comment
+        # names its version. Dependabot updates both.
+        reviewed_actions = {
+            "actions/attest": (4, 2, 2),
+            "actions/checkout": (7, 0, 1),
+            "actions/upload-artifact": (7, 0, 2),
+            "actions/download-artifact": (8, 0, 2),
+            "azure/setup-helm": (5, 1, 0),
+            "azure/setup-kubectl": (5, 2, 0),
+            "docker/setup-buildx-action": (4, 4, 1),
+            "docker/login-action": (4, 8, 0),
+            "docker/build-push-action": (7, 4, 0),
+            "Swatinem/rust-cache": (2, 9, 3),
+            "dtolnay/rust-toolchain": (1,),
+            "taiki-e/install-action": (2, 91, 11),
+        }
+        uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$", re.M)
+        pinned_re = re.compile(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40}) # v(\d+(?:\.\d+)*)")
+        pins: dict[str, set[tuple[str, str]]] = {}
 
         for wf_path in workflow_files:
             rel = str(wf_path.relative_to(REPO_ROOT))
@@ -408,20 +410,27 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             for ref in uses_re.findall(text):
                 if ref.startswith("./"):
                     continue
-                seen_action_refs.add(ref)
-                self.assertIn(
-                    ref,
-                    verified_action_refs,
-                    f"{rel} uses unverified action ref {ref!r} "
-                    "(verify `runs.using: node24` or `composite` and add to verified_action_refs)",
+                pinned = pinned_re.fullmatch(ref)
+                self.assertIsNotNone(
+                    pinned, f"{rel}: write {ref!r} as `owner/action@<commit sha> # v<version>`"
                 )
+                action, sha, version = pinned.groups()
+                self.assertIn(
+                    action,
+                    reviewed_actions,
+                    f"{rel} uses the unreviewed action {action!r} "
+                    "(verify `runs.using: node24` or `composite` and add it to reviewed_actions)",
+                )
+                self.assertGreaterEqual(
+                    tuple(map(int, version.split("."))),
+                    reviewed_actions[action],
+                    f"{rel}: {action} v{version} is older than the reviewed version",
+                )
+                pins.setdefault(action, set()).add((sha, version))
 
-        unused_refs = sorted(verified_action_refs - seen_action_refs)
-        self.assertEqual(
-            unused_refs,
-            [],
-            f"verified_action_refs contains unused entries: {unused_refs}",
-        )
+        self.assertEqual(set(pins), set(reviewed_actions), "reviewed_actions has unused entries")
+        for action, found in pins.items():
+            self.assertEqual(len(found), 1, f"the workflows pin {action} to different commits: {found}")
 
         self.assertGreaterEqual(len(helm_versions), 3, f"expected HELM_VERSION in >=3 workflows, got {helm_versions}")
         self.assertEqual(
@@ -449,10 +458,31 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                 rust_msrv,
                 f"ci-checks.yml RUST_VERSION ({ci_rust}) minor must match Cargo.toml rust-version ({rust_msrv})",
             )
+        release_rust = self._require_match(
+            r"^\s*RUST_VERSION:\s*(\S+)\s*$",
+            self._read(".github", "workflows", "release.yml"),
+            "release.yml RUST_VERSION",
+            re.M,
+        ).group(1)
+        self.assertEqual(release_rust, ci_rust, "release.yml and ci-checks.yml RUST_VERSION differ")
         self._assert_contains(ci_checks, "cargo fmt --all -- --check", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo clippy --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo test --locked ", "ci-checks.yml")
         self._assert_contains(ci_checks, "cargo deny --locked check advisories", "ci-checks.yml")
+
+        # A release must not get public tags before everything is signed and attested.
+        release_jobs = dict(
+            re.findall(
+                r"^  ([\w-]+):\n((?:    .*\n|\n)+)", self._read(".github", "workflows", "release.yml").split("\njobs:\n")[1], re.M
+            )
+        )
+        for job in ("manifests", "chart"):
+            self._assert_contains(release_jobs[job], "cosign sign --yes", f"release.yml {job}")
+            self._assert_contains(release_jobs[job], "uses: actions/attest@", f"release.yml {job}")
+            for ref in re.findall(r"(?:--tag|-t) (\S+)", release_jobs[job]):
+                self.assertIn("@$digest", ref, f"release.yml {job} must push by digest, not set the tag {ref}")
+        self._assert_contains(release_jobs["publish"], "needs: [manifests, chart]", "release.yml publish")
+        self._assert_contains(release_jobs["release"], "needs: publish", "release.yml release")
 
         # deny.toml must check every Linux target the release images and CI build.
         deny = tomllib.loads(self._read("deny.toml"))
@@ -470,6 +500,12 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             set(deny["graph"]["targets"]),
             expected_targets,
             "deny.toml [graph] targets must be the gnu and musl triples for the release.yml arch matrix",
+        )
+        about = tomllib.loads(self._read("about.toml"))
+        self.assertEqual(
+            set(about["targets"]),
+            {target for target in expected_targets if target.endswith("-musl")},
+            "about.toml targets must be the musl triples for the release.yml arch matrix",
         )
         self.assertEqual(deny["advisories"]["unmaintained"], "all", "deny.toml must deny unmaintained crates")
         self.assertEqual(deny["advisories"]["yanked"], "deny", "deny.toml must deny yanked versions")

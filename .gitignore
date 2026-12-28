@@ -4,6 +4,9 @@ target/
 # Conformance report is produced locally
 tests/conformance/conformance-report.yaml
 
+# Written by .github/scripts/third-party-licenses.sh for the images
+THIRD-PARTY-LICENSES.txt
+
 # Task runner cache
 .task/
 

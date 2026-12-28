@@ -1,0 +1,13 @@
+minkgw contains the Rust crates listed below. Each section is one license text,
+with the crates that are used under it.
+{{#each licenses}}
+
+===============================================================================
+{{{name}}} ({{{id}}})
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} - {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

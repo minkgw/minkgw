@@ -1,0 +1,23 @@
+# cargo-about configuration: the license texts of the crates that the binaries
+# contain. .github/scripts/third-party-licenses.sh writes them, and the release
+# images ship them in /licenses. A license that is not listed here fails CI, so
+# that someone looks at it before a release contains it.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }
