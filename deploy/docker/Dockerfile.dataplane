@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1.7
 FROM rust:1.100.1-alpine AS builder
 RUN apk add --no-cache musl-dev cmake make perl build-base protoc
-# Embeds the list of crates in the binary, so that image scanners and the
-# release's SBOM see them.
-RUN cargo install --locked cargo-auditable@0.7.8
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -17,7 +14,7 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-dataplane-release,target=/src/target \
-    cargo auditable build --release -p minkgw-dataplane \
+    cargo build --release -p minkgw-dataplane \
     && mkdir -p /out && cp /src/target/release/minkgw-dataplane /out/minkgw-dataplane
 
 FROM scratch

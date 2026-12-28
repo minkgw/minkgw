@@ -53,7 +53,7 @@ Images and chart also have a build provenance attestation, which says from which
 gh attestation verify "oci://ghcr.io/minkgw/controller:$VERSION" --repo minkgw/minkgw
 ```
 
-**SBOM.** Each GitHub release has an SPDX file per image and architecture. The binaries also contain their list of crates, so image scanners that read [cargo-auditable](https://github.com/rust-secure-code/cargo-auditable) data, such as Trivy and Grype, find them in the image.
+**SBOM.** Each GitHub release has an SPDX file per binary and architecture, which lists the crates that are compiled into it. Scan it for known vulnerabilities, for example with `trivy sbom FILE` or `grype sbom:FILE`. The images contain a single static binary, so scanning the image itself finds no crates.
 
 **Licenses.** The images contain minkgw's license and those of all crates in `/licenses`.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, delete-ci-versions.py, extract-report.py, check-gateway-crds.py)."""
+"""Table tests for conformance helper scripts (resolve-conformance-target.py, helm-push-oci.sh, delete-ci-versions.py, generate-sbom.py, extract-report.py, check-gateway-crds.py)."""
 import contextlib
 import datetime
 import importlib.util
@@ -274,6 +274,48 @@ class DeleteCiVersionsTests(unittest.TestCase):
         code, deleted = self._run(versions, "true", fail_ids=(3,))
         self.assertEqual(code, 1)
         self.assertEqual(deleted, [str(n) for n in range(250) if n != 3])
+
+
+class GenerateSbomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = _load_module("generate_sbom", os.path.join(SCRIPTS_DIR, "generate-sbom.py"))
+
+    def test_lists_each_crate_once_with_its_source(self) -> None:
+        crates = self.module.parse_tree(
+            "app v0.8.2 (/src/crates/app)\tApache-2.0\n"
+            "b v1.0.0+x\tMIT/Apache-2.0\n"
+            "a v2.0.0\tMIT\n"
+            "a v2.0.0\tMIT\n"
+            "g v0.1.0 (https://github.com/x/g?rev=1#1)\t\n"
+        )
+        registry = {"source": self.module.CRATES_IO, "checksum": "c0"}
+        lock = {
+            "package": [
+                {"name": "app", "version": "0.8.2"},
+                {"name": "a", "version": "2.0.0", **registry},
+                {"name": "a", "version": "1.0.0", **registry},
+                {"name": "b", "version": "1.0.0+x", **registry},
+                {"name": "g", "version": "0.1.0", "source": "git+https://github.com/x/g?rev=1#1"},
+            ]
+        }
+        document = self.module.spdx("app", "t", crates, lock, "2026-01-01T00:00:00Z", "abc")
+        found = {p["name"]: p for p in document["packages"]}
+        self.assertEqual([p["name"] for p in document["packages"]], ["a", "app", "b", "g"])
+        self.assertEqual(found["b"]["licenseDeclared"], "MIT OR Apache-2.0")
+        self.assertEqual(found["b"]["externalRefs"][0]["referenceLocator"], "pkg:cargo/b@1.0.0%2Bx")
+        self.assertEqual(found["a"]["checksums"][0]["checksumValue"], "c0")
+        self.assertEqual(found["g"]["licenseDeclared"], "NOASSERTION")
+        self.assertEqual(found["g"]["downloadLocation"], "git+https://github.com/x/g?rev=1#1")
+        self.assertNotIn("externalRefs", found["app"])
+        described = [r["relatedSpdxElement"] for r in document["relationships"] if r["relationshipType"] == "DESCRIBES"]
+        self.assertEqual(described, [found["app"]["SPDXID"]])
+
+    def test_rejects_output_it_does_not_understand(self) -> None:
+        with self.assertRaises(ValueError):
+            self.module.parse_tree("a 1.0.0\tMIT\n")
+        with self.assertRaises(ValueError):
+            self.module.spdx("app", "t", [], {"package": []}, "", "")
 
 
 class HelmPushOciTests(unittest.TestCase):
