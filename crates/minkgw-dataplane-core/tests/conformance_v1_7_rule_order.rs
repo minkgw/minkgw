@@ -1,5 +1,4 @@
-//! Dataplane integration tests for Gateway API v1.7.0 `HTTPRouteRuleOrder`
-//! (Task 6 of `docs/conformance-1.7-task-plan.md`).
+//! Dataplane integration tests for Gateway API v1.7.0 `HTTPRouteRuleOrder`.
 //!
 //! Verifies end-to-end proto compilation -> `ProxySnapshot` -> `plan_request`:
 //! 1. Identical-match rules give precedence to the first rule in YAML order.

@@ -1,6 +1,6 @@
-//! Integration tests covering all 12 Envoy `ext_authz` v3 scenarios from
-//! `docs/auth-task-plan.md` (Task 6.1) through `ProxyService::handle` and the
-//! Rama TLS/HTTP2 stack against in-process mock `AuthorizationServer` instances.
+//! Integration tests covering 12 Envoy `ext_authz` v3 scenarios of
+//! `docs/auth-design.md` through `ProxyService::handle` and the Rama TLS/HTTP2
+//! stack against in-process mock `AuthorizationServer` instances.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;

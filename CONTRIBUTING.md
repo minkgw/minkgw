@@ -2,6 +2,8 @@
 
 minkgw is a Kubernetes Gateway API implementation written in Rust, with its data plane on the Rama network stack. Contributions are welcome -- bug fixes, new features, conformance improvements, documentation, and performance work.
 
+Everyone who takes part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Getting Started
 
 ### Prerequisites
