@@ -787,8 +787,10 @@ pub struct ProxySnapshot {
     /// governed by a valid `BackendTLSPolicy`, built once per snapshot in
     /// `apply_config` to avoid rebuilding trust roots, client credentials, or
     /// re-parsing blocked bundles on the primary request path.
-    pub mirror_tls_configs:
-        HashMap<NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>,
+    pub mirror_tls_configs: HashMap<
+        NamespacedBackendKey,
+        Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+    >,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
@@ -849,7 +851,7 @@ impl ProxySnapshot {
         namespace: &str,
         service: &str,
         port: u16,
-    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, String>> {
+    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>> {
         if !namespace.is_empty() {
             return self
                 .mirror_tls_configs

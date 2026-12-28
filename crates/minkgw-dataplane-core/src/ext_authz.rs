@@ -526,6 +526,9 @@ impl ExtAuthzClient {
                 snap.backend_client_cert_blocked,
             ),
         );
+        let tls_phase = tls_info
+            .is_some()
+            .then(crate::tls_compliance::TlsHandshakePhase::new);
         let channel = match tokio::time::timeout_at(
             tokio_deadline,
             self.get_or_connect_channel(
@@ -540,6 +543,7 @@ impl ExtAuthzClient {
                 audit,
                 snap.backend_enforce_epoch.clone(),
                 Arc::clone(&metrics.tls_compliance),
+                tls_phase.clone(),
             ),
         )
         .await
@@ -554,11 +558,8 @@ impl ExtAuthzClient {
                 return ("error", AuthDecision::Deny(Reply::empty(502)));
             }
             Err(_) => {
-                if tls_info.is_some() {
-                    metrics.tls_compliance.record_handshake_failure(
-                        crate::tls_compliance::TlsDirection::Backend,
-                        crate::tls_compliance::FailureReason::Timeout,
-                    );
+                if let Some(phase) = tls_phase.as_ref() {
+                    phase.record_timeout_if_in_flight(&metrics.tls_compliance);
                 }
                 warn!(
                     "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
@@ -652,6 +653,7 @@ impl ExtAuthzClient {
         audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
         enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
         recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
+        tls_phase: Option<crate::tls_compliance::TlsHandshakePhase>,
     ) -> Result<Channel, String> {
         let now = tokio::time::Instant::now();
         if let Some(mut cached) = self.channels.get_mut(&cache_key) {
@@ -685,13 +687,12 @@ impl ExtAuthzClient {
                         Err(e) => {
                             crate::tls_compliance::record_backend_config_build_failure(
                                 &recorder,
-                                info.ca_certs_der.as_ref(),
-                                enforce.map(Arc::as_ref),
+                                &e,
                                 Some(service_name),
                                 Some(backend_port),
                                 Some(info.hostname.as_ref()),
                             );
-                            return Err(e);
+                            return Err(e.to_string());
                         }
                     };
                 let sni_str = info.hostname.to_string();
@@ -725,13 +726,21 @@ impl ExtAuthzClient {
                             let sni_owned = sni_str.clone();
                             let client_id_info = client_id_info.clone();
                             let client_id_leaf_der = client_id_leaf_der.clone();
+                            let tls_phase = tls_phase.clone();
                             async move {
                                 // Obtain a fresh per-dial `client_identity_withheld`
                                 // flag for every connection attempt.
                                 let (client_cfg, withheld) = cached_cfg.for_dial();
                                 let connector = TlsConnector::from(client_cfg);
                                 let tcp = TcpStream::connect(addr).await?;
-                                let tls_stream = match connector.connect(server_name, tcp).await {
+                                if let Some(phase) = tls_phase.as_ref() {
+                                    phase.enter_tls();
+                                }
+                                let connect_res = connector.connect(server_name, tcp).await;
+                                if let Some(phase) = tls_phase.as_ref() {
+                                    phase.exit_tls();
+                                }
+                                let tls_stream = match connect_res {
                                     Ok(s) => s,
                                     Err(e) => {
                                         let reason =
@@ -2602,6 +2611,7 @@ mod tests {
                 None,
                 None,
                 Arc::clone(&test_metrics.tls_compliance),
+                None,
             )
         };
 
@@ -3062,6 +3072,7 @@ mod tests {
                     None,
                     None,
                     dial_recorder,
+                    None,
                 )
                 .await
         });
@@ -3150,6 +3161,7 @@ mod tests {
                 None,
                 None,
                 Arc::clone(&test_metrics.tls_compliance),
+                None,
             )
             .await;
 
@@ -3165,6 +3177,85 @@ mod tests {
             client.channels.len(),
             count + 1,
             "all {count} fresh policy-B channels plus the fresh policy-C channel must survive a stale policy-A cache miss"
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_authz_tls_timeout_counts_only_in_flight_tls_handshake() {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let valid_tls = BackendTlsEntry::Valid(Arc::new(BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![ca_cert.der().to_vec()]),
+            hostname: Arc::from("auth.timeout.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        }));
+        let filter = grpc_filter("auth", "bridge", 9001, &[]);
+        let hdrs = TestHeaders(Vec::new());
+        let input = base_input(&hdrs);
+        let (metrics, _reg) = ProxyMetrics::isolated();
+        let client = ExtAuthzClient::new();
+
+        // 1. Stalled TCP connect (drops SYNs) hitting 200ms deadline -> backend/timeout == 0.
+        let unreachable = crate::connect::tests::Unreachable::start();
+        let snap_unreach = snapshot_with_backend(
+            "auth",
+            "bridge",
+            9001,
+            Some(unreachable.addr),
+            Some(valid_tls.clone()),
+        );
+        let decision = client
+            .check_with_deadline(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap_unreach,
+                &metrics,
+                Some(clock::now() + Duration::from_millis(200)),
+            )
+            .await;
+        assert!(matches!(decision, AuthDecision::Deny(r) if r.status == 504));
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "timeout"])
+                .get(),
+            0,
+            "stalled ext_authz TCP connect must NOT increment backend TLS timeout failure"
+        );
+
+        // 2. Silent TLS peer accepting TCP and never answering ServerHello -> backend/timeout == 1.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = listener.local_addr().unwrap();
+        let _silent = tokio::spawn(async move {
+            let mut sockets = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                sockets.push(sock);
+            }
+        });
+        let snap_silent =
+            snapshot_with_backend("auth", "bridge", 9001, Some(silent_addr), Some(valid_tls));
+        let decision2 = client
+            .check_with_deadline(
+                &filter,
+                AuthPhase::PreRouting,
+                &input,
+                &snap_silent,
+                &metrics,
+                Some(clock::now() + Duration::from_millis(200)),
+            )
+            .await;
+        assert!(matches!(decision2, AuthDecision::Deny(r) if r.status == 504));
+        assert_eq!(
+            metrics
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "timeout"])
+                .get(),
+            1,
+            "silent ext_authz TLS peer must increment backend TLS timeout failure exactly once"
         );
     }
 }

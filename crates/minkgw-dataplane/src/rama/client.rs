@@ -1064,20 +1064,15 @@ impl Upstream {
         }
         .map_err(|e| {
             if let Some(rec) = self.compliance.as_ref() {
-                let ca_ders: &[Vec<u8>] = match &tls_req.mode {
-                    UpstreamTlsMode::BackendPolicy(info) => info.ca_certs_der.as_ref(),
-                    _ => &[],
-                };
                 minkgw_dataplane_core::tls_compliance::record_backend_config_build_failure(
                     rec,
-                    ca_ders,
-                    enforce.map(Arc::as_ref),
+                    &e,
                     tls_req.backend_service.as_deref(),
                     tls_req.backend_port,
                     (!tls_req.server_name.is_empty()).then_some(tls_req.server_name.as_str()),
                 );
             }
-            Box::new(TlsPolicyError(e)) as BoxError
+            Box::new(TlsPolicyError(e.to_string())) as BoxError
         })?;
         if self.tls_configs.len() >= TLS_CONFIG_CACHE_LIMIT {
             self.tls_configs.clear();
@@ -1113,8 +1108,8 @@ impl Upstream {
         };
         let is_tls = tls_spec.is_some();
         let enforce_for_err = tls_req_meta.as_ref().and_then(|r| r.enforce.clone());
-        let recorded_tls_failure = Arc::new(AtomicBool::new(false));
-        let recorded_tls_failure_dial = Arc::clone(&recorded_tls_failure);
+        let tls_phase = is_tls.then(minkgw_dataplane_core::tls_compliance::TlsHandshakePhase::new);
+        let tls_phase_dial = tls_phase.clone();
         let compliance = self.compliance.clone();
 
         let connect_req =
@@ -1132,7 +1127,14 @@ impl Upstream {
                 Some((server_name, cached)) => {
                     let (client_cfg, withheld) = cached.for_dial();
                     let connector = TlsConnector::from(client_cfg);
-                    let tls_stream = match connector.connect(server_name, tcp).await {
+                    if let Some(phase) = tls_phase_dial.as_ref() {
+                        phase.enter_tls();
+                    }
+                    let connect_res = connector.connect(server_name, tcp).await;
+                    if let Some(phase) = tls_phase_dial.as_ref() {
+                        phase.exit_tls();
+                    }
+                    let tls_stream = match connect_res {
                         Ok(s) => s,
                         Err(e) => {
                             if let Some(rec) = compliance.as_ref() {
@@ -1147,7 +1149,6 @@ impl Upstream {
                                     minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
                                     reason,
                                 );
-                                recorded_tls_failure_dial.store(true, Ordering::Release);
                             }
                             return if let Some(reason) = extract_tls_policy_rejection(&e) {
                                 Err(Box::new(TlsPolicyError(reason)) as BoxError)
@@ -1165,7 +1166,6 @@ impl Upstream {
                                 minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
                                 minkgw_dataplane_core::tls_compliance::FailureReason::SignatureScheme,
                             );
-                            recorded_tls_failure_dial.store(true, Ordering::Release);
                         }
                         drop(tls_stream);
                         return Err(Box::new(TlsPolicyError(
@@ -1225,20 +1225,14 @@ impl Upstream {
         };
         let res = self.connect_limit.run(target.addr, dial).await;
         if let Err(ref e) = res
-            && is_tls
-            && !recorded_tls_failure.load(Ordering::Acquire)
+            && let Some(phase) = tls_phase.as_ref()
             && let Some(rec) = self.compliance.as_ref()
-        {
-            let reason = minkgw_dataplane_core::tls_compliance::attribute_backend_handshake_error(
+            && minkgw_dataplane_core::tls_compliance::attribute_backend_handshake_error(
                 e.as_ref(),
                 enforce_for_err.as_deref(),
-            );
-            if reason == minkgw_dataplane_core::tls_compliance::FailureReason::Timeout {
-                rec.record_handshake_failure(
-                    minkgw_dataplane_core::tls_compliance::TlsDirection::Backend,
-                    reason,
-                );
-            }
+            ) == minkgw_dataplane_core::tls_compliance::FailureReason::Timeout
+        {
+            phase.record_timeout_if_in_flight(rec);
         }
         res
     }

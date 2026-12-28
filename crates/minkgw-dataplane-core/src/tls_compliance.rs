@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error as StdError;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -460,41 +460,21 @@ fn rule_set_allows_cipher_suite_for_version(
 /// callers with post-handshake access should confirm the negotiated version on
 /// handshake success.
 ///
-/// When `resolved_key_alg` is provided, TLS 1.2 cipher suites are only counted
-/// if usable with the resolved listener key's algorithm (TLS 1.3 suites are
-/// usable with any key type).
+/// When `resolved_leaf_key` is provided, both TLS 1.2 cipher suites and
+/// signature schemes are restricted to algorithms usable with that listener
+/// key and the effective TLS version, matching `SigningKey::choose_scheme`
+/// even on resumed handshakes where the signing callback does not run.
 ///
 /// Records a violation for a dimension **only when the offered set contains zero
 /// allowed members**: e.g. `[secp256r1, X25519]` is NOT flagged when `X25519` is
 /// permitted, while `secp256r1`-only IS flagged, and `[X25519, secp256r1]` IS
 /// flagged when `enforce` blocks `P-256` and `audit` blocks `X25519`.
-/// Evaluate a [`ClientHelloSummary`] against an **effective `enforce ∩ audit`**
-/// [`CompiledRuleSet`] using the resolved leaf certificate's [`CertKeyAlgorithm`]
-/// so signature-scheme auditing matches `SigningKey::choose_scheme` even on
-/// resumed handshakes where the signing callback does not run.
-pub fn evaluate_client_hello_audit_for_key(
+pub fn evaluate_client_hello_audit(
     summary: &ClientHelloSummary,
     audit_rule_set: &CompiledRuleSet,
     resolved_leaf_key: Option<&CertKeyAlgorithm>,
 ) -> Vec<(ViolationReason, &'static str)> {
     let resolved_key_alg = resolved_leaf_key.and_then(crate::tls_policy::cert_key_to_sig_alg);
-    evaluate_client_hello_audit_inner(summary, audit_rule_set, resolved_key_alg, resolved_leaf_key)
-}
-
-pub fn evaluate_client_hello_audit(
-    summary: &ClientHelloSummary,
-    audit_rule_set: &CompiledRuleSet,
-    resolved_key_alg: Option<SignatureAlgorithm>,
-) -> Vec<(ViolationReason, &'static str)> {
-    evaluate_client_hello_audit_inner(summary, audit_rule_set, resolved_key_alg, None)
-}
-
-fn evaluate_client_hello_audit_inner(
-    summary: &ClientHelloSummary,
-    audit_rule_set: &CompiledRuleSet,
-    resolved_key_alg: Option<SignatureAlgorithm>,
-    resolved_leaf_key: Option<&CertKeyAlgorithm>,
-) -> Vec<(ViolationReason, &'static str)> {
     let mut violations = Vec::new();
 
     let server_allows_tls13 = audit_rule_set
@@ -871,40 +851,91 @@ fn attribute_backend_tls_error(
     }
 }
 
-/// Record a backend TLS client-config build failure (e.g. every configured CA
-/// trust anchor was excluded by active `enforce` policy) consistently across
-/// HTTPRoute, `TLSRoute` `Terminate`, `RequestMirror`, and `ext_authz`.
+/// Tracks whether an outbound TLS handshake is currently in flight and ensures
+/// at most one backend `timeout` failure is recorded per dial across nested
+/// timeouts (e.g. `ConnectLimit` + `STEP_TIMEOUT`, or `ext_authz` `timeout_at`).
+///
+/// Intentionally does not clear `in_flight` in `Drop`, because future
+/// cancellation drops the dial future before the outer timeout handler calls
+/// [`Self::record_timeout_if_in_flight`].
+#[derive(Clone, Default)]
+pub struct TlsHandshakePhase {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl TlsHandshakePhase {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark that TCP connect succeeded and the TLS handshake is starting.
+    #[inline]
+    pub fn enter_tls(&self) {
+        self.in_flight.store(true, Ordering::Release);
+    }
+
+    /// Mark that the TLS handshake completed (whether `Ok` or `Err`).
+    #[inline]
+    pub fn exit_tls(&self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+
+    /// If cancelled while a TLS handshake was in flight, atomically clear
+    /// the flag and record a single backend `timeout` handshake failure.
+    #[inline]
+    pub fn record_timeout_if_in_flight(&self, recorder: &TlsComplianceRecorder) -> bool {
+        if self.in_flight.swap(false, Ordering::AcqRel) {
+            recorder.record_handshake_failure(TlsDirection::Backend, FailureReason::Timeout);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Record a backend TLS client-config build failure consistently across
+/// HTTPRoute, `TLSRoute` `Terminate`, `RequestMirror`, and `ext_authz` based on
+/// the typed [`crate::tls::BackendTlsConfigError`] returned by the builder.
 pub fn record_backend_config_build_failure(
     recorder: &TlsComplianceRecorder,
-    ca_certs_der: &[Vec<u8>],
-    enforce: Option<&CompiledRuleSet>,
+    err: &crate::tls::BackendTlsConfigError,
     backend_service: Option<&str>,
     backend_port: Option<u16>,
     sni: Option<&str>,
 ) {
-    let blocked_alg = enforce.and_then(|rs| {
-        ca_certs_der.iter().find_map(|der| {
-            minkgw_types::spki::inspect_der_certificate_spki(der)
-                .ok()
-                .filter(|alg| rs.blocks_key(alg).is_some())
-        })
-    });
-    if let Some(alg) = blocked_alg {
-        recorder.record_handshake_failure(TlsDirection::Backend, FailureReason::TrustAnchorKey);
-        let mut ev = ComplianceEvent::new(
-            TlsDirection::Backend,
-            ComplianceAction::Rejected,
+    let record_policy_err =
+        |failure: FailureReason, reason: ViolationReason, alg: Option<&CertKeyAlgorithm>| {
+            recorder.record_handshake_failure(TlsDirection::Backend, failure);
+            let mut ev = ComplianceEvent::new(
+                TlsDirection::Backend,
+                ComplianceAction::Rejected,
+                reason,
+                alg.map_or("other", algorithm_label),
+            );
+            ev.backend_service = backend_service.map(str::to_string);
+            ev.backend_port = backend_port;
+            ev.sni = sni.map(str::to_string);
+            recorder.record_violation(&ev);
+        };
+    match err {
+        crate::tls::BackendTlsConfigError::AllTrustAnchorsBlockedByPolicy {
+            blocked_alg, ..
+        } => record_policy_err(
+            FailureReason::TrustAnchorKey,
             ViolationReason::TrustAnchorKey,
-            algorithm_label(&alg),
-        );
-        ev.backend_service = backend_service.map(str::to_string);
-        ev.backend_port = backend_port;
-        ev.sni = sni.map(str::to_string);
-        recorder.record_violation(&ev);
-    } else if enforce.is_some() {
-        recorder.record_handshake_failure(TlsDirection::Backend, FailureReason::TrustAnchorKey);
-    } else {
-        recorder.record_handshake_failure(TlsDirection::Backend, FailureReason::Other);
+            blocked_alg.as_ref(),
+        ),
+        crate::tls::BackendTlsConfigError::ClientCertBlockedByPolicy { blocked_alg, .. } => {
+            record_policy_err(
+                FailureReason::ClientCertKey,
+                ViolationReason::ClientCertKey,
+                blocked_alg.as_ref(),
+            );
+        }
+        crate::tls::BackendTlsConfigError::UnusableTrustAnchors(_)
+        | crate::tls::BackendTlsConfigError::Other(_) => {
+            recorder.record_handshake_failure(TlsDirection::Backend, FailureReason::Other);
+        }
     }
 }
 
@@ -2594,7 +2625,7 @@ mod tests {
             evaluate_client_hello_audit(
                 &tls12_summary,
                 &rsa_tls12_policy,
-                Some(SignatureAlgorithm::ECDSA)
+                Some(&CertKeyAlgorithm::P384)
             ),
             vec![(
                 ViolationReason::CipherSuite,
@@ -2606,7 +2637,7 @@ mod tests {
             evaluate_client_hello_audit(
                 &tls12_summary,
                 &rsa_tls12_policy,
-                Some(SignatureAlgorithm::RSA)
+                Some(&CertKeyAlgorithm::Rsa(2048))
             )
             .is_empty(),
             "RSA listener matches allowed RSA TLS 1.2 suite"
@@ -2615,7 +2646,7 @@ mod tests {
             evaluate_client_hello_audit(
                 &tls13_summary,
                 &rsa_tls12_policy,
-                Some(SignatureAlgorithm::ECDSA)
+                Some(&CertKeyAlgorithm::P384)
             )
             .is_empty(),
             "TLS 1.3 suite is usable regardless of listener key algorithm"
@@ -2635,7 +2666,7 @@ mod tests {
             evaluate_client_hello_audit(
                 &tls12_summary,
                 &ecdsa_tls12_policy,
-                Some(SignatureAlgorithm::RSA)
+                Some(&CertKeyAlgorithm::Rsa(2048))
             ),
             vec![(
                 ViolationReason::CipherSuite,
@@ -2647,7 +2678,7 @@ mod tests {
             evaluate_client_hello_audit(
                 &tls12_summary,
                 &ecdsa_tls12_policy,
-                Some(SignatureAlgorithm::ECDSA)
+                Some(&CertKeyAlgorithm::P384)
             )
             .is_empty(),
             "ECDSA listener matches allowed ECDSA TLS 1.2 suite"
@@ -2884,7 +2915,7 @@ subjectAltName=DNS:sigattr.local
         .unwrap();
 
         let mixed_violations =
-            evaluate_client_hello_audit(&mixed_summary, &policy, Some(SignatureAlgorithm::ECDSA));
+            evaluate_client_hello_audit(&mixed_summary, &policy, Some(&CertKeyAlgorithm::P384));
         assert!(
             mixed_violations
                 .iter()
@@ -2895,7 +2926,7 @@ subjectAltName=DNS:sigattr.local
             evaluate_client_hello_audit(
                 &tls12_only_summary,
                 &policy,
-                Some(SignatureAlgorithm::ECDSA)
+                Some(&CertKeyAlgorithm::P384)
             )
             .is_empty(),
             "TLS 1.2-only offer sharing 0xc02c must succeed with zero violations"
@@ -2935,7 +2966,7 @@ subjectAltName=DNS:sigattr.local
 
         // 1. evaluate_client_hello_audit directly emits ViolationReason::TlsVersion.
         let ch_violations =
-            evaluate_client_hello_audit(&tls12_summary, &policy, Some(SignatureAlgorithm::ECDSA));
+            evaluate_client_hello_audit(&tls12_summary, &policy, Some(&CertKeyAlgorithm::P384));
         assert!(
             ch_violations
                 .iter()
@@ -3041,7 +3072,7 @@ subjectAltName=DNS:sigattr.local
     }
 
     #[test]
-    fn evaluate_client_hello_audit_for_key_checks_listener_key_compatibility() {
+    fn evaluate_client_hello_audit_checks_listener_key_compatibility() {
         let p384_only_audit = CompiledRuleSet::compile(&TlsCryptoRuleSet {
             min_tls_version: "TLS1_2".to_string(),
             signature_algorithms: vec!["ecdsa_secp384r1_sha384".to_string()],
@@ -3059,21 +3090,15 @@ subjectAltName=DNS:sigattr.local
             &[CipherSuite::TLS13_AES_256_GCM_SHA384],
         );
         // P-256 listener can only pick ecdsa_secp256r1_sha256, so audit must fire.
-        let p256_hits = evaluate_client_hello_audit_for_key(
-            &mixed,
-            &p384_only_audit,
-            Some(&CertKeyAlgorithm::P256),
-        );
+        let p256_hits =
+            evaluate_client_hello_audit(&mixed, &p384_only_audit, Some(&CertKeyAlgorithm::P256));
         assert_eq!(
             p256_hits,
             vec![(ViolationReason::SignatureScheme, "ecdsa_secp256r1_sha256")]
         );
         // P-384 listener can pick ecdsa_secp384r1_sha384, so audit must NOT fire.
-        let p384_hits = evaluate_client_hello_audit_for_key(
-            &mixed,
-            &p384_only_audit,
-            Some(&CertKeyAlgorithm::P384),
-        );
+        let p384_hits =
+            evaluate_client_hello_audit(&mixed, &p384_only_audit, Some(&CertKeyAlgorithm::P384));
         assert!(p384_hits.is_empty(), "got {p384_hits:?}");
 
         // RSA listener in TLS 1.3 cannot use rsa_pkcs1_sha256 even if offered first.
@@ -3095,7 +3120,7 @@ subjectAltName=DNS:sigattr.local
             ],
             &[CipherSuite::TLS13_AES_256_GCM_SHA384],
         );
-        let rsa_hits = evaluate_client_hello_audit_for_key(
+        let rsa_hits = evaluate_client_hello_audit(
             &rsa_mixed,
             &pkcs1_only_audit,
             Some(&CertKeyAlgorithm::Rsa(2048)),
@@ -3115,7 +3140,7 @@ subjectAltName=DNS:sigattr.local
             ],
             &[CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384],
         );
-        let rsa_tls12_hits = evaluate_client_hello_audit_for_key(
+        let rsa_tls12_hits = evaluate_client_hello_audit(
             &rsa_tls12,
             &pkcs1_only_audit,
             Some(&CertKeyAlgorithm::Rsa(2048)),
@@ -3247,5 +3272,146 @@ subjectAltName=DNS:sigattr.local
         acceptor.read_tls(&mut rec.as_slice()).unwrap();
         let accepted = acceptor.accept().unwrap().unwrap();
         classify_client_hello(&accepted.client_hello())
+    }
+
+    #[test]
+    fn record_backend_config_build_failure_uses_typed_error_variants() {
+        let enforce_p256 = Arc::new(
+            CompiledRuleSet::compile(&TlsCryptoRuleSet {
+                min_tls_version: "TLS1_2".to_string(),
+                blocked_key_algorithms: vec!["P-256".to_string()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+
+        // 1. Unusable CA bundle with enforce active -> UnusableTrustAnchors -> backend/other == 1, no violation.
+        let bad_info = crate::router::BackendTlsInfo {
+            ca_certs_der: Arc::new(vec![b"not-a-cert".to_vec()]),
+            hostname: Arc::from("bad.local"),
+            subject_alt_names: Arc::new(Vec::new()),
+            stack: Default::default(),
+        };
+        let err_unusable = crate::tls::build_backend_tls_client_config_for_policy(
+            &bad_info,
+            None,
+            Some(&enforce_p256),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_unusable,
+                crate::tls::BackendTlsConfigError::UnusableTrustAnchors(_)
+            ),
+            "expected UnusableTrustAnchors, got {err_unusable:?}"
+        );
+        let (m1, _r1) = crate::metrics::ProxyMetrics::isolated();
+        record_backend_config_build_failure(
+            &m1.tls_compliance,
+            &err_unusable,
+            Some("svc"),
+            Some(8443),
+            Some("bad.local"),
+        );
+        assert_eq!(
+            m1.tls_handshake_failures_total
+                .with_label_values(&["backend", "other"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            m1.tls_handshake_failures_total
+                .with_label_values(&["backend", "trust_anchor_key"])
+                .get(),
+            0
+        );
+        assert_eq!(m1.tls_compliance.take_recorded_events().len(), 0);
+
+        // 2. Synthetic default RootCertStore with only a P-256 CA -> AllTrustAnchorsBlockedByPolicy -> violation emitted.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut p256_roots = rustls::RootCertStore::empty();
+        p256_roots
+            .add(rustls::pki_types::CertificateDer::from(
+                ca_cert.der().to_vec(),
+            ))
+            .unwrap();
+        let err_blocked = crate::tls::build_verified_roots_backend_tls_client_config(
+            &p256_roots,
+            None,
+            Some(&enforce_p256),
+            vec![],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_blocked,
+                crate::tls::BackendTlsConfigError::AllTrustAnchorsBlockedByPolicy {
+                    blocked_alg: Some(CertKeyAlgorithm::P256),
+                    ..
+                }
+            ),
+            "expected AllTrustAnchorsBlockedByPolicy(P256), got {err_blocked:?}"
+        );
+        let (m2, _r2) = crate::metrics::ProxyMetrics::isolated();
+        record_backend_config_build_failure(
+            &m2.tls_compliance,
+            &err_blocked,
+            Some("svc"),
+            Some(443),
+            Some("ext.local"),
+        );
+        assert_eq!(
+            m2.tls_handshake_failures_total
+                .with_label_values(&["backend", "trust_anchor_key"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            m2.tls_policy_violations_total
+                .with_label_values(&["backend", "rejected", "trust_anchor_key", "p256"])
+                .get(),
+            1
+        );
+
+        // 3. Empty default RootCertStore with enforce active -> UnusableTrustAnchors -> backend/other == 1, no violation.
+        let empty_roots = rustls::RootCertStore::empty();
+        let err_empty = crate::tls::build_verified_roots_backend_tls_client_config(
+            &empty_roots,
+            None,
+            Some(&enforce_p256),
+            vec![],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_empty,
+                crate::tls::BackendTlsConfigError::UnusableTrustAnchors(_)
+            ),
+            "expected UnusableTrustAnchors for empty default store, got {err_empty:?}"
+        );
+        let (m3, _r3) = crate::metrics::ProxyMetrics::isolated();
+        record_backend_config_build_failure(
+            &m3.tls_compliance,
+            &err_empty,
+            Some("svc"),
+            Some(443),
+            Some("ext.local"),
+        );
+        assert_eq!(
+            m3.tls_handshake_failures_total
+                .with_label_values(&["backend", "other"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            m3.tls_handshake_failures_total
+                .with_label_values(&["backend", "trust_anchor_key"])
+                .get(),
+            0
+        );
+        assert_eq!(m3.tls_compliance.take_recorded_events().len(), 0);
     }
 }

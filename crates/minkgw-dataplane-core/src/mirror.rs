@@ -335,18 +335,17 @@ fn resolve(
     // lack an entry.
     let config = match snap.lookup_mirror_tls_config(namespace, service, port) {
         Some(Ok(cached)) => cached,
-        Some(Err(reason)) => {
+        Some(Err(err)) => {
             if let Some(rec) = recorder {
                 crate::tls_compliance::record_backend_config_build_failure(
                     rec,
-                    info.ca_certs_der.as_ref(),
-                    enforce.map(Arc::as_ref),
+                    &err,
                     Some(service.as_ref()),
                     Some(port),
                     Some(info.hostname.as_ref()),
                 );
             }
-            return Err(Failure::InvalidTls(reason));
+            return Err(Failure::InvalidTls(err.to_string()));
         }
         None => crate::tls::build_mirror_tls_client_config_for_policy_with_audit(
             info,
@@ -359,8 +358,7 @@ fn resolve(
             if let Some(rec) = recorder {
                 crate::tls_compliance::record_backend_config_build_failure(
                     rec,
-                    info.ca_certs_der.as_ref(),
-                    enforce.map(Arc::as_ref),
+                    &e,
                     Some(service.as_ref()),
                     Some(port),
                     Some(info.hostname.as_ref()),
@@ -581,8 +579,7 @@ impl Target {
 
 struct MirrorTlsTimeoutGuard {
     recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
-    tls_in_flight: Arc<AtomicBool>,
-    recorded_failure: Arc<AtomicBool>,
+    phase: crate::tls_compliance::TlsHandshakePhase,
 }
 
 impl Mirror {
@@ -610,20 +607,17 @@ impl Mirror {
                 let recorder = Arc::clone(&metrics.tls_compliance);
                 let service = Arc::clone(&self.service);
                 let tel = self.tls_telemetry.clone();
-                let tls_in_flight = Arc::new(AtomicBool::new(false));
-                let tls_in_flight_inner = Arc::clone(&tls_in_flight);
-                let tls_in_flight_connect = Arc::clone(&tls_in_flight);
-                let recorded_failure = Arc::new(AtomicBool::new(false));
-                let recorded_failure_inner = Arc::clone(&recorded_failure);
-                let recorded_failure_connect = Arc::clone(&recorded_failure);
+                let tls_phase = crate::tls_compliance::TlsHandshakePhase::new();
+                let tls_phase_inner = tls_phase.clone();
+                let tls_phase_connect = tls_phase.clone();
                 let recorder_outer = Arc::clone(&recorder);
                 let recorder_step = Arc::clone(&recorder);
                 let enforce_timeout = tel.as_ref().and_then(|t| t.enforce.clone());
                 let tls = async move {
                     let tcp = tcp.await?;
-                    tls_in_flight_inner.store(true, Ordering::Release);
+                    tls_phase_inner.enter_tls();
                     let connect_res = connector.connect(name, tcp).await;
-                    tls_in_flight_inner.store(false, Ordering::Release);
+                    tls_phase_inner.exit_tls();
                     let stream = match connect_res {
                         Ok(s) => s,
                         Err(e) => {
@@ -631,7 +625,6 @@ impl Mirror {
                                 &e,
                                 tel.as_ref().and_then(|t| t.enforce.as_deref()),
                             );
-                            recorded_failure_inner.store(true, Ordering::Release);
                             recorder.record_handshake_failure(
                                 crate::tls_compliance::TlsDirection::Backend,
                                 reason,
@@ -642,7 +635,6 @@ impl Mirror {
                     if let Some(flag) = withheld
                         && flag.load(Ordering::Acquire)
                     {
-                        recorded_failure_inner.store(true, Ordering::Release);
                         recorder.record_handshake_failure(
                             crate::tls_compliance::TlsDirection::Backend,
                             crate::tls_compliance::FailureReason::SignatureScheme,
@@ -699,17 +691,12 @@ impl Mirror {
                 let connect = async move {
                     let res = limit.run(addr, tls).await;
                     if let Err(ref e) = res
-                        && tls_in_flight_connect.load(Ordering::Acquire)
                         && crate::tls_compliance::attribute_backend_handshake_error(
                             e,
                             enforce_timeout.as_deref(),
                         ) == crate::tls_compliance::FailureReason::Timeout
-                        && !recorded_failure_connect.swap(true, Ordering::AcqRel)
                     {
-                        recorder_outer.record_handshake_failure(
-                            crate::tls_compliance::TlsDirection::Backend,
-                            crate::tls_compliance::FailureReason::Timeout,
-                        );
+                        tls_phase_connect.record_timeout_if_in_flight(&recorder_outer);
                     }
                     res
                 };
@@ -720,8 +707,7 @@ impl Mirror {
                     failures,
                     Some(MirrorTlsTimeoutGuard {
                         recorder: recorder_step,
-                        tls_in_flight,
-                        recorded_failure,
+                        phase: tls_phase,
                     }),
                 )
             }
@@ -768,13 +754,8 @@ impl Mirror {
             if let Err(why) = send(connect, &head, framing, parts, step).await {
                 if matches!(why, Failure::Timeout)
                     && let Some(guard) = tls_timeout
-                    && guard.tls_in_flight.load(Ordering::Acquire)
-                    && !guard.recorded_failure.swap(true, Ordering::AcqRel)
                 {
-                    guard.recorder.record_handshake_failure(
-                        crate::tls_compliance::TlsDirection::Backend,
-                        crate::tls_compliance::FailureReason::Timeout,
-                    );
+                    guard.phase.record_timeout_if_in_flight(&guard.recorder);
                 }
                 task_report.record(&why);
             }
@@ -1467,7 +1448,12 @@ mod tests {
         // Also cover cached `Some(Err(_))` branch.
         snap_p256.mirror_tls_configs.insert(
             (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
-            Err("all CAs blocked".to_string()),
+            Err(
+                crate::tls::BackendTlsConfigError::AllTrustAnchorsBlockedByPolicy {
+                    blocked_alg: Some(minkgw_types::spki::CertKeyAlgorithm::P256),
+                    message: "all CAs blocked".to_string(),
+                },
+            ),
         );
         assert!(
             select_mirrors(
@@ -1494,6 +1480,77 @@ mod tests {
             2
         );
 
+        // Unusable CA bundle with enforce active records `other`, NOT `trust_anchor_key`,
+        // on both uncached fallback and cached `Some(Err(_))` paths.
+        let (m_bad_val, _r_bad) = ProxyMetrics::isolated();
+        let m_bad = &m_bad_val;
+        let mut snap_bad = ProxySnapshot::default();
+        snap_bad.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            Arc::new(crate::pool::Pool::new([addr])),
+        );
+        snap_bad.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            BackendTlsEntry::Valid(Arc::new(crate::router::BackendTlsInfo {
+                ca_certs_der: Arc::new(vec![b"not-a-der-cert".to_vec()]),
+                hostname: Arc::from("shadow.test"),
+                subject_alt_names: Arc::new(Vec::new()),
+                stack: Default::default(),
+            })),
+        );
+        snap_bad.tls_policy = snap_p256.tls_policy.clone();
+        assert!(
+            select_mirrors(
+                &[make_target()],
+                "GET",
+                "/x",
+                "shadow.test",
+                &hdrs,
+                &snap_bad,
+                m_bad
+            )
+            .is_empty()
+        );
+        snap_bad.mirror_tls_configs.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            Err(crate::tls::BackendTlsConfigError::UnusableTrustAnchors(
+                "no usable CA trust anchors".to_string(),
+            )),
+        );
+        assert!(
+            select_mirrors(
+                &[make_target()],
+                "GET",
+                "/x",
+                "shadow.test",
+                &hdrs,
+                &snap_bad,
+                m_bad
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            m_bad
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "other"])
+                .get(),
+            2
+        );
+        assert_eq!(
+            m_bad
+                .tls_handshake_failures_total
+                .with_label_values(&["backend", "trust_anchor_key"])
+                .get(),
+            0
+        );
+        assert_eq!(
+            m_bad
+                .tls_policy_violations_total
+                .with_label_values(&["backend", "rejected", "trust_anchor_key", "p256"])
+                .get(),
+            0
+        );
+
         // 2. Silent TLS backend with ConnectLimit::from_secs(1) records backend timeout failure.
         let (m2_val, _r2) = ProxyMetrics::isolated();
         let m2 = &m2_val;
@@ -1512,11 +1569,11 @@ mod tests {
         );
         snap_timeout.backend_tls.insert(
             (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
-            BackendTlsEntry::Valid(btls_p384),
+            BackendTlsEntry::Valid(Arc::clone(&btls_p384)),
         );
         snap_timeout.mirror_tls_configs.insert(
             (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
-            Ok(cached_mirror),
+            Ok(cached_mirror.clone()),
         );
         let mut mirrors = select_mirrors(
             &[make_target()],
@@ -1556,6 +1613,44 @@ mod tests {
                 .get(),
             2,
             "STEP_TIMEOUT cancelling an in-flight mirror TLS handshake must record backend timeout failure"
+        );
+
+        // 4. Stalled TCP connect (drops SYNs) must NOT increment backend TLS timeout failure.
+        let unreachable = crate::connect::tests::Unreachable::start();
+        let mut snap_unreach = ProxySnapshot::default();
+        snap_unreach.namespaced_lbs.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            Arc::new(crate::pool::Pool::new([unreachable.addr])),
+        );
+        snap_unreach.backend_tls.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            BackendTlsEntry::Valid(btls_p384),
+        );
+        snap_unreach.mirror_tls_configs.insert(
+            (Arc::from("ns"), Arc::from("shadow-tel"), 8443),
+            Ok(cached_mirror),
+        );
+        let mut unreach_mirrors = select_mirrors(
+            &[make_target()],
+            "GET",
+            "/x",
+            "shadow.test",
+            &hdrs,
+            &snap_unreach,
+            m2,
+        );
+        unreach_mirrors[0].limits.connect = ConnectLimit::from_secs(1);
+        let feed_unreach = mirror_stream(&unreach_mirrors, Some(0), m2);
+        for target in feed_unreach.targets {
+            target.end(None);
+            target.task.await.unwrap();
+        }
+        assert_eq!(
+            m2.tls_handshake_failures_total
+                .with_label_values(&["backend", "timeout"])
+                .get(),
+            2,
+            "stalled TCP connect must NOT increment mirror backend TLS timeout failure"
         );
     }
 }

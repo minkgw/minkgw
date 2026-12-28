@@ -29,7 +29,7 @@ use minkgw_dataplane_core::tls::SniLookupResult;
 use minkgw_dataplane_core::tls_compliance::{
     ClientHelloSummary, ComplianceAction, ComplianceEvent, StalePolicyEpoch, StalePolicyGuard,
     TlsComplianceRecorder, TlsDirection, ViolationReason, algorithm_label,
-    attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit_for_key,
+    attribute_frontend_handshake_error, classify_client_hello, evaluate_client_hello_audit,
     frontend_policy_rejection_violation, kx_group_label, protocol_version_label,
 };
 use minkgw_dataplane_core::tls_policy::{CertKeyInfo, CompiledRuleSet};
@@ -110,7 +110,7 @@ fn record_frontend_audit_on_accept(
         _ => None,
     };
 
-    for (reason, alg) in evaluate_client_hello_audit_for_key(&summary, audit, resolved_leaf_key) {
+    for (reason, alg) in evaluate_client_hello_audit(&summary, audit, resolved_leaf_key) {
         if signing_callback_ran && reason == ViolationReason::SignatureScheme {
             // `PolicySigningKey::choose_scheme` owns signature_scheme auditing
             // on full handshakes; avoid double-counting here.

@@ -98,6 +98,17 @@ impl CertKeyInfo {
         rs.blocks_key(&self.leaf)
             .or_else(|| self.intermediates.iter().find_map(|a| rs.blocks_key(a)))
     }
+
+    /// Return the first blocked key algorithm in the chain (leaf, then intermediates).
+    pub fn first_blocked_alg(&self, rs: &CompiledRuleSet) -> Option<CertKeyAlgorithm> {
+        if rs.blocks_key(&self.leaf).is_some() {
+            return Some(self.leaf.clone());
+        }
+        self.intermediates
+            .iter()
+            .find(|a| rs.blocks_key(a).is_some())
+            .cloned()
+    }
 }
 
 /// Map a [`CertKeyAlgorithm`] to its `rustls::SignatureAlgorithm`.
@@ -540,15 +551,37 @@ impl CompiledRuleSet {
     /// Returns `(compliant_store, excluded_count)`. Unparseable anchors are also
     /// excluded so policy checks fail closed.
     pub fn filter_root_store(&self, roots: &RootCertStore) -> (RootCertStore, usize) {
+        let (compliant, excluded, _) = self.filter_root_store_with_blocked_alg(roots);
+        (compliant, excluded)
+    }
+
+    /// Filter a `RootCertStore` to retain only trust anchors permitted by this
+    /// rule set, also returning the first blocked anchor's [`CertKeyAlgorithm`]
+    /// when one was excluded. Unparseable anchors are excluded so policy
+    /// checks fail closed.
+    pub fn filter_root_store_with_blocked_alg(
+        &self,
+        roots: &RootCertStore,
+    ) -> (RootCertStore, usize, Option<CertKeyAlgorithm>) {
         let mut compliant = RootCertStore::empty();
         let mut excluded = 0usize;
+        let mut first_blocked_alg = None;
         for anchor in &roots.roots {
             match self.blocks_anchor_spki_contents(anchor.subject_public_key_info.as_ref()) {
                 Ok(None) => compliant.roots.push(anchor.clone()),
-                Ok(Some(_)) | Err(_) => excluded += 1,
+                Ok(Some(_)) => {
+                    excluded += 1;
+                    if first_blocked_alg.is_none() {
+                        first_blocked_alg =
+                            wrap_der_sequence(anchor.subject_public_key_info.as_ref())
+                                .ok()
+                                .and_then(|w| inspect_spki_der(&w).ok());
+                    }
+                }
+                Err(_) => excluded += 1,
             }
         }
-        (compliant, excluded)
+        (compliant, excluded, first_blocked_alg)
     }
 }
 

@@ -1555,17 +1555,57 @@ impl CachedBackendTlsConfig {
     }
 }
 
+/// Typed failure returned when constructing a backend TLS `ClientConfig`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendTlsConfigError {
+    /// Configured CA bundle (or default root store) contained zero usable anchors.
+    UnusableTrustAnchors(String),
+    /// At least one usable trust anchor existed, and active `enforce` policy excluded all of them.
+    AllTrustAnchorsBlockedByPolicy {
+        blocked_alg: Option<minkgw_types::spki::CertKeyAlgorithm>,
+        message: String,
+    },
+    /// The Gateway's backend mTLS client certificate was blocked by active `enforce` policy.
+    ClientCertBlockedByPolicy {
+        blocked_alg: Option<minkgw_types::spki::CertKeyAlgorithm>,
+        message: String,
+    },
+    /// Any other configuration or key-loading failure.
+    Other(String),
+}
+
+impl std::fmt::Display for BackendTlsConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnusableTrustAnchors(msg)
+            | Self::AllTrustAnchorsBlockedByPolicy { message: msg, .. }
+            | Self::ClientCertBlockedByPolicy { message: msg, .. }
+            | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BackendTlsConfigError {}
+
 fn client_config_builder(
     provider: Arc<CryptoProvider>,
     enforce: Option<&Arc<CompiledRuleSet>>,
-) -> Result<ConfigBuilder<rustls::ClientConfig, WantsVerifier>, String> {
+) -> Result<ConfigBuilder<rustls::ClientConfig, WantsVerifier>, BackendTlsConfigError> {
     match enforce {
         Some(rs) => rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(rs.protocol_versions)
-            .map_err(|e| format!("failed to configure TLS protocol versions: {e}")),
+            .map_err(|e| {
+                BackendTlsConfigError::Other(format!(
+                    "failed to configure TLS protocol versions: {e}"
+                ))
+            }),
         None => rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| format!("failed to configure TLS protocol versions: {e}")),
+            .map_err(|e| {
+                BackendTlsConfigError::Other(format!(
+                    "failed to configure TLS protocol versions: {e}"
+                ))
+            }),
     }
 }
 
@@ -1576,7 +1616,7 @@ fn finish_backend_client_config(
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     match (client_identity, enforce) {
         (Some(id), Some(rs)) => {
             let cert_chain: Vec<CertificateDer<'static>> = id
@@ -1585,20 +1625,32 @@ fn finish_backend_client_config(
                 .map(|d| CertificateDer::from(d.clone()))
                 .collect();
             let key_info = CertKeyInfo::from_chain_der(&cert_chain).map_err(|e| {
-                format!("Gateway backend client certificate could not be classified: {e}")
+                BackendTlsConfigError::Other(format!(
+                    "Gateway backend client certificate could not be classified: {e}"
+                ))
             })?;
             if let Some(reason) = key_info.first_blocked_by(rs) {
-                return Err(format!(
-                    "Gateway backend client certificate blocked by TLS crypto policy: {reason}"
-                ));
+                return Err(BackendTlsConfigError::ClientCertBlockedByPolicy {
+                    blocked_alg: key_info.first_blocked_alg(rs),
+                    message: format!(
+                        "Gateway backend client certificate blocked by TLS crypto policy: {reason}"
+                    ),
+                });
             }
-            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
-                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone()).map_err(|e| {
+                BackendTlsConfigError::Other(format!(
+                    "invalid Gateway backend client private key: {e}"
+                ))
+            })?;
             let raw_signing_key = rs
                 .provider
                 .key_provider
                 .load_private_key(private_key)
-                .map_err(|e| format!("unsupported Gateway backend client private key: {e}"))?;
+                .map_err(|e| {
+                    BackendTlsConfigError::Other(format!(
+                        "unsupported Gateway backend client private key: {e}"
+                    ))
+                })?;
             let base_signing_key = PolicySigningKey::new(raw_signing_key, rs, None).with_audit(
                 TlsDirection::Backend,
                 audit.cloned(),
@@ -1635,15 +1687,20 @@ fn finish_backend_client_config(
                 .iter()
                 .map(|d| CertificateDer::from(d.clone()))
                 .collect();
-            let private_key = PrivateKeyDer::try_from(id.key_der.clone())
-                .map_err(|e| format!("invalid Gateway backend client private key: {e}"))?;
+            let private_key = PrivateKeyDer::try_from(id.key_der.clone()).map_err(|e| {
+                BackendTlsConfigError::Other(format!(
+                    "invalid Gateway backend client private key: {e}"
+                ))
+            })?;
             let mut cfg = match (audit, recorder) {
                 (Some(audit_rs), Some(rec)) => {
                     let raw_signing_key = crypto_provider()
                         .key_provider
                         .load_private_key(private_key)
                         .map_err(|e| {
-                            format!("unsupported Gateway backend client private key: {e}")
+                            BackendTlsConfigError::Other(format!(
+                                "unsupported Gateway backend client private key: {e}"
+                            ))
                         })?;
                     let signing_key: Arc<dyn rustls::sign::SigningKey> =
                         Arc::new(PolicySigningKey::audit_only(
@@ -1659,7 +1716,9 @@ fn finish_backend_client_config(
                 _ => with_verifier
                     .with_client_auth_cert(cert_chain, private_key)
                     .map_err(|e| {
-                        format!("failed to attach Gateway backend client certificate: {e}")
+                        BackendTlsConfigError::Other(format!(
+                            "failed to attach Gateway backend client certificate: {e}"
+                        ))
                     })?,
             };
             cfg.alpn_protocols = alpn_protocols;
@@ -1697,7 +1756,9 @@ pub fn build_backend_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    build_backend_tls_client_config_for_policy(info, client_identity, None).map(|c| c.config)
+    build_backend_tls_client_config_for_policy(info, client_identity, None)
+        .map(|c| c.config)
+        .map_err(|e| e.to_string())
 }
 
 /// Build a [`CachedBackendTlsConfig`] for originating TLS to a backend governed
@@ -1719,7 +1780,7 @@ pub fn build_backend_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     build_backend_tls_client_config_for_policy_with_audit(
         info,
         client_identity,
@@ -1736,7 +1797,7 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
     enforce: Option<&Arc<CompiledRuleSet>>,
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     let mut unfiltered_roots = rustls::RootCertStore::empty();
     for der in info.ca_certs_der.iter() {
         let cert = CertificateDer::from(der.clone());
@@ -1748,15 +1809,16 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
         }
     }
     if unfiltered_roots.is_empty() {
-        return Err(format!(
+        return Err(BackendTlsConfigError::UnusableTrustAnchors(format!(
             "BackendTLSPolicy ({}) has no usable CA trust anchors",
             info.hostname
-        ));
+        )));
     }
 
     let (provider, effective_roots) = match enforce {
         Some(rs) => {
-            let (compliant, excluded) = rs.filter_root_store(&unfiltered_roots);
+            let (compliant, excluded, blocked_alg) =
+                rs.filter_root_store_with_blocked_alg(&unfiltered_roots);
             if excluded > 0 {
                 warn!(
                     "BackendTLSPolicy ({}): excluded {excluded} CA trust anchor(s) blocked by TLS crypto policy",
@@ -1764,10 +1826,13 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
                 );
             }
             if compliant.is_empty() {
-                return Err(format!(
-                    "BackendTLSPolicy ({}) has no CA trust anchors permitted by TLS crypto policy",
-                    info.hostname
-                ));
+                return Err(BackendTlsConfigError::AllTrustAnchorsBlockedByPolicy {
+                    blocked_alg,
+                    message: format!(
+                        "BackendTLSPolicy ({}) has no CA trust anchors permitted by TLS crypto policy",
+                        info.hostname
+                    ),
+                });
             }
             (Arc::clone(&rs.provider), compliant)
         }
@@ -1784,7 +1849,11 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
                     provider,
                 )
                 .build()
-                .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+                .map_err(|e| {
+                    BackendTlsConfigError::Other(format!(
+                        "failed to build WebPKI server verifier: {e}"
+                    ))
+                })?;
                 let verifier = Arc::new(PolicyServerCertVerifier::audit_only_verified(
                     delegate,
                     &unfiltered_roots,
@@ -1801,7 +1870,9 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
                 provider,
             )
             .build()
-            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            .map_err(|e| {
+                BackendTlsConfigError::Other(format!("failed to build WebPKI server verifier: {e}"))
+            })?;
             let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> = Arc::new(
                 SanCheckingVerifier::new(delegate, Arc::clone(&info.subject_alt_names)),
             );
@@ -1824,7 +1895,9 @@ pub fn build_backend_tls_client_config_for_policy_with_audit(
                 provider,
             )
             .build()
-            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            .map_err(|e| {
+                BackendTlsConfigError::Other(format!("failed to build WebPKI server verifier: {e}"))
+            })?;
             let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> =
                 if info.subject_alt_names.is_empty() {
                     delegate
@@ -1862,7 +1935,7 @@ pub fn build_unverified_backend_tls_client_config(
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     build_unverified_backend_tls_client_config_with_audit(
         client_identity,
         enforce,
@@ -1879,7 +1952,7 @@ pub fn build_unverified_backend_tls_client_config_with_audit(
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     let provider = enforce
         .map(|rs| Arc::clone(&rs.provider))
         .unwrap_or_else(crypto_provider);
@@ -1921,7 +1994,7 @@ pub fn build_verified_roots_backend_tls_client_config(
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     build_verified_roots_backend_tls_client_config_with_audit(
         roots,
         client_identity,
@@ -1940,15 +2013,21 @@ pub fn build_verified_roots_backend_tls_client_config_with_audit(
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
+    if roots.is_empty() {
+        return Err(BackendTlsConfigError::UnusableTrustAnchors(
+            "no usable default CA trust anchors are configured".to_string(),
+        ));
+    }
     let (provider, effective_roots) = match enforce {
         Some(rs) => {
-            let (compliant, _excluded) = rs.filter_root_store(roots);
+            let (compliant, _excluded, blocked_alg) = rs.filter_root_store_with_blocked_alg(roots);
             if compliant.is_empty() {
-                return Err(
-                    "no default CA trust anchors remain after applying TLS crypto policy"
+                return Err(BackendTlsConfigError::AllTrustAnchorsBlockedByPolicy {
+                    blocked_alg,
+                    message: "no default CA trust anchors remain after applying TLS crypto policy"
                         .to_string(),
-                );
+                });
             }
             (Arc::clone(&rs.provider), compliant)
         }
@@ -1962,7 +2041,9 @@ pub fn build_verified_roots_backend_tls_client_config_with_audit(
                 provider,
             )
             .build()
-            .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+            .map_err(|e| {
+                BackendTlsConfigError::Other(format!("failed to build WebPKI server verifier: {e}"))
+            })?;
             let verifier = Arc::new(
                 PolicyServerCertVerifier::verified(delegate, roots, Arc::clone(rs))
                     .with_audit(audit.cloned(), recorder.cloned()),
@@ -1976,7 +2057,11 @@ pub fn build_verified_roots_backend_tls_client_config_with_audit(
                     provider,
                 )
                 .build()
-                .map_err(|e| format!("failed to build WebPKI server verifier: {e}"))?;
+                .map_err(|e| {
+                    BackendTlsConfigError::Other(format!(
+                        "failed to build WebPKI server verifier: {e}"
+                    ))
+                })?;
                 let verifier = Arc::new(PolicyServerCertVerifier::audit_only_verified(
                     delegate,
                     roots,
@@ -2005,7 +2090,7 @@ pub fn build_mirror_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     build_mirror_tls_client_config_for_policy_with_audit(info, client_identity, enforce, None, None)
 }
 
@@ -2016,7 +2101,7 @@ pub fn build_mirror_tls_client_config_for_policy_with_audit(
     enforce: Option<&Arc<CompiledRuleSet>>,
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     Ok(build_backend_tls_client_config_for_policy_with_audit(
         info,
         client_identity,
@@ -2034,8 +2119,9 @@ pub fn build_mirror_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let (cfg, _withheld) =
-        build_mirror_tls_client_config_for_policy(info, client_identity, None)?.for_dial();
+    let (cfg, _withheld) = build_mirror_tls_client_config_for_policy(info, client_identity, None)
+        .map_err(|e| e.to_string())?
+        .for_dial();
     Ok(cfg)
 }
 
@@ -2046,7 +2132,7 @@ pub fn build_grpc_tls_client_config_for_policy(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<CompiledRuleSet>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     build_grpc_tls_client_config_for_policy_with_audit(info, client_identity, enforce, None, None)
 }
 
@@ -2057,7 +2143,7 @@ pub fn build_grpc_tls_client_config_for_policy_with_audit(
     enforce: Option<&Arc<CompiledRuleSet>>,
     audit: Option<&Arc<CompiledRuleSet>>,
     recorder: Option<&Arc<TlsComplianceRecorder>>,
-) -> Result<CachedBackendTlsConfig, String> {
+) -> Result<CachedBackendTlsConfig, BackendTlsConfigError> {
     Ok(build_backend_tls_client_config_for_policy_with_audit(
         info,
         client_identity,
@@ -2075,8 +2161,9 @@ pub fn build_grpc_tls_client_config(
     info: &crate::router::BackendTlsInfo,
     client_identity: Option<&crate::router::ClientIdentity>,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let (cfg, _withheld) =
-        build_grpc_tls_client_config_for_policy(info, client_identity, None)?.for_dial();
+    let (cfg, _withheld) = build_grpc_tls_client_config_for_policy(info, client_identity, None)
+        .map_err(|e| e.to_string())?
+        .for_dial();
     Ok(cfg)
 }
 

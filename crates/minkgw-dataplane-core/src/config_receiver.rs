@@ -1157,8 +1157,10 @@ pub fn build_mirror_tls_configs_from_proto(
     client_identity: Option<&crate::router::ClientIdentity>,
     enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
     client_cert_blocked: bool,
-) -> HashMap<crate::router::NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>
-{
+) -> HashMap<
+    crate::router::NamespacedBackendKey,
+    Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+> {
     build_mirror_tls_configs_from_proto_with_audit(
         routes,
         backend_tls,
@@ -1180,8 +1182,10 @@ pub fn build_mirror_tls_configs_from_proto_with_audit(
     audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
     recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
     client_cert_blocked: bool,
-) -> HashMap<crate::router::NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>
-{
+) -> HashMap<
+    crate::router::NamespacedBackendKey,
+    Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+> {
     use crate::router::BackendTlsEntry;
 
     if client_cert_blocked {

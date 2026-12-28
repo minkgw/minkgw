@@ -86,25 +86,21 @@ impl From<ConnectTimeout> for std::io::Error {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::io;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-
-    use tokio::time::Instant;
-
-    use super::*;
+    use std::time::Duration;
 
     /// A backend whose accept queue is full, so that the kernel drops every
     /// further SYN: a connect to it neither succeeds nor fails.
-    pub(crate) struct Unreachable {
-        pub(crate) addr: SocketAddr,
+    pub struct Unreachable {
+        pub addr: SocketAddr,
         _held: (TcpListener, Vec<TcpStream>),
     }
 
     impl Unreachable {
         /// Needs a Tokio runtime.
-        pub(crate) fn start() -> Self {
+        pub fn start() -> Self {
             let socket = tokio::net::TcpSocket::new_v4().unwrap();
             socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
             let listener = socket.listen(0).unwrap().into_std().unwrap();
@@ -118,6 +114,16 @@ pub(crate) mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::io;
+
+    use tokio::time::Instant;
+
+    pub(crate) use super::test_support::Unreachable;
+    use super::*;
 
     #[test]
     fn the_setting_defaults_to_ten_seconds_and_zero_disables_the_limit() {

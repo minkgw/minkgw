@@ -2475,3 +2475,152 @@ async fn expired_backend_cert_without_policy_counts_as_other_and_silent_upstream
         "silent TLS upstream hitting ConnectLimit must record backend failure=timeout"
     );
 }
+
+#[tokio::test]
+async fn stalled_tcp_connect_and_unusable_ca_bundle_attribution() {
+    let front_srv = issue_with_alg(
+        "app.example.com",
+        &PKCS_ECDSA_P384_SHA384,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+
+    // 1. Stalled TCP connect (Unreachable drops SYNs) hitting ConnectLimit -> backend/timeout == 0.
+    let unreachable = minkgw_dataplane_core::connect::test_support::Unreachable::start();
+    let (m1_val, _r1) = ProxyMetrics::isolated();
+    let m1 = Arc::new(m1_val);
+    let s1 = make_proxy_state(&m1);
+    let port = 443u16;
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &front_srv,
+            unreachable.addr,
+            None,
+            None,
+            Some(&front_srv),
+            None,
+        ),
+        &s1,
+        Some(&m1.tls_compliance),
+    )
+    .unwrap();
+    let exec = Executor::default();
+    let upstream = Upstream::new_with_snapshot_and_compliance(
+        exec.clone(),
+        s1.snapshot.clone(),
+        Some(Arc::clone(&m1.tls_compliance)),
+    )
+    .with_connect_limit(minkgw_dataplane_core::connect::ConnectLimit::from_secs(1));
+    let proxy = Arc::new(ProxyService::new(
+        s1.snapshot.clone(),
+        Arc::clone(&m1),
+        Arc::new(Outliers::new(OutlierConfig::default())),
+        upstream,
+    ));
+    let acceptor = PortTlsAcceptor::new(
+        Arc::clone(&s1.frontend_tls),
+        HttpServer::auto(exec).service(proxy),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front1 = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, peer)) = listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                let rama_tcp = rama::tcp::TcpStream::new(tcp);
+                let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                rama_tcp
+                    .extensions()
+                    .insert(SocketInfo::new(Some(local.into()), peer.into()));
+                let _ = acc.serve(rama_tcp).await;
+            });
+        }
+    });
+    let cli_cfg = client_config_with_groups(
+        &front_srv.ca_pem,
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        None,
+    );
+    let name = ServerName::try_from("app.example.com".to_string()).unwrap();
+    let mut tls = TlsConnector::from(Arc::clone(&cli_cfg))
+        .connect(name.clone(), TcpStream::connect(front1).await.unwrap())
+        .await
+        .unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let _ = tls.read_to_end(&mut buf).await;
+    assert_eq!(
+        m1.tls_handshake_failures_total
+            .with_label_values(&["backend", "timeout"])
+            .get(),
+        0,
+        "stalled TCP connect must NOT increment backend TLS handshake timeout failure"
+    );
+
+    // 2. Unusable CA bundle (PEM-decoded garbage DER) with enforce blocking P-256 ->
+    //    backend/other == 1, trust_anchor_key == 0, violations == 0.
+    let garbage_ca = Issued {
+        ca_pem: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n".to_string(),
+        cert_pem: String::new(),
+        key_pem: String::new(),
+    };
+    let enforce_p256 = GatewayTlsCryptoPolicy {
+        gateway_namespace: String::new(),
+        gateway_name: String::new(),
+        enforce: Some(block_p256_rule()),
+        audit: None,
+        enforce_policy_digest: "enf-unusable-ca".into(),
+        audit_policy_digest: minkgw_types::DIGEST_NONE.into(),
+    };
+    let unused_backend = spawn_http_backend("unused").await;
+    let (m2_val, _r2) = ProxyMetrics::isolated();
+    let m2 = Arc::new(m2_val);
+    let s2 = make_proxy_state(&m2);
+    apply_config_with_recorder(
+        https_config(
+            port,
+            &front_srv,
+            unused_backend,
+            Some(enforce_p256),
+            None,
+            Some(&garbage_ca),
+            None,
+        ),
+        &s2,
+        Some(&m2.tls_compliance),
+    )
+    .unwrap();
+    let front2 = spawn_https_frontend(Arc::clone(&s2), Arc::clone(&m2), port).await;
+    let mut tls2 = TlsConnector::from(cli_cfg)
+        .connect(name, TcpStream::connect(front2).await.unwrap())
+        .await
+        .unwrap();
+    tls2.write_all(b"GET / HTTP/1.1\r\nHost: app.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    buf.clear();
+    let _ = tls2.read_to_end(&mut buf).await;
+    assert_eq!(
+        m2.tls_handshake_failures_total
+            .with_label_values(&["backend", "other"])
+            .get(),
+        1,
+        "unusable CA bundle with enforce active must record backend failure=other"
+    );
+    assert_eq!(
+        m2.tls_handshake_failures_total
+            .with_label_values(&["backend", "trust_anchor_key"])
+            .get(),
+        0,
+        "unusable CA bundle with enforce active must NOT record trust_anchor_key"
+    );
+    assert_eq!(
+        m2.tls_policy_violations_total
+            .with_label_values(&["backend", "rejected", "trust_anchor_key", "p256"])
+            .get(),
+        0,
+        "unusable CA bundle must NOT record a policy violation"
+    );
+}
