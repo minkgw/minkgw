@@ -97,6 +97,9 @@ jobs:
       - name: Test HA upgrade and failover e2e script
         run: python3 -W error tests/e2e/test_ha_upgrade_and_failover_e2e.py -v
 
+      - name: Test Flux namespace move e2e script
+        run: python3 -W error tests/e2e/test_flux_namespace_move_e2e.py -v
+
       - name: Test Helm chart rendering and validation
         run: python3 -W error .github/scripts/test_helm_chart.py -v
 

@@ -2,6 +2,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ include "minkgw.controllerServiceName" . }}
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller

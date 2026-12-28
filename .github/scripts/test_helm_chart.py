@@ -647,6 +647,26 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(len(first), 3)
         self.assertEqual(first & second, {"GatewayClass minkgw"})
 
+    def test_objects_name_their_namespace(self) -> None:
+        """Flux uninstalls a moved release with the new namespace as the default, so an
+        object that does not name its own is not found and stays behind."""
+        cluster_wide = {"ClusterRole", "ClusterRoleBinding", "GatewayClass"}
+        kinds = set()
+        for doc in self._template_full_docs(
+            "-n", "infra", "--set", "controller.replicas=2,controller.networkPolicy.enabled=true",
+            "--set", "tlsPolicy.enabled=true",
+        ):  # fmt: skip
+            kind = re.search(r"^kind: (\S+)", doc, re.M).group(1)
+            metadata = re.search(r"^metadata:\n((?:  .*\n?)+)", doc, re.M).group(1)
+            kinds.add(kind)
+            with self.subTest(kind=kind):
+                namespaces = re.findall(r'^  namespace: "?([^"\n]+)"?$', metadata, re.M)
+                self.assertEqual(namespaces, [] if kind in cluster_wide else ["infra"])
+        self.assertLessEqual(
+            {"ConfigMap", "Deployment", "NetworkPolicy", "PodDisruptionBudget", "Secret", "Service", "ServiceAccount"},
+            kinds,
+        )
+
     def test_controller_can_create_the_gateway_class_again(self) -> None:
         docs = self._template_full_docs(
             "--namespace", "first", "--set", "tlsPolicy.enabled=true",
