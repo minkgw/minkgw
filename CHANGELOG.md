@@ -29,7 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.8.3] - 2026-12-29
 
-> **Security release:** upgrade every installation of `0.8.2` or earlier. Most urgent are Gateways that use `ExternalAuth`, or whose routes keep clients away from some paths, in front of a backend that accepts HTTP/2 upgrades (`Upgrade: h2c`). Until you upgrade, turn off HTTP/2 upgrades in those backends. See the Security section below.
+> **Security release:** upgrade every installation of `0.8.2` or earlier. Most urgent are Gateways that use `ExternalAuth`, or whose routes keep clients away from some paths, in front of a backend that accepts HTTP/2 upgrades (`Upgrade: h2c`). Until you upgrade, turn off HTTP/2 upgrades in those backends. See the Security section below and [GHSA-5m6c-2pxf-rjw7](https://github.com/minkgw/minkgw/security/advisories/GHSA-5m6c-2pxf-rjw7).
 
 > **Upgrade notes:** the config stream schema is unchanged from `0.8.0`, and the chart and its values are unchanged from `0.8.2`. All fixes are in the dataplane: if your values pin `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove it together with `controller.image.tag`. An upgrade restarts the dataplane pods, which also closes tunnels that clients opened before. After the upgrade, check that every Gateway's dataplane pods run `0.8.3`:
 >
