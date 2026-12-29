@@ -1363,7 +1363,7 @@ jobs:
       - name: Run crypto-agility e2e suite
         run: |
           set -euo pipefail
-          python3 -W error tests/e2e/crypto_agility_e2e.py --verbose --allow-controller-restart 2>&1 | tee /tmp/crypto-agility-e2e.log
+          python3 -W error tests/e2e/crypto_agility_e2e.py --verbose --allow-controller-restart --cleanup-on-success 2>&1 | tee /tmp/crypto-agility-e2e.log
 
       - name: Diagnostics on failure
         if: failure()

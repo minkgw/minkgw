@@ -10,7 +10,7 @@ with Gateway API v1.7.1 experimental CRDs and minkgw installed with
   gRPC stream across k3s/kube-router conntrack. Shared fixtures (namespace,
   policy ConfigMap, GatewayClass) are created atomically with `kubectl create`
   and mutated/deleted only with server-side UID preconditions (`DeleteOptions`
-  on DELETE via `kubectl proxy` and RFC 6902 JSON Patch `test` on PATCH).
+  on DELETE via `kubectl delete --raw ... -f -` and RFC 6902 JSON Patch `test` on PATCH).
 
   1. Stage 1 (`audit` mode): Creates `audit: { blockedKeyAlgorithms: ["P-256"] }`
      via `minkgw-ca-e2e` referencing `minkgw/ca-e2e-tls-policy` and provisions a
@@ -56,7 +56,6 @@ import http.client
 import json
 import os
 import re
-import selectors
 import socket
 import ssl
 import subprocess
@@ -1268,89 +1267,6 @@ def _k8s_api_path(kind: str, name: str, *, namespace: str | None = None) -> str:
     raise ValueError(f"unsupported resource kind {kind!r} for UID-preconditioned delete")
 
 
-@contextlib.contextmanager
-def _kubectl_api_proxy(timeout: float = 15.0):
-    """Run a short-lived local `kubectl proxy` so raw DELETEs can carry DeleteOptions JSON."""
-    proc = subprocess.Popen(
-        ["kubectl", "proxy", "--address=127.0.0.1", "--port=0"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    sel = selectors.DefaultSelector()
-    try:
-        assert proc.stdout is not None
-        sel.register(proc.stdout, selectors.EVENT_READ)
-        deadline = time.monotonic() + timeout
-        port: int | None = None
-        output_lines: list[str] = []
-        while time.monotonic() < deadline:
-            remaining = max(0.05, deadline - time.monotonic())
-            events = sel.select(timeout=remaining)
-            if not events:
-                if proc.poll() is not None:
-                    break
-                continue
-            line = proc.stdout.readline()
-            if not line:
-                break
-            output_lines.append(line.rstrip())
-            match = re.search(r"127\.0\.0\.1:(\d+)", line)
-            if match:
-                port = int(match.group(1))
-                break
-        if port is None:
-            stderr_text = ""
-            if proc.poll() is not None and proc.stderr is not None:
-                stderr_text = proc.stderr.read().strip()
-            raise RuntimeError(
-                f"failed to start kubectl proxy within {timeout:.1f}s "
-                f"(rc={proc.poll()}, stdout={output_lines!r}, stderr={stderr_text!r})"
-            )
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        sel.close()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5.0)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
-
-
-def _k8s_api_request(
-    base_url: str,
-    method: str,
-    path: str,
-    body: dict[str, Any] | None = None,
-    *,
-    timeout: float = 15.0,
-) -> tuple[int, dict[str, Any]]:
-    data: bytes | None = None
-    headers: dict[str, str] = {"Accept": "application/json"}
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            parsed = json.loads(raw) if raw.strip() else {}
-            return resp.status, parsed if isinstance(parsed, dict) else {}
-    except urllib.error.HTTPError as err:
-        raw = err.read().decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(raw) if raw.strip() else {}
-        except json.JSONDecodeError:
-            parsed = {"message": raw}
-        return err.code, parsed if isinstance(parsed, dict) else {"message": raw}
-
-
 def _delete_with_uid_precondition(
     kind: str,
     name: str,
@@ -1359,9 +1275,8 @@ def _delete_with_uid_precondition(
     namespace: str | None = None,
     wait: bool = False,
     verbose: bool = False,
-    base_url: str | None = None,
 ) -> bool:
-    """Atomically delete `kind/name` using server-side `DeleteOptions.preconditions.uid`."""
+    """Atomically delete `kind/name` using server-side `DeleteOptions.preconditions.uid` via `kubectl delete --raw`."""
     path = _k8s_api_path(kind, name, namespace=namespace)
     delete_options = {
         "apiVersion": "v1",
@@ -1369,45 +1284,47 @@ def _delete_with_uid_precondition(
         "preconditions": {"uid": expected_uid},
     }
     target = f"{namespace}/{name}" if namespace else name
-
-    def _run(url: str) -> bool:
-        status, payload = _k8s_api_request(url, "DELETE", path, delete_options)
-        if status == 404:
+    proc = _run_cmd(
+        ["kubectl", "delete", "--raw", path, "-f", "-"],
+        input_text=json.dumps(delete_options),
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        lower = detail.lower()
+        if "notfound" in lower or "not found" in lower or "404" in lower:
             return False
-        if status == 409:
+        if "conflict" in lower or "precondition" in lower or "409" in lower:
             if verbose:
-                msg = payload.get("message", "conflict")
                 print(
                     f"==> Skipping delete of {kind} {target}: lost ownership "
-                    f"(expected UID {expected_uid!r}): {msg}",
+                    f"(expected UID {expected_uid!r}): {detail}",
                     flush=True,
                 )
             return False
-        if status not in (200, 202):
-            raise RuntimeError(
-                f"atomic DELETE {kind} {target} (uid={expected_uid}) failed with HTTP {status}: {payload}"
-            )
-        if wait:
-            def _gone() -> None:
-                get_status, get_payload = _k8s_api_request(url, "GET", path)
-                if get_status == 404:
-                    return
-                if get_status != 200:
-                    raise AssertionError(
-                        f"GET {kind} {target} while waiting for deletion returned HTTP {get_status}: {get_payload}"
-                    )
-                cur_uid = str(get_payload.get("metadata", {}).get("uid") or "")
-                if cur_uid != expected_uid:
-                    return
-                raise AssertionError(f"{kind} {target} (uid={expected_uid}) still terminating")
+        raise RuntimeError(
+            f"atomic DELETE {kind} {target} (uid={expected_uid}) failed ({proc.returncode}): {detail}"
+        )
 
-            assert_eventually(f"{kind} {target} deleted", _gone, timeout=180.0, interval=1.0)
-        return True
+    if wait:
+        def _gone() -> None:
+            get_proc = _run_cmd(["kubectl", "get", "--raw", path], check=False)
+            if get_proc.returncode != 0:
+                get_detail = (get_proc.stderr or get_proc.stdout).strip()
+                get_lower = get_detail.lower()
+                if "notfound" in get_lower or "not found" in get_lower or "404" in get_lower:
+                    return
+                raise AssertionError(
+                    f"GET {kind} {target} while waiting for deletion failed ({get_proc.returncode}): {get_detail}"
+                )
+            payload = json.loads(get_proc.stdout) if get_proc.stdout.strip() else {}
+            cur_uid = str(payload.get("metadata", {}).get("uid") or "")
+            if cur_uid != expected_uid:
+                return
+            raise AssertionError(f"{kind} {target} (uid={expected_uid}) still terminating")
 
-    if base_url is not None:
-        return _run(base_url)
-    with _kubectl_api_proxy() as proxy_url:
-        return _run(proxy_url)
+        assert_eventually(f"{kind} {target} deleted", _gone, timeout=180.0, interval=1.0)
+    return True
 
 
 def create_exclusive_fixtures(
@@ -1440,7 +1357,14 @@ def create_exclusive_fixtures(
             raise RuntimeError(f"created GatewayClass {GATEWAY_CLASS} returned empty metadata.uid")
         owned.gateway_class = (GATEWAY_CLASS, gc_uid)
     except Exception:
-        _cleanup_resources(owned, verbose=verbose)
+        try:
+            _cleanup_resources(owned, verbose=verbose)
+        except Exception as cleanup_exc:
+            print(
+                f"==> Warning: rollback cleanup after create failure also failed: {cleanup_exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         raise
     return owned
 
@@ -1452,35 +1376,49 @@ def _cleanup_resources(
 ) -> None:
     if owned.gateway_class is None and owned.configmap is None and not owned.namespaces:
         return
-    with _kubectl_api_proxy() as base_url:
-        if owned.gateway_class is not None:
-            gc_name, gc_uid = owned.gateway_class
-            if verbose:
-                print(f"==> Deleting owned GatewayClass {gc_name} (uid={gc_uid})...", flush=True)
-            _delete_with_uid_precondition("gatewayclass", gc_name, gc_uid, verbose=verbose, base_url=base_url)
-        if owned.configmap is not None:
-            cm_ns, cm_name, cm_uid = owned.configmap
-            if verbose:
-                print(f"==> Deleting owned ConfigMap {cm_ns}/{cm_name} (uid={cm_uid})...", flush=True)
+    errors: list[str] = []
+    if owned.gateway_class is not None:
+        gc_name, gc_uid = owned.gateway_class
+        if verbose:
+            print(f"==> Deleting owned GatewayClass {gc_name} (uid={gc_uid})...", flush=True)
+        try:
+            _delete_with_uid_precondition("gatewayclass", gc_name, gc_uid, verbose=verbose)
+        except Exception as exc:
+            errors.append(f"gatewayclass/{gc_name}: {exc}")
+    if owned.configmap is not None:
+        cm_ns, cm_name, cm_uid = owned.configmap
+        if verbose:
+            print(f"==> Deleting owned ConfigMap {cm_ns}/{cm_name} (uid={cm_uid})...", flush=True)
+        try:
             _delete_with_uid_precondition(
                 "configmap",
                 cm_name,
                 cm_uid,
                 namespace=cm_ns,
                 verbose=verbose,
-                base_url=base_url,
             )
-        for ns_name, ns_uid in reversed(owned.namespaces):
-            if verbose:
-                print(f"==> Deleting owned namespace {ns_name} (uid={ns_uid})...", flush=True)
+        except Exception as exc:
+            errors.append(f"configmap/{cm_ns}/{cm_name}: {exc}")
+    for ns_name, ns_uid in reversed(owned.namespaces):
+        if verbose:
+            print(f"==> Deleting owned namespace {ns_name} (uid={ns_uid})...", flush=True)
+        try:
             _delete_with_uid_precondition(
                 "namespace",
                 ns_name,
                 ns_uid,
                 wait=True,
                 verbose=verbose,
-                base_url=base_url,
             )
+        except Exception as exc:
+            errors.append(f"namespace/{ns_name}: {exc}")
+    if errors:
+        raise RuntimeError(f"cleanup encountered {len(errors)} error(s): " + "; ".join(errors))
+    if verbose:
+        print(
+            "[PASS] Cleanup: owned GatewayClass, ConfigMap, and Namespace deleted via server-side UID preconditions",
+            flush=True,
+        )
 
 
 def _remove_network_policy_and_label(pod_name: str | None, *, verbose: bool) -> None:
@@ -2287,6 +2225,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Delete newly created test resources on completion (NetworkPolicy/temp files are always removed)",
     )
     parser.add_argument(
+        "--cleanup-on-success",
+        action="store_true",
+        help="Delete newly created test resources only when all stages succeed (preserves fixtures for diagnostics on failure)",
+    )
+    parser.add_argument(
         "--allow-controller-restart",
         action="store_true",
         help=(
@@ -2310,6 +2253,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     owned = OwnedFixtures()
     isolated_pod: str | None = None
+    test_error: BaseException | None = None
 
     with tempfile.TemporaryDirectory(prefix="minkgw-ca-e2e-") as workdir:
         certs = generate_ephemeral_certs(workdir, hostname=GATEWAY_HOST)
@@ -2347,11 +2291,31 @@ def main(argv: list[str] | None = None) -> int:
                 configmap_uid=configmap_uid,
                 verbose=args.verbose,
             )
+        except BaseException as exc:
+            test_error = exc
+            raise
         finally:
+            cleanup_errors: list[str] = []
             if isolated_pod is not None:
-                _remove_network_policy_and_label(isolated_pod, verbose=args.verbose)
-            if args.cleanup:
-                _cleanup_resources(owned, verbose=args.verbose)
+                try:
+                    _remove_network_policy_and_label(isolated_pod, verbose=args.verbose)
+                except Exception as exc:
+                    cleanup_errors.append(f"networkpolicy/label cleanup: {exc}")
+            if args.cleanup or (args.cleanup_on_success and test_error is None):
+                try:
+                    _cleanup_resources(owned, verbose=args.verbose)
+                except Exception as exc:
+                    cleanup_errors.append(str(exc))
+            if cleanup_errors:
+                summary = "; ".join(cleanup_errors)
+                if test_error is not None:
+                    print(
+                        f"==> Warning: cleanup also failed after test error: {summary}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    raise RuntimeError(f"cleanup failed: {summary}")
 
     print("All MIP-0002 Phase 4 k3s crypto agility e2e checks passed!", flush=True)
     return 0
