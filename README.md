@@ -36,7 +36,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, TLS certificate for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
   --namespace minkgw --create-namespace
 ```
 
@@ -132,7 +132,7 @@ See [`docs/`](docs/) for detailed design and operational guides:
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```
