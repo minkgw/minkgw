@@ -91,18 +91,19 @@ minkgw has three trust domains with different threat exposure:
 
 ## Deployment Hardening Checklist
 
-- **Keep gRPC TLS on.** `grpcTls.enabled` defaults to `true`; leave it. To use your own CA, set `grpcTls.secretName` to a Secret with `ca.crt`, `tls.crt`, `tls.key` whose certificate names the controller Service. Use a CA that signs nothing else.
+- **Keep gRPC TLS on.** `grpcTls.enabled` defaults to `true`; leave it. To use your own CA, set `grpcTls.secretName` to a Secret with `ca.crt`, `tls.crt`, `tls.key` whose certificate names the controller Service. Use a CA that signs nothing else. Because the Helm chart's auto-generated `grpcTls` Secret uses RSA-2048 (`genSignedCert`), supply your own `grpcTls.secretName` (for example, `P-384` or `RSA-3072`) when enforcing `blockedKeyAlgorithms: ["RSA"]` or `minRsaBits: 3072`.
 - **Never set `GRPC_TLS_INSECURE=true` in production.** With this flag the dataplane connects without TLS, so its token, the config and the private keys in it cross the network in plaintext. It exists for local development only.
 - **Never run with `RUST_LOG=trace` in production.** The HTTP stack's trace-level logs include request headers, which can include `Authorization` headers and other credentials.
 - **Restrict access to controller port 50051.** Set `controller.networkPolicy.enabled=true` if your network plugin enforces NetworkPolicies.
 - **Use ReferenceGrants for cross-namespace references.** Do not rely on namespace boundaries alone -- create explicit ReferenceGrant resources to control which routes can reference which backends and secrets.
+- **Enforce cryptographic policy via `GatewayClass.spec.parametersRef`.** Stage stricter TLS policies (such as deprecating `P-256`, raising `minTlsVersion: "1.3"`, or preferring `X25519MLKEM768`) under `audit:` before promoting to `enforce:`. Before declaring a policy cutover complete, confirm `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` and matching `minkgw_tls_policy_applied_info` digests on every dataplane pod's `:9090/metrics`.
 - **Monitor `proxy_tls_cert_expiry_seconds`.** It is the Unix timestamp at which the first of a dataplane's listener certificates expires, or `0` if it has none. Alert before that, for example two weeks ahead with `proxy_tls_cert_expiry_seconds > 0 and proxy_tls_cert_expiry_seconds - time() < 14 * 86400`.
 
 ## Security Features
 
 minkgw's dataplane includes the following security controls:
 
-**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs. The released images are not FIPS builds: they do not use the FIPS-validated module of aws-lc-rs. No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references, and TLS private key material zeroized on drop.
+**TLS.** TLS 1.2+ only, implemented with rustls backed by aws-lc-rs. The released images are not FIPS builds: they do not use the FIPS-validated module of aws-lc-rs. No OpenSSL dependency. Certificate selection is SNI-based, with per-listener TLS configuration compiled from Kubernetes Secret references, and TLS private key material zeroized on drop. Cluster administrators can enforce and dry-run (`enforce` / `audit`) cryptographic policies via `GatewayClass.spec.parametersRef` pointing to a core `ConfigMap` (`tlsPolicy.yaml`), covering minimum TLS version, ordered key-exchange groups (including post-quantum hybrid preference for `X25519MLKEM768`), blocked key algorithms (across key exchange, signatures, and verified X.509 certificate paths on both frontend and backend TLS), and minimum RSA key size (`minRsaBits`). Changes propagate live with zero pod restarts and are verified via `minkgw_controller_dataplane_policy_pending_pods` and per-pod `minkgw_tls_policy_applied_info`.
 
 **Header injection prevention.** CRLF sequences in header values are rejected to prevent HTTP response splitting and header injection attacks.
 

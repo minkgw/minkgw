@@ -181,6 +181,10 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `controller.logLevel` | `info` | `RUST_LOG` (`env_logger` syntax, e.g. `minkgw_controller=debug`) |
 | `controller.gatewayClassName` | `minkgw` | Name of the GatewayClass that the chart creates |
 | `controller.controllerName` | `github.com/minkgw/minkgw` | `controllerName` of that GatewayClass. The controller serves every GatewayClass with it. See [Several installs in one cluster](#several-installs-in-one-cluster) |
+| `controller.parametersRef.group` | `""` | Optional `GatewayClass.spec.parametersRef.group` (string; must be `""` for core `ConfigMap` when set) |
+| `controller.parametersRef.kind` | `""` | Optional `GatewayClass.spec.parametersRef.kind` (string; set to `"ConfigMap"` to attach) |
+| `controller.parametersRef.namespace` | `""` | Optional `GatewayClass.spec.parametersRef.namespace` (string) |
+| `controller.parametersRef.name` | `""` | Optional `GatewayClass.spec.parametersRef.name` (string; overrides the `tlsPolicy.enabled` starter ConfigMap ref when set) |
 | `controller.securityContext` / `.containerSecurityContext` | non-root UID 1000, read-only root, no capabilities | Pod and container security contexts |
 | `dataplane.image.repository` | `ghcr.io/minkgw/dataplane` | Dataplane image the controller provisions |
 | `dataplane.image.tag` | `""` (the chart's `appVersion`) | Image tag |
@@ -214,9 +218,102 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `dataplane.service.loadBalancerIpAnnotation` | `""` | Optional annotation key on `LoadBalancer` Services for static `Gateway.spec.addresses` IPs (e.g. `metallb.io/loadBalancerIPs`); empty uses `spec.loadBalancerIP` |
 | `controller.networkPolicy.enabled` | `false` | NetworkPolicy that admits only dataplane pods to the config stream port |
 | `grpcTls.enabled` | `true` | TLS on the config stream |
-| `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates one |
+| `grpcTls.secretName` | `""` | Your own Secret (`ca.crt`, `tls.crt`, `tls.key`); empty generates an RSA-2048 secret (`genSignedCert`; supply your own when enforcing `blockedKeyAlgorithms: ["RSA"]` or `minRsaBits: 3072`) |
+| `tlsPolicy.enabled` | `false` | Render an optional starter `ConfigMap` for `GatewayClass` TLS policy (bool; decoupled from Deployment pod specs for zero restarts) |
+| `tlsPolicy.configMapName` | `""` | Starter `ConfigMap` name (string; defaults to `<fullname>-tls-policy` when empty) |
+| `tlsPolicy.yaml` | `""` | Policy YAML written to `ConfigMap` `data["tlsPolicy.yaml"]` (string) |
 | `serviceAccount.create` / `.name` / `.annotations` | `true` / `""` / `{}` | Controller ServiceAccount |
 | `nameOverride` / `fullnameOverride` | `""` | Resource naming |
+
+## Cryptographic Agility (`GatewayClass` TLS Policy)
+
+Cluster administrators can enforce or dry-run cryptographic TLS policies per `GatewayClass` via `GatewayClass.spec.parametersRef` pointing to a core `ConfigMap` containing `tlsPolicy.yaml` (see [MIP-0002](./mip-0002-ca.md)). Either attach an existing `ConfigMap` with `controller.parametersRef.*` or let the chart render a starter `ConfigMap` with `tlsPolicy.enabled: true` and `tlsPolicy.yaml`.
+
+For example, these Helm values create a starter `ConfigMap` that runs a dry-run audit flagging `P-256` usage (see the [full `tlsPolicy.yaml` schema](./mip-0002-ca.md#22-gatewayclassspecparametersref-and-configmap-schema) for `enforce:`, `minTlsVersion`, `kxGroups`, `cipherSuites`, `signatureAlgorithms`, `minRsaBits`, and scope options):
+
+```yaml
+tlsPolicy:
+  enabled: true
+  yaml: |
+    audit:
+      blockedKeyAlgorithms:
+        - P-256
+```
+
+> **Live propagation per Gateway API `v1.7.1`:** Changes to a `GatewayClass`'s referenced `ConfigMap` propagate **live** to existing Gateways with **zero controller or dataplane pod restarts**. New handshakes (including session resumptions) immediately use the updated policy; already-established HTTP/2, gRPC, WebSocket, and L4 TLS connections finish serving cleanly while tracked in `minkgw_tls_connections_stale_policy`.
+
+> **Auto-generated `grpcTls` Secret uses RSA-2048:** `templates/grpc-tls-secret.yaml` generates an RSA-2048 certificate by default (`genSignedCert`). The control-plane `grpcTls` config stream is kept strictly separate from `GatewayClass` policy so corrective updates can always be pushed, and deployments enforcing `blockedKeyAlgorithms: ["RSA"]` or `minRsaBits: 3072` should supply their own Secret via `grpcTls.secretName` (e.g., `P-384` or `RSA-3072`).
+
+### Upgrade and Rollback Order (`0.8.x` ↔ `enforce:`)
+
+Treat both upgrades and rollbacks as **two-step, observed transitions** rather than back-to-back edits:
+
+- **Upgrading from `0.8.x`:** Upgrade both the controller and dataplane images first, wait for both rollouts to complete across all active pods, and **only then** enable `enforce:` in `tlsPolicy.yaml`.
+- **Rolling back to `0.8.x`:** Remove `enforce:` (either clear `tlsPolicy.yaml` or change it to an `audit:`-only policy) **and verify reconciliation completed before changing any images**:
+  1. Confirm the `GatewayClass` reports valid status (`Accepted=True`, `minkgw.dev/ParametersValid=True`) with `observedGeneration` matching its current `metadata.generation` and `minkgw.dev/ParametersValid`'s `message` referencing the current `ConfigMap` `resourceVersion` (`rv=<rv>`).
+  2. Confirm the controller-namespace `Secret` `minkgw-tls-policy-lkg` no longer carries `enforce:` for that class — either the raw `<class>` key is absent (for an empty policy) or its stored record reflects the `audit:`-only policy. The controller persists or deletes LKG before updating serving state, and a failed LKG write requeues while retaining the old policy.
+  3. Confirm `minkgw_controller_dataplane_policy_pending_pods == 0` and every active dataplane pod's `:9090/metrics` exposes the cleared `enforce_digest="default"` (and expected `audit_digest`, or `none` for an empty policy) on `minkgw_tls_policy_applied_info`.
+
+  Starting the image rollback before those checks pass risks starting a legacy `0.8.x` controller against an LKG record that still contains `enforce:`: it rejects the `ConfigMap` (`Accepted=False`), falls back to the stored `enforce:` record, and `0.8.x` dataplane pods refuse that config and never become ready (leaving the rollout stuck because `maxUnavailable: 0` keeps the newer pods serving).
+
+### Mixed `signatureAlgorithms` Lists and TLS 1.3
+
+Protocol versions are chosen per rule set rather than per certificate. A mixed `signatureAlgorithms` list such as `["rsa_pkcs1_sha256", "ecdsa_secp256r1_sha256"]` keeps TLS 1.3 enabled (for ECDSA certificates), so an RSA listener under that rule set rejects clients that offer TLS 1.3 because PKCS#1 signatures are disallowed in TLS 1.3. Include at least one `rsa_pss_rsae_*` entry (for example, `rsa_pss_rsae_sha256` or `rsa_pss_rsae_sha384`) whenever RSA certificates must serve TLS 1.3.
+
+### Zero-Downtime Cutover Runbook
+
+1. **Stage candidate rules under `audit:`** (keeping any active `enforce:` rules intact) in `ConfigMap` key `tlsPolicy.yaml` referenced by `GatewayClass.spec.parametersRef`. Monitor `minkgw_controller_noncompliant_certs` (`:8082/metrics`), `minkgw_tls_noncompliant_certs` (`:9090/metrics`), Gateway/`ListenerSet`/`BackendTLSPolicy` `Warning` events, `rate(minkgw_tls_policy_violations_total{action="audited"}[5m])`, and `minkgw_dataplane::tls_compliance` logs.
+2. **Confirm the candidate `audit:` policy is actually installed on every serving replica before reading audit metrics:** A malformed `ConfigMap` retains LKG and a disconnected replica keeps serving its prior policy — both produce zero new audit events. Read the expected `enforce_digest` and `audit_digest` from the `GatewayClass` `minkgw.dev/ParametersValid` condition message (`ConfigMap <ns>/<name> (rv=<rv>) active; enforce_digest=<digest>, audit_digest=<digest>`):
+
+   ```bash
+   kubectl get gatewayclass <class> -o jsonpath='{.status.conditions[?(@.type=="minkgw.dev/ParametersValid")].message}'
+   ```
+
+   **Wait for freshness before trusting those digests:** After an edit, `Accepted=True`, `ParametersValid=True`, `minkgw_controller_dataplane_policy_pending_pods == 0`, and matching pod digests can all remain true for the *previous* revision until the controller processes the watch event. Confirm that `minkgw.dev/ParametersValid`'s `observedGeneration` matches `GatewayClass.metadata.generation` and that `rv=<rv>` in its `message` matches the current `ConfigMap` `metadata.resourceVersion` (`kubectl get configmap <name> -n <ns> -o jsonpath='{.metadata.resourceVersion}'`). When a block is omitted, its fixed digest value is `default` (no `enforce:` block) or `none` (no `audit:` block); for an empty/default policy, the condition message reads `ConfigMap <ns>/<name> (rv=<rv>) specifies empty/default TLS policy` with no digest text, in which case the expected pair is `enforce_digest="default"`, `audit_digest="none"`. Verify:
+   - The `GatewayClass` reports `Accepted=True` and `minkgw.dev/ParametersValid=True` for the current `generation` and `ConfigMap` `rv`, with healthy/fresh scrapes on the controller (`:8082/metrics`) and every active dataplane pod (`:9090/metrics`).
+   - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` (treating missing pods or scrapes as pending, never compliant).
+   - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1`.
+3. **Rotate non-compliant credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, backend server certs, and CA `ConfigMap`s with compliant keys (for example, `P-384` or `RSA-3072`; reserve `Ed25519` for internal mTLS and backend certs since browsers and CA/B Baseline Requirements exclude it). If enforcing `RSA` / `minRsaBits: 3072` cluster-wide, also supply `grpcTls.secretName` and restart the controller after rotating so it reloads the server certificate.
+4. **Verify a clean audit window before promoting:** Ensure representative frontend and backend handshakes actually exercised the candidate `audit:` policy across the window, with continuous healthy scrapes on every active pod (accounting for pod restarts or scrape gaps, which make the window incomplete; `minkgw_dataplane::tls_compliance` logs can corroborate):
+   - No positive increase **and** no newly appearing nonzero `minkgw_tls_policy_violations_total{action="audited"}` series across the observation window. This counter resolves labeled handles lazily on the first violation, so a clean deployment emits no `action="audited"` series at all, and a single violation between scrapes can appear at `1` and stay flat — making `rate()` alone empty at first and then `0`. Check for active `minkgw_tls_handshakes_total` traffic and compare raw counter series (handling absent clean series explicitly rather than coalescing missing rates to zero).
+   - No positive `minkgw_controller_noncompliant_certs` (`:8082/metrics`) or `minkgw_tls_noncompliant_certs` (`:9090/metrics`) series. Both gauges emit only positive counts (no zero-valued series when clean), so check with `(sum(minkgw_controller_noncompliant_certs) or vector(0)) == 0` and `(sum(minkgw_tls_noncompliant_certs) or vector(0)) == 0` **only after** confirming the controller and every active dataplane target are `up` and scraped successfully.
+5. **Promote to `enforce:` and verify every active endpoint:** Because the audited candidate is the effective `enforce ∩ audit` rule set per direction, author `enforce:` as the **complete intended replacement policy** preserving all existing restrictions and scopes (unless deliberately relaxing them) — replacing `enforce:` with an incremental `audit:` block alone can accidentally re-enable previously blocked algorithms (for example, promoting `audit: {minRsaBits: 3072}` on top of `enforce: {blockedKeyAlgorithms: ["P-256"]}` must set **both** in `enforce:`). Do **not** rely on `Gateway` `Programmed=True` alone to confirm convergence (a disconnected or skewed replica could still run the prior policy). Wait until `minkgw.dev/ParametersValid` reflects the current `GatewayClass` `generation` and new `ConfigMap` `resourceVersion` (`rv=<rv>`), read the updated expected digests as in step 2 (`audit_digest` is `none` if the `audit:` block was removed), and verify **both**:
+   - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics`, **and**
+   - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1` (treating missing pods as pending).
+
+   Watch `minkgw_tls_connections_stale_policy` return to `0` as pre-flip connections close. To perform a **controlled, accelerated cutover** (gracefully replacing pods instead of waiting indefinitely for idle long-lived streams), run:
+
+   ```bash
+   kubectl rollout restart -n <gateway-namespace> deployment/<gateway-deployment>
+   kubectl rollout status -n <gateway-namespace> deployment/<gateway-deployment>
+   ```
+
+   This is a **rolling replacement, not an immediate cutoff**: existing sessions on old pods keep running through pod scheduling/rollout plus `preStop` and `drainSeconds` (default `5s` preStop + `25s` drain, `35s` total `terminationGracePeriodSeconds`), and a pod's `minkgw_tls_connections_stale_policy` gauge can disappear from the scrape set once its endpoint leaves rotation even while its connections are still draining. Wait for the rollout to complete and old pod UIDs to terminate, then re-verify `minkgw_tls_policy_applied_info` on every new endpoint. For a **truly immediate incident response** (for example, revoking a compromised algorithm where even 25–35s of continued serving is unacceptable), use an externally enforced isolation or session-termination mechanism known to cover already-established flows across all ingress and egress paths, and verify old connections are actually gone or unreachable before declaring containment. Deployment-dependent Kubernetes actions such as `NetworkPolicy` updates (which may leave existing conntrack flows open depending on the CNI plugin), load-balancer endpoint removal (which may drain existing connections), or force-deleting pods (which removes the API object without confirming the process stopped) are potentially disruptive measures, not guarantees of immediate termination.
+
+### Compliance Metrics & Structured Logs
+
+**Controller (`:8082/metrics`):**
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `minkgw_controller_tls_policy_invalid` | Gauge | `gateway_class` | `1` when `parametersRef` cannot be resolved or fails validation |
+| `minkgw_controller_tls_policy_errors_total` | Counter | `gateway_class`, `reason` | Policy resolution, validation, and `minkgw-tls-policy-lkg` persistence errors (including `lkg_write_failed`) |
+| `minkgw_controller_noncompliant_certs` | Gauge | `gateway_class`, `role` | Referenced `Secret`s / CA `ConfigMap`s violating active `enforce` or `audit` policy (`listener`, `backend_client`, `frontend_ca`, `backend_ca`) |
+| `minkgw_controller_dataplane_policy_pending_pods` | Gauge | `gateway_namespace`, `gateway_name` | Active `EndpointSlice` pods lacking matching applied `(enforce_digest, audit_digest)` ACKs |
+
+**Dataplane (`:9090/metrics`):**
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `minkgw_tls_policy_applied_info` | Gauge | `enforce_digest`, `audit_digest` | `1` for the pod's currently installed `(enforce_digest, audit_digest)` pair (old label sets removed on swap) |
+| `minkgw_tls_handshakes_total` | Counter | `direction`, `protocol_version`, `kx_group` | Successful TLS handshakes (`direction`: `frontend` \| `backend`; `"resumed"` when `kx_group` is omitted) |
+| `minkgw_tls_negotiated_cipher_suites_total` | Counter | `direction`, `cipher_suite` | Successful TLS negotiations by IANA cipher suite name |
+| `minkgw_tls_handshake_failures_total` | Counter | `direction`, `reason` | Failed TLS handshakes (`kx_group`, `signature_scheme`, `tls_version`, `cipher_suite`, `server_cert_key`, `client_cert_key`, `backend_cert_key`, `trust_anchor_key`, `no_client_cert`, `peer_alert`, `timeout`, `other`) |
+| `minkgw_tls_policy_violations_total` | Counter | `direction`, `action`, `reason`, `algorithm` | Policy violations (`action`: `rejected` \| `audited`) |
+| `minkgw_tls_noncompliant_certs` | Gauge | `role`, `algorithm` | Non-compliant loaded certs/anchors (excludes the internal `P-384` bootstrap cert) |
+| `minkgw_tls_connections_stale_policy` | Gauge | `direction` | Live TLS connections accepted or dialed under an earlier `enforce_policy_digest` (including upgraded WebSockets and `TLSRoute` `Terminate`) |
+
+**Structured compliance logs (`minkgw_dataplane::tls_compliance`, `WARN`):** Emitted on violation events with `direction`, `action`, `reason`, `algorithm`, `suppressed`, `listener_port`, `backend_service`, `backend_port`, `sni`, `peer_ip`, `tls_version`, `kx_group`, `signature_scheme`, `cert_serial`, and `cert_subject_cn`. Logs are rate-limited per `(direction, reason, algorithm)` via a token bucket (burst `10`, refill `1/s`, reporting `suppressed=N` on the next emitted line) and **never** contain private keys, PEM material, or request payloads.
 
 ## Building Images
 
@@ -509,4 +606,14 @@ make conformance-run CONFORMANCE_RUN='TestConformance/HTTPRouteSimpleSameNamespa
 ```
 
 The report is extracted to `tests/conformance/conformance-report.yaml` and the full log to `/tmp/conformance-incluster.txt`. `make conformance-run` waits for a previous run's namespaces to be gone first; never run two suites against one cluster at once.
+
+### Crypto-Agility Live E2E Suite
+
+To run the live k3s MIP-0002 cryptographic agility suite (`tests/e2e/crypto_agility_e2e.py`) against a dedicated cluster:
+
+```bash
+make crypto-agility-e2e CRYPTO_AGILITY_E2E_ARGS=--allow-controller-restart
+```
+
+`--allow-controller-restart` is opt-in because Stage 3 recycles `minkgw-controller` pods in namespace `minkgw` to sever an existing gRPC stream across conntrack. By default the `Makefile` target passes `--cleanup`; CI (`.github/workflows/conformance.yml`) passes `--verbose --allow-controller-restart --cleanup-on-success`, which removes owned test fixtures using server-side UID preconditions (`kubectl delete --raw ... -f -`) only after all four stages pass.
 
