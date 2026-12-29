@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `GatewayClass` TLS cryptographic policy enforcement (`enforce:`, which `0.8.2` and earlier rejected) and dry-run auditing (`audit:`) via `GatewayClass.spec.parametersRef` (`tlsPolicy.yaml`) with zero pod restarts, covering minimum TLS version, ordered key-exchange groups (including `X25519MLKEM768`), cipher suites, signature algorithms, blocked key algorithms across key exchange/signatures/X.509 paths, and `minRsaBits`. Also adds seven dataplane compliance metrics on `:9090/metrics` (including `minkgw_tls_policy_applied_info`, `minkgw_tls_policy_violations_total`, and `minkgw_tls_connections_stale_policy`), rate-limited `WARN` logs on target `minkgw_dataplane::tls_compliance`, and Helm chart values `controller.parametersRef.*` and `tlsPolicy.*` (`enabled`, `configMapName`, `yaml`). See [`docs/deployment.md`](docs/deployment.md#cryptographic-agility-gatewayclass-tls-policy) and [`docs/mip-0002-ca.md`](docs/mip-0002-ca.md).
+- `GatewayClass` TLS cryptographic policy enforcement (`enforce:`, which `0.8.3` and earlier rejected) and dry-run auditing (`audit:`) via `GatewayClass.spec.parametersRef` (`tlsPolicy.yaml`) with zero pod restarts, covering minimum TLS version, ordered key-exchange groups (including `X25519MLKEM768`), cipher suites, signature algorithms, blocked key algorithms across key exchange/signatures/X.509 paths, and `minRsaBits`. Also adds seven dataplane compliance metrics on `:9090/metrics` (including `minkgw_tls_policy_applied_info`, `minkgw_tls_policy_violations_total`, and `minkgw_tls_connections_stale_policy`), rate-limited `WARN` logs on target `minkgw_dataplane::tls_compliance`, and Helm chart values `controller.parametersRef.*` and `tlsPolicy.*` (`enabled`, `configMapName`, `yaml`). See [`docs/deployment.md`](docs/deployment.md#cryptographic-agility-gatewayclass-tls-policy) and [`docs/mip-0002-ca.md`](docs/mip-0002-ca.md).
 - Chart values for dataplane settings that had none: `dataplane.maxRequestBodyBytes` (the limit was fixed at 10 MiB), `dataplane.l4IdleTimeoutSeconds`, `dataplane.udpIdleTimeoutSeconds`, `dataplane.externalAuthTimeoutMilliseconds`, and `dataplane.tracing.headersSecret` for trace collectors that need an API key ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - The chart value `controller.controllerName` is back, and now the controller uses it. Two installs in one cluster work side by side if each has a name and a namespace of its own. `0.8.2` had removed the value because the controller ignored it ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - The controller detects another install in the cluster with the same `controllerName`. The two used to overwrite each other's dataplanes endlessly. Now one waits until the other is gone, logs an error, and sets the new metric `minkgw_controller_install_conflict`. The ClusterRole gets two new read permissions for this: list ClusterRoleBindings, and get the Leases named `minkgw-controller` ([#133](https://github.com/minkgw/minkgw/issues/133)).
@@ -20,12 +20,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Moving minkgw to another namespace no longer breaks it when the new release is installed before the old one is removed, for example by one commit with Flux. Uninstalling the old release could delete the GatewayClass, ClusterRole and ClusterRoleBinding of the new one. The names of the ClusterRole and its binding now end with the namespace, and the controller creates the chart's GatewayClass again if it is missing. For this it may now create GatewayClasses, and patch the one of the chart.
-- Changing `targetNamespace` of a Flux HelmRelease no longer leaves the old controller, its Service and its Secret behind. The chart did not name the namespace of these objects, and Flux looked for them in the new one. This works once a release newer than `0.8.2` is installed; [how to move from an older one](docs/deployment.md#moving-to-another-namespace).
+- Changing `targetNamespace` of a Flux HelmRelease no longer leaves the old controller, its Service and its Secret behind. The chart did not name the namespace of these objects, and Flux looked for them in the new one. This works once a release newer than `0.8.3` is installed; [how to move from an older one](docs/deployment.md#moving-to-another-namespace).
 - The controller no longer writes the status of a `ListenerSet` whose parent Gateway belongs to another controller. It reported `parent Gateway not found`, and overwrote the status from the Gateway's own controller. It also no longer adds a status entry to the routes of such a `ListenerSet`.
 - The dataplane accepts IPv6 clients. Its listeners and its health and metrics ports listened on `0.0.0.0` only, so it could not work in IPv6-only clusters ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A malformed or cut-off request body is answered with `400` instead of `502`, so it no longer counts as a backend error. A streamed body over the size limit is answered with `413` also if the backend speaks HTTP/2, where it was `502` ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A deleted Service stays deleted for a controller that starts later, also if an EndpointSlice without an owner outlives it. The new controller took such a slice for the Service: routes went from `BackendNotFound` back to `ResolvedRefs=True`, and requests could go to the slice's endpoints. Endpoints are now used only once their Service has been seen ([#130](https://github.com/minkgw/minkgw/issues/130)).
 - A `GRPCRoute` whose backend Service does not exist reports `ResolvedRefs=False` with reason `BackendNotFound`, like the other route kinds. It reported `ResolvedRefs=True`.
+
+## [0.8.3] - 2026-12-29
+
+> **Security release:** upgrade every installation of `0.8.2` or earlier. Most urgent are Gateways that use `ExternalAuth`, or whose routes keep clients away from some paths, in front of a backend that accepts HTTP/2 upgrades (`Upgrade: h2c`). Until you upgrade, turn off HTTP/2 upgrades in those backends. See the Security section below and [GHSA-5m6c-2pxf-rjw7](https://github.com/minkgw/minkgw/security/advisories/GHSA-5m6c-2pxf-rjw7).
+
+> **Upgrade notes:** the config stream schema is unchanged from `0.8.0`, and the chart and its values are unchanged from `0.8.2`. All fixes are in the dataplane: if your values pin `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove it together with `controller.image.tag`. An upgrade restarts the dataplane pods, which also closes tunnels that clients opened before. After the upgrade, check that every Gateway's dataplane pods run `0.8.3`:
+>
+> ```bash
+> kubectl get pods -A -l 'app.kubernetes.io/component in (controller,dataplane)' -o 'custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,IMAGE:.spec.containers[*].image'
+> ```
+>
+> From `0.8.1` or earlier, also follow the upgrade notes of the releases in between.
+
+> **Check before the upgrade,** because these now behave differently:
+> - **Response header filters on WebSocket routes:** `ResponseHeaderModifier`, CORS and an authorization server's `response_headers_to_add` now also change the response that opens a WebSocket.
+> - **`add` in a header modifier:** if a message has the header on several lines, all values are now kept, joined by commas on one line. Each `Set-Cookie` keeps a line of its own.
+> - **`Upgrade: h2c`, `HTTP/x` or `TLS/x` from clients:** the gateway no longer passes it on, and answers over HTTP/1.1. HTTP/2 to the gateway itself and `appProtocol: kubernetes.io/h2c` backends are not affected.
+
+### Security
+
+- **A client could send requests past routing and `ExternalAuth` with `Upgrade: h2c`:** the dataplane passed any `Upgrade` of an HTTP/1.1 client on to the backend. If the backend switched to HTTP/2, the client could send it requests for any path directly, without route matching, authorization, header changes or limits, and with its own values for headers that the Gateway sets. The dataplane now takes `h2c`, other versions of HTTP and `TLS` out of a client's `Upgrade`, and drops `HTTP2-Settings`; the request is then answered over HTTP/1.1. WebSocket and other protocols still work. Only backends that accept such an upgrade over HTTP/1.1 are affected. All releases from `0.4.1` to `0.8.2` are affected.
+- **Response header changes were skipped on an accepted upgrade (WebSocket):** when a backend answered `101 Switching Protocols`, the client got its headers unchanged. A `ResponseHeaderModifier` (rule and `backendRef`), the CORS filter and an `ExternalAuth` server's `response_headers_to_add` had no effect there. A header that a route removes, such as `Set-Cookie` or an internal one, reached the client, and browsers store a cookie from such a response. A session cookie that an authorization server refreshes was lost. They now apply as to any other response, except to the headers that perform the upgrade: `Connection`, `Upgrade` and, on a `101`, `Sec-WebSocket-*` stay as the backend sent them.
+
+### Fixed
+
+- A header modifier's `add` no longer loses values when a message has the header on several lines. It kept only the first line and joined the new value to it with a comma. So a route that adds a `Set-Cookie` lost all but the first of the backend's cookies, and the browser did not get the new one either. `add` now joins the values of all lines, and gives each `Set-Cookie` a line of its own.
 
 ## [0.8.2] - 2026-12-27
 

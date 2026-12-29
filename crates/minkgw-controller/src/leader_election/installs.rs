@@ -26,7 +26,7 @@ use crate::status::api_code;
 /// On the Lease of a controller that detects other installs, the
 /// `controllerName` that it serves.
 const CONTROLLER_NAME_ANNOTATION: &str = "minkgw.dev/controller-name";
-/// The `leaseTransitions` that the annotations belong to. Releases up to `0.8.2`
+/// The `leaseTransitions` that the annotations belong to. Releases up to `0.8.3`
 /// keep the annotations when they take a Lease over, but raise that count.
 const TRANSITIONS_ANNOTATION: &str = "minkgw.dev/lease-transitions";
 /// On a Lease that its holder released to give way to another install.
@@ -68,7 +68,7 @@ struct Rival {
     acquired: Option<Timestamp>,
     renewed: Option<Timestamp>,
     /// Whether that controller also detects other installs. Releases up to
-    /// `0.8.2` do not, and never step down.
+    /// `0.8.3` do not, and never step down.
     detects: bool,
 }
 
@@ -427,7 +427,7 @@ mod tests {
         }
 
         /// A Lease as the controller of `namespace` last renewed it, `age`
-        /// seconds ago. `name` is `None` for releases up to 0.8.2.
+        /// seconds ago. `name` is `None` for releases up to 0.8.3.
         fn put_lease(&self, namespace: &str, name: Option<&str>, holder: &str, age: u64) {
             let now = self.origin + self.clock.now().as_duration();
             let renewed = (now - Duration::from_secs(age)).to_string();
