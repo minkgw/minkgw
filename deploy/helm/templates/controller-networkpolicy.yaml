@@ -7,6 +7,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "minkgw.fullname" . }}-controller
+  namespace: {{ .Release.Namespace }}
   labels:
     {{- include "minkgw.labels" . | nindent 4 }}
     app.kubernetes.io/component: controller
