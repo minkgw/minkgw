@@ -43,6 +43,7 @@ fn moved() -> Requests {
         hosts: &[&[HOST]],
         claims_origin: None,
         open_wildcard: false,
+        offers: &[],
     }
 }
 
@@ -124,6 +125,17 @@ fn two_names() -> Requests {
         name: "a request with two names in its host",
         hosts: &[&["app.example.com:x@other.example.com"], &[HOST]],
         ..two_hosts()
+    }
+}
+
+/// The first client asks for a WebSocket or HTTP/2, the second only for HTTP/2.
+/// A asks at its listener and its route, B nowhere.
+fn upgrading() -> Requests {
+    Requests {
+        name: "clients that ask for an upgrade",
+        auth: [BOTH, NONE],
+        offers: &[("websocket, h2c", Some("websocket")), ("h2c", None)],
+        ..moved()
     }
 }
 
@@ -296,9 +308,46 @@ fn a_request_with_an_ambiguous_host_reaches_nobody() {
     }
 }
 
+/// A tunnel leads past routing, authorization and header changes, so a backend is
+/// never offered one that carries HTTP, on the first attempt and on a retry. A
+/// `101` has the headers that the route and the authorization servers of the
+/// request's config set, like every other response, and its tunnel outlives that
+/// config.
+#[test]
+fn an_upgrade_leads_past_no_filter() {
+    let found = assert_holds(&upgrading());
+    let kinds = kinds(&found);
+    for kind in [
+        r#"sent to 10.0.0.1 by a offering ["upgrade", "websocket"]"#,
+        r#"sent to 10.0.0.2 by a offering ["upgrade", "websocket"]"#,
+        r#"sent to 10.0.0.3 by b offering ["upgrade", "websocket"]"#,
+        "sent to 10.0.0.1 by a offering []",
+        "sent to 10.0.0.2 by a offering []",
+        "sent to 10.0.0.4 by b offering []",
+        r#"got 101 by a with ["a"]"#,
+        "got 101 by b with []",
+        r#"got 200 by a with ["a"]"#,
+        "got 200 by b with []",
+        "got 503 by b with []",
+        "got 403 with []",
+        r#"got 403 with ["a"]"#,
+    ] {
+        assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
+    }
+    let http = |kind: &&String| kind.contains("h2c") || kind.contains("AAMA");
+    assert_eq!(kinds.iter().filter(http).count(), 0, "{kinds:?}");
+    let reloaded_in_tunnel = found.edges().any(|(key, step, ..)| {
+        matches!(step, RequestStep::Publish) && key.to_string().contains("Switched")
+    });
+    assert!(
+        reloaded_in_tunnel,
+        "no config changes while a tunnel is open"
+    );
+}
+
 #[test]
 fn faulty_handlers_are_found_with_their_trace() {
-    use RequestStep::{Allow, Arrive, Cancel, Publish, Unavailable};
+    use RequestStep::{Allow, Arrive, Cancel, Publish, Switch, Unavailable};
     let both = Requests {
         auth: [BOTH, ROUTE],
         ..moved()
@@ -343,6 +392,24 @@ fn faulty_handlers_are_found_with_their_trace() {
             named_user(),
             vec![Arrive, Allow(0), Allow(0)],
             "r0 sent to 10.0.0.1 by a\"",
+        ),
+        (
+            Mutation::OfferHttpUpgrades,
+            upgrading(),
+            vec![Publish, Arrive],
+            r#"offering [\"upgrade\", \"websocket, h2c\", \"AAMA\"]"#,
+        ),
+        (
+            Mutation::SkipRouteHeadersOnUpgrade,
+            upgrading(),
+            vec![Publish, Arrive, Switch(0)],
+            "r0 got 101 with []",
+        ),
+        (
+            Mutation::SkipAuthHeadersOnUpgrade,
+            upgrading(),
+            vec![Arrive, Allow(0), Allow(0), Switch(0)],
+            "r0 got 101 by a with []",
         ),
         (
             Mutation::ReplaceClaimedOrigin,
@@ -428,6 +495,13 @@ fn faulty_handlers_are_found_with_their_trace() {
 #[test]
 fn equal_request_keys_have_equal_futures() {
     assert_equal_futures(&shared(), 5);
+}
+
+/// A tunnel takes a connection from the idle ones for good, which no key shows.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_equal_keys_of_upgrades_have_equal_futures() {
+    assert_equal_futures(&upgrading(), 6);
 }
 
 /// Both orders of auth on both sides, a rollback to A, and enough failures and
@@ -529,6 +603,29 @@ fn deep_a_backend_is_told_the_origin_that_the_client_used() {
                 cancellations: 2,
                 max_states: 100_000,
                 ..claimed_origin(dropped)
+            });
+        }
+    }
+}
+
+/// Either client asks first, with every order of auth, a rollback, failures and
+/// cancellations.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_an_upgrade_leads_past_no_filter() {
+    const HTTP_FIRST: &[(&str, Option<&str>)] =
+        &[("h2c", None), ("h2c, websocket", Some("websocket"))];
+    for offers in [upgrading().offers, HTTP_FIRST] {
+        for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+            assert_holds(&Requests {
+                name: "upgrades, rollback",
+                auth,
+                offers,
+                publications: 2,
+                failures: 2,
+                cancellations: 2,
+                max_states: 100_000,
+                ..upgrading()
             });
         }
     }

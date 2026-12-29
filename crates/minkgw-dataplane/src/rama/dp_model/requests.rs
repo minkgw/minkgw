@@ -17,6 +17,10 @@
 //! However a client spells the host, its request is accounted for alike, and one
 //! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
 //! open route for a wildcard of the host that a config may have beside it.
+//! Where clients ask for an upgrade, a backend is offered only the protocols that
+//! do not carry HTTP. If it accepts one, the client gets a tunnel to it, and the
+//! `101` has the headers that the route and the authorization servers set, like
+//! every other response.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -25,8 +29,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use minkgw_model_check::search::{Inconclusive, World};
+use rama::ServiceInput;
+use rama::bytes::Bytes;
 use rama::extensions::ExtensionsRef;
 use rama::http::body::util::BodyExt;
+use rama::http::io::upgrade::{self, Upgraded};
 use rama::http::{Body, Request};
 use rama::rt::Executor;
 use rama::tls::SecureTransport;
@@ -63,10 +70,17 @@ const SPELLINGS: [&str; 3] = [HOST, "APP.example.com", "app.example.com.:80"];
 const WILDCARD: &str = "*.example.com";
 const REQUEST: &str = "x-request";
 const CONFIG: &str = "x-config";
+/// What a backend sends after the head of a `200` or a `101`.
+const BODY: &str = "ok";
 /// The header that an authorization server sets on a request it allows.
 const USER: &str = "x-auth-user";
 /// The host and the scheme that a backend is told the client used.
 const ORIGIN: [&str; 2] = ["x-forwarded-proto", "x-forwarded-host"];
+/// The header that an authorization server sets on the response to a request it
+/// allows.
+const SESSION: &str = "x-session";
+/// The headers of a request that ask for an upgrade.
+const UPGRADE: [&str; 3] = ["connection", "upgrade", "http2-settings"];
 /// Selects the mirror of both configs, which sample different fractions.
 const ROLL: f64 = 0.25;
 
@@ -143,6 +157,10 @@ pub(super) struct Requests {
     /// Both configs have a second route, for a wildcard of the host, without
     /// auth and mirrors.
     pub(super) open_wildcard: bool,
+    /// The protocols that each request, in turn, asks to upgrade to, and those
+    /// of them that a backend may be offered. If there are any, the
+    /// authorization servers set `x-session` on the responses to what they allow.
+    pub(super) offers: &'static [(&'static str, Option<&'static str>)],
 }
 
 impl Requests {
@@ -157,6 +175,35 @@ impl Requests {
     /// The `Host` fields of request `n`.
     fn hosts(&self, n: usize) -> &'static [&'static str] {
         self.hosts[n % self.hosts.len()]
+    }
+
+    /// What request `n` asks to upgrade to, and what of it a backend is offered.
+    fn offer(&self, n: usize) -> Option<(&'static str, Option<&'static str>)> {
+        (!self.offers.is_empty()).then(|| self.offers[n % self.offers.len()])
+    }
+
+    /// Whether a backend can accept an upgrade of request `n`.
+    fn may_switch(&self, n: usize) -> bool {
+        matches!(self.offer(n), Some((_, Some(_))))
+    }
+
+    /// How the event of request `n` names the upgrade that the backend is offered.
+    fn offered(&self, n: usize) -> String {
+        match self.offer(n) {
+            Some((_, Some(protocol))) => offered(&["upgrade", protocol]),
+            Some((_, None)) => offered(&[]),
+            None => String::new(),
+        }
+    }
+
+    /// How the event of a response names its sessions: that of the authorization
+    /// server of `kind`, if one has allowed the request.
+    fn session(&self, kind: Kind, allowed: bool) -> String {
+        match self.offers {
+            [] => String::new(),
+            _ if allowed => sessions(&[kind.name()]),
+            _ => sessions(&[]),
+        }
     }
 
     /// Whether the values that client `n` claims in `ORIGIN` arrive.
@@ -309,6 +356,10 @@ pub(super) enum RequestStep {
     Unavailable(usize),
     /// It answers with 200 and holds the body back.
     Head(usize),
+    /// It answers with 101.
+    Switch(usize),
+    /// It sends the body, or the same through the tunnel, which the client then
+    /// closes.
     Body(usize),
     /// The client goes away.
     Cancel(usize),
@@ -331,6 +382,10 @@ enum Phase {
     },
     /// The client has the head of the response.
     Receiving {
+        endpoint: [u8; 4],
+    },
+    /// The client has a tunnel to the endpoint.
+    Switched {
         endpoint: [u8; 4],
     },
 }
@@ -413,8 +468,11 @@ impl Account {
             false => users(&[]),
         };
         let name = request.kind.name();
-        let origin = world.origin(n);
-        format!("r{n} sent to {} by {name}{user}{origin}", ip(endpoint))
+        let (origin, offered) = (world.origin(n), world.offered(n));
+        format!(
+            "r{n} sent to {} by {name}{user}{origin}{offered}",
+            ip(endpoint)
+        )
     }
 
     /// The events that `step` should lead to.
@@ -439,7 +497,11 @@ impl Account {
                     self.requests.push(None);
                     let n = self.requests.len() - 1;
                     let status = if refused { 400 } else { 404 };
-                    return vec![format!("r{n} got {status}"), format!("r{n} is complete")];
+                    let session = world.session(kind, false);
+                    return vec![
+                        format!("r{n} got {status}{session}"),
+                        format!("r{n} is complete"),
+                    ];
                 }
                 let phase = Phase::ListenerAuth;
                 self.requests.push(Some(InFlight { kind, pool, phase }));
@@ -453,11 +515,15 @@ impl Account {
             | RequestStep::Deny(n)
             | RequestStep::Unavailable(n)
             | RequestStep::Head(n)
+            | RequestStep::Switch(n)
             | RequestStep::Body(n)
             | RequestStep::Cancel(n) => (n, step),
         };
         let request = self.in_flight(n).expect("the request is in flight");
         let name = request.kind.name();
+        let auth = world.auth(request.kind);
+        // Once a backend has the request, every filter has allowed it.
+        let session = world.session(request.kind, auth.listener || auth.route);
         match answered {
             RequestStep::Arrive | RequestStep::Allow(_) => {
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
@@ -470,7 +536,13 @@ impl Account {
             }
             RequestStep::Deny(_) => {
                 *self.in_flight(n) = None;
-                vec![format!("r{n} got 403"), format!("r{n} is complete")]
+                // The listener's filter has allowed what the route's denies.
+                let allowed = request.phase == Phase::RouteAuth && auth.listener;
+                let session = world.session(request.kind, allowed);
+                vec![
+                    format!("r{n} got 403{session}"),
+                    format!("r{n} is complete"),
+                ]
             }
             RequestStep::Unavailable(_) => {
                 self.failed += 1;
@@ -480,21 +552,28 @@ impl Account {
                 }
                 *self.in_flight(n) = None;
                 vec![
-                    format!("r{n} got 503 by {name}"),
+                    format!("r{n} got 503 by {name}{session}"),
                     format!("r{n} is complete"),
                 ]
             }
-            RequestStep::Head(_) => {
+            RequestStep::Head(_) | RequestStep::Switch(_) => {
                 let Phase::Sent { endpoint, .. } = request.phase else {
                     unreachable!("only a sent request is answered")
                 };
-                let phase = Phase::Receiving { endpoint };
+                let (status, phase) = match answered {
+                    RequestStep::Switch(_) => (101, Phase::Switched { endpoint }),
+                    _ => (200, Phase::Receiving { endpoint }),
+                };
                 *self.in_flight(n) = Some(InFlight { phase, ..request });
-                vec![format!("r{n} got 200 by {name}")]
+                vec![format!("r{n} got {status} by {name}{session}")]
             }
             RequestStep::Body(_) => {
                 *self.in_flight(n) = None;
-                vec![format!("r{n} is complete")]
+                let mut events = vec![format!("r{n} is complete")];
+                if let Phase::Switched { endpoint } = request.phase {
+                    events.push(format!("{} lost its connection", ip(endpoint)));
+                }
+                events
             }
             RequestStep::Cancel(_) => {
                 self.cancelled += 1;
@@ -503,7 +582,9 @@ impl Account {
                     Phase::ListenerAuth | Phase::RouteAuth => {
                         format!("r{n} left {}", ip(request.kind.auth()))
                     }
-                    Phase::Sent { endpoint, .. } | Phase::Receiving { endpoint } => {
+                    Phase::Sent { endpoint, .. }
+                    | Phase::Receiving { endpoint }
+                    | Phase::Switched { endpoint } => {
                         format!("{} lost its connection", ip(endpoint))
                     }
                 };
@@ -548,14 +629,16 @@ impl Drop for Unfinished {
 }
 
 /// An authorization server that answers when the script says so, and sets
-/// `x-auth-user` on what it allows if the world's `names_user`. It reports a check that the
-/// dataplane gives up.
+/// `x-auth-user` on what it allows if the world's `names_user`, and `x-session` on
+/// the response if the world has `offers`. It reports a check that the dataplane
+/// gives up.
 fn auth_server(
     kind: Kind,
     answers: Waiting<oneshot::Sender<bool>>,
     world: &Requests,
 ) -> AuthHandler {
     let (sets_user, claims_origin) = (world.names_user, world.claims_origin.is_some());
+    let sets_session = !world.offers.is_empty();
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
         Box::pin(async move {
@@ -572,9 +655,11 @@ fn auth_server(
             put(&answers, request, answer);
             let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
             let user = sets_user.then(|| envoy_hv(USER, "checked", Some(false)));
+            let session = sets_session.then(|| envoy_hv(SESSION, kind.name(), Some(false)));
             let answer = match answered.await {
                 Ok(true) => ok_response(OkHttpResponse {
                     headers: Vec::from_iter(user),
+                    response_headers_to_add: Vec::from_iter(session),
                     ..Default::default()
                 }),
                 _ => denied_response(7, 403, Vec::new(), ""),
@@ -601,6 +686,16 @@ fn users(values: &[&str]) -> String {
         [] => String::new(),
         values => format!(" as {values:?}"),
     }
+}
+
+/// How a request's event names every value of the `UPGRADE` headers.
+fn offered(values: &[&str]) -> String {
+    format!(" offering {values:?}")
+}
+
+/// How the event of a response names every session that the client gets.
+fn sessions(values: &[&str]) -> String {
+    format!(" with {values:?}")
 }
 
 /// Whether request `n` arrives over TLS, where the world is about origins.
@@ -640,6 +735,7 @@ async fn backend(
     address: [u8; 4],
     exchanges: Waiting<Answers>,
     claims_origin: bool,
+    upgrades: bool,
 ) {
     let (answers, mut script) = mpsc::unbounded_channel();
     let mut raw = Vec::new();
@@ -662,7 +758,14 @@ async fn backend(
                     true => origin(&told),
                     false => String::new(),
                 };
-                record(format!("r{request} sent to {} by {config}{user}{origin}", ip(address)));
+                let offered = match upgrades {
+                    true => offered(&UPGRADE.map(|name| fields(&head, name)).concat()),
+                    false => String::new(),
+                };
+                record(format!(
+                    "r{request} sent to {} by {config}{user}{origin}{offered}",
+                    ip(address)
+                ));
                 put(&exchanges, request, answers.clone());
             }
             Some(answer) = script.recv() => {
@@ -692,7 +795,8 @@ impl Choices for Script {
 /// with a request whose client has left. It has a `Host` field for each of
 /// the world's `hosts`. With `names_user` the client claims to be a user of its
 /// choice, and lists that header in `Connection`. With `claims_origin` it claims
-/// another scheme and host.
+/// another scheme and host. With `offers` it asks for an upgrade, and reads from
+/// the tunnel if it gets a `101`.
 async fn client(proxy: Arc<ProxyService>, n: usize, world: Requests) {
     let pending = Unfinished::new(format!("r{n} stopped"));
     let mut request = Request::builder().uri("/").header(REQUEST, n);
@@ -710,20 +814,45 @@ async fn client(proxy: Arc<ProxyService>, n: usize, world: Requests) {
             }
         }
     }
+    if let Some((protocols, _)) = world.offer(n) {
+        for (name, value) in UPGRADE.into_iter().zip(["upgrade", protocols, "AAMA"]) {
+            request = request.header(name, value);
+        }
+    }
     let request = request.body(Body::empty()).expect("a valid request");
     if world.claims_origin.is_some() && is_tls(n) {
         request.extensions().insert(SecureTransport::default());
     }
+    let (switch, on_upgrade) = upgrade::pending();
+    request.extensions().insert(on_upgrade);
     let mut script = Script(Some(ROLL));
     let response = proxy.handle_with_choices(request, &mut script).await;
     let config = response.headers().get(CONFIG);
     let config = config.map(|v| format!(" by {}", v.to_str().expect("text")));
     let status = response.status().as_u16();
-    record(format!("r{n} got {status}{}", config.unwrap_or_default()));
+    let session = match world.offers {
+        [] => String::new(),
+        _ => {
+            let values = response.headers().get_all(SESSION).into_iter();
+            let values = values.map(|v| v.to_str().expect("text"));
+            sessions(&Vec::from_iter(values))
+        }
+    };
+    record(format!(
+        "r{n} got {status}{}{session}",
+        config.unwrap_or_default()
+    ));
     // A request that is refused, denied or has no route draws nothing.
     let drawn = !matches!(status, 400 | 403 | 404);
     assert_eq!(script.0.is_none(), drawn, "the roll of r{n}");
-    let whole = response.into_body().collect().await.is_ok();
+    let (mut tunnel, accepted) = tokio::io::duplex(1 << 12);
+    let whole = if status == 101 {
+        switch.fulfill(Upgraded::new(ServiceInput::new(accepted), Bytes::new()));
+        let mut sent = [0; BODY.len()];
+        tunnel.read_exact(&mut sent).await.is_ok() && sent == *BODY.as_bytes()
+    } else {
+        response.into_body().collect().await.is_ok()
+    };
     record(format!(
         "r{n} is {}",
         if whole { "complete" } else { "cut" }
@@ -812,6 +941,7 @@ impl RequestHarness {
                         address,
                         exchanges,
                         world.claims_origin.is_some(),
+                        !world.offers.is_empty(),
                     ));
                     client
                         .add_idle(SocketAddr::from((address, PORT)), near)
@@ -890,7 +1020,13 @@ impl RequestHarness {
             RequestStep::Head(n) => {
                 self.answer(n, "HTTP/1.1 200 X\r\ncontent-length: 2\r\n\r\n")?;
             }
-            RequestStep::Body(n) => self.answer(n, "ok")?,
+            RequestStep::Switch(n) => {
+                self.answer(
+                    n,
+                    "HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n",
+                )?;
+            }
+            RequestStep::Body(n) => self.answer(n, BODY)?,
             RequestStep::Cancel(n) => {
                 let outlives = match phase {
                     Some(Phase::ListenerAuth) => Mutation::OutliveListenerAuth,
@@ -937,14 +1073,15 @@ impl World for Requests {
 
     fn bounds(&self) -> String {
         format!(
-            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?} hosts={:?}",
+            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?} hosts={:?} offers={:?}",
             self.requests,
             self.publications,
             self.failures,
             self.cancellations,
             self.same_endpoints,
             self.claimed,
-            self.hosts
+            self.hosts,
+            self.offers
         )
     }
 
@@ -1023,11 +1160,16 @@ impl World for Requests {
                 }
                 Phase::Sent { .. } => {
                     steps.push(RequestStep::Head(n));
+                    if self.may_switch(n) {
+                        steps.push(RequestStep::Switch(n));
+                    }
                     if key.failed < self.failures {
                         steps.push(RequestStep::Unavailable(n));
                     }
                 }
-                Phase::Receiving { .. } => steps.push(RequestStep::Body(n)),
+                Phase::Receiving { .. } | Phase::Switched { .. } => {
+                    steps.push(RequestStep::Body(n));
+                }
             }
             if key.cancelled < self.cancellations {
                 steps.push(RequestStep::Cancel(n));
@@ -1038,8 +1180,8 @@ impl World for Requests {
 
     /// Every peer answers in the end, and only so many times with 503.
     fn is_system(step: &RequestStep) -> bool {
-        use RequestStep::{Allow, Body, Deny, Head};
-        matches!(step, Allow(_) | Deny(_) | Head(_) | Body(_))
+        use RequestStep::{Allow, Body, Deny, Head, Switch};
+        matches!(step, Allow(_) | Deny(_) | Head(_) | Switch(_) | Body(_))
     }
 
     fn is_timer(_step: &RequestStep) -> bool {

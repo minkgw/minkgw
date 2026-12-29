@@ -618,7 +618,7 @@ Phases 1 to 4 are implemented. Phase 5 was skipped, because no property needed p
 | A connection that was accepted but not yet picked up by the HTTP stack when the drain starts is closed without an answer. `preStopSeconds` makes it rare | Phase 4 |
 | A WebSocket whose client vanished stays open, and can hold a drain, until its idle timeout (1 hour by default) | Follow-up |
 | A pod with a session that stays open, or with recent UDP clients at the default idle timeout, drains for the full 25 s and exits with status 1 | Phase 4 |
-| The models cover only their bounds. The request model has HTTP/1 GETs without a body, the startup model has no handshakes or requests, and the worker models treat the code between two checkpoints as one step and leave out memory orderings | Phases 2 to 4 |
+| The models cover only their bounds. The request model has HTTP/1 GETs without a body and sends one message through the tunnel of an upgrade, the startup model has no handshakes or requests, and the worker models treat the code between two checkpoints as one step and leave out memory orderings | Phases 2 to 4 |
 | The drain tests do not run the dataplane as process 1, which needs a PID namespace | Phase 4 |
 
 [h1]: https://github.com/plabayo/rama/blob/e588bafbf58afe5cf2ef8a26735bec563e518344/rama-http-core/src/client/conn/http1.rs
