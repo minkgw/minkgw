@@ -182,7 +182,8 @@ impl Front {
                     http: tokio::sync::mpsc::channel(1).0,
                     https: tokio::sync::mpsc::channel(1).0,
                 };
-                let serve = accept_loop(listener, PORT, slot, lbs, handoffs, Drain::default());
+                let serve =
+                    accept_loop(listener, PORT, slot, lbs, handoffs, Drain::default(), None);
                 (addr, tokio::spawn(serve))
             }
             L4::Udp => {

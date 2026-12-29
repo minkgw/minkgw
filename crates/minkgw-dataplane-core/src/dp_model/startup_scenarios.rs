@@ -553,7 +553,7 @@ fn equal_startup_keys_have_equal_futures() {
 }
 
 /// Exercise all three Phase-2 TLS crypto policy outcomes (supported Enforce,
-/// UnsupportedAuditOnly Audit carrying Enforce+Audit, and refused
+/// Valid Audit carrying Enforce+Audit (now Supported in Phase 3), and refused
 /// InvalidPolicy) on cold and warm pods, including reconnect digest claims.
 #[test]
 fn policy_outcomes_match_model_and_report_digests() {

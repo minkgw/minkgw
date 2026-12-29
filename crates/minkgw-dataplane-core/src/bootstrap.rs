@@ -141,7 +141,10 @@ pub fn bootstrap(stop: &StopSignal) -> Result<Option<Bootstrap>, String> {
     let metrics = Arc::new(ProxyMetrics::new());
     // Created before the receiver starts: the first config installs its
     // frontend TLS here before it is reported.
-    let tls = Arc::new(PortServerConfigs::with_bootstrap_cert()?);
+    let tls = Arc::new(
+        PortServerConfigs::with_bootstrap_cert()?
+            .with_compliance_recorder(Arc::clone(&metrics.tls_compliance)),
+    );
 
     let state = Arc::new(ProxyState {
         snapshot: snapshot.clone(),
@@ -198,12 +201,15 @@ pub fn bootstrap(stop: &StopSignal) -> Result<Option<Bootstrap>, String> {
             http: http_tx,
             https: https_tx,
         };
+        let recorder = Some(Arc::clone(&metrics.tls_compliance));
         std::thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("listener manager runtime")
-                .block_on(l4_proxy::run_l4_proxy(l4_cfg, l4_lbs, handoffs, drain));
+                .block_on(l4_proxy::run_l4_proxy_with_recorder(
+                    l4_cfg, l4_lbs, handoffs, drain, recorder,
+                ));
         });
     }
 

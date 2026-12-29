@@ -326,8 +326,15 @@ pub struct Forward {
     pub client_identity: Option<Arc<ClientIdentity>>,
     /// Active backend `enforce` crypto rule set for this Gateway, if any.
     pub enforce_backend: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
+    /// Active backend effective `enforce ∩ audit` crypto rule set for this Gateway, if any.
+    pub audit_backend: Option<Arc<crate::tls_policy::CompiledRuleSet>>,
     /// Precomputed policy key summarizing backend `enforce` and `cert_blocked` (`0` when none).
     pub backend_tls_policy_key: u64,
+    /// Precomputed non-zero key for active backend `audit` digest (`0` when none).
+    pub audit_backend_key: u64,
+    /// Backend enforce-policy epoch captured from the request's `ProxySnapshot`
+    /// (`None` for plaintext routes to avoid refcount traffic on hot path).
+    pub backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     pub upstream_tls: bool,
     pub upstream_sni: Arc<str>,
     pub upstream_verify: bool,
@@ -399,6 +406,16 @@ pub fn protocol_label(protocol: BackendProtocol) -> &'static str {
     }
 }
 
+/// Deferred attribution for a controller-blocked Gateway backend client
+/// certificate on a route with post-routing `ExternalAuth` filters.
+#[derive(Debug, Clone)]
+pub struct BlockedBackendTlsAttribution {
+    pub service_namespace: Arc<str>,
+    pub service_name: Arc<str>,
+    pub port: u16,
+    pub sni: Option<Arc<str>>,
+}
+
 pub enum Plan {
     Respond(Reply),
     /// Direct response (redirect, invalid-backend 500, or invalid-TLS 502) that
@@ -409,6 +426,7 @@ pub enum Plan {
         max_request_body_bytes: u64,
         cors: Option<(String, Arc<CorsConfig>, bool)>,
         reply: Reply,
+        blocked_backend_tls: Option<Box<BlockedBackendTlsAttribution>>,
     },
     Forward(Box<Forward>),
 }
@@ -494,6 +512,7 @@ fn respond_after_auth(
             max_request_body_bytes: max_request_body_bytes(),
             cors,
             reply,
+            blocked_backend_tls: None,
         }
     }
 }
@@ -696,21 +715,57 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         }
         None => None,
     };
-    if (backend_tls.is_some() || pr.upstream_tls) && snap.backend_client_cert_blocked {
-        log::warn!(
-            "Gateway backend client certificate is blocked by TLS crypto policy; rejecting request to {}/{}:{} with 502",
-            service_namespace,
-            service_name,
-            port
-        );
-        return respond_after_auth(pr, Reply::empty(502), cors);
+    let use_tls = backend_tls.is_some() || pr.upstream_tls;
+    if use_tls && snap.backend_client_cert_blocked {
+        let sni = backend_tls
+            .as_ref()
+            .map(|b| Arc::clone(&b.hostname))
+            .filter(|h| !h.is_empty())
+            .or_else(|| (!pr.upstream_sni.is_empty()).then(|| Arc::clone(&pr.upstream_sni)));
+        if pr.external_auth_filters.is_empty() {
+            crate::tls_compliance::record_controller_blocked_client_cert(
+                &metrics.tls_compliance,
+                Some(service_name.as_ref()),
+                Some(port),
+                sni.as_deref(),
+            );
+            log::warn!(
+                "Gateway backend client certificate is blocked by TLS crypto policy; rejecting request to {}/{}:{} with 502",
+                service_namespace,
+                service_name,
+                port
+            );
+            return Plan::Respond(Reply::empty(502));
+        }
+        return Plan::PostAuthRespond {
+            external_auth_filters: Arc::clone(&pr.external_auth_filters),
+            request_timeout: pr.request_timeout,
+            max_request_body_bytes,
+            cors,
+            reply: Reply::empty(502),
+            blocked_backend_tls: Some(Box::new(BlockedBackendTlsAttribution {
+                service_namespace,
+                service_name,
+                port,
+                sni,
+            })),
+        };
     }
     let client_identity = snap.backend_client_cert.clone();
-    let enforce_backend = snap
-        .tls_policy
-        .as_deref()
-        .and_then(|p| p.enforce_backend.clone());
+    let (enforce_backend, audit_backend, audit_backend_key) = match snap.tls_policy.as_deref() {
+        Some(p) => (
+            p.enforce_backend.clone(),
+            p.audit_backend.clone(),
+            p.audit_backend_key(),
+        ),
+        None => (None, None, 0),
+    };
     let backend_tls_policy_key = snap.backend_tls_policy_key();
+    let backend_enforce_epoch = if use_tls {
+        snap.backend_enforce_epoch.clone()
+    } else {
+        None
+    };
 
     let route_metrics = match &pool {
         Some(p) => p.route_metrics(metrics, &service_name, pr.protocol),
@@ -773,7 +828,10 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         backend_tls,
         client_identity,
         enforce_backend,
+        audit_backend,
         backend_tls_policy_key,
+        audit_backend_key,
+        backend_enforce_epoch,
         upstream_tls: pr.upstream_tls,
         upstream_sni: Arc::clone(&pr.upstream_sni),
         upstream_verify: pr.upstream_verify,
@@ -4314,6 +4372,91 @@ mod tests {
                 matches!(other, Plan::Forward(_))
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn controller_blocked_client_cert_defers_telemetry_with_post_auth() {
+        let auth_filter = Arc::new(vec![ExternalAuthFilter {
+            protocol: Arc::from("GRPC"),
+            service_namespace: Arc::from("auth"),
+            service_name: Arc::from("bridge"),
+            port: 9001,
+            allow_all_request_headers: true,
+            allowed_request_headers: Vec::new(),
+            forward_body_max_size: 0,
+            fail_closed_invalid: false,
+        }]);
+
+        let mut with_auth =
+            crate::router::test_support::path_route("/blocked-auth", PathMatchType::Prefix);
+        with_auth.service_namespace = Arc::from("ns");
+        with_auth.service_name = Arc::from("svc-blocked");
+        with_auth.port = 443;
+        with_auth.upstream_tls = true;
+        with_auth.upstream_sni = Arc::from("blocked.example.com");
+        with_auth.external_auth_filters = auth_filter;
+
+        let mut without_auth =
+            crate::router::test_support::path_route("/blocked-no-auth", PathMatchType::Prefix);
+        without_auth.service_namespace = Arc::from("ns");
+        without_auth.service_name = Arc::from("svc-blocked");
+        without_auth.port = 443;
+        without_auth.upstream_tls = true;
+        without_auth.upstream_sni = Arc::from("blocked.example.com");
+
+        let bucket = ListenerBucket {
+            listener_hostname: Arc::from("app.example.com"),
+            exact: HashMap::from([(
+                "app.example.com".to_string(),
+                HostRoutes {
+                    exact_map: HashMap::new(),
+                    rules: vec![with_auth, without_auth],
+                    catch_all: None,
+                },
+            )]),
+            domain_wildcards: HashMap::new(),
+            catch_all: None,
+            external_auth_filters: Arc::new(Vec::new()),
+        };
+
+        let mut snap = ProxySnapshot::default();
+        snap.listeners_by_port.insert(80, vec![bucket]);
+        snap.backend_client_cert_blocked = true;
+
+        let (m, _reg) = ProxyMetrics::isolated();
+        let counts = || {
+            (
+                m.tls_handshake_failures_total
+                    .with_label_values(&["backend", "client_cert_key"])
+                    .get(),
+                m.tls_policy_violations_total
+                    .with_label_values(&["backend", "rejected", "client_cert_key", "other"])
+                    .get(),
+            )
+        };
+        let hdrs = HeaderMap::new();
+
+        match plan_request(&snap, request_facts(&hdrs, "/blocked-auth", false), &m).await {
+            Plan::PostAuthRespond {
+                reply,
+                blocked_backend_tls: Some(attr),
+                ..
+            } => {
+                assert_eq!(reply.status, 502);
+                assert_eq!(attr.service_namespace.as_ref(), "ns");
+                assert_eq!(attr.service_name.as_ref(), "svc-blocked");
+                assert_eq!(attr.port, 443);
+                assert_eq!(attr.sni.as_deref(), Some("blocked.example.com"));
+            }
+            _ => panic!("expected PostAuthRespond(502) with blocked_backend_tls attribution"),
+        }
+        assert_eq!(counts(), (0, 0));
+
+        match plan_request(&snap, request_facts(&hdrs, "/blocked-no-auth", false), &m).await {
+            Plan::Respond(reply) => assert_eq!(reply.status, 502),
+            _ => panic!("expected immediate Respond(502) without auth"),
+        }
+        assert_eq!(counts(), (1, 1));
     }
 
     /// The planner must not select a mirror that auth may still deny.

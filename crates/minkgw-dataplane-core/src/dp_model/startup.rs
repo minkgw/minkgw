@@ -134,7 +134,7 @@ impl Config {
 
     fn audit_digest(self) -> &'static str {
         match self {
-            Self::Audit => "",
+            Self::Audit => "0123456789abcdef",
             _ => DIGEST_NONE,
         }
     }

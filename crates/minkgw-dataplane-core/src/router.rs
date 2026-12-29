@@ -697,14 +697,21 @@ pub struct BackendTlsInfo {
 pub struct ClientIdentity {
     pub cert_chain_der: Vec<Vec<u8>>,
     pub key_der: Vec<u8>,
+    pub cert_info: Option<crate::tls_policy::CertKeyInfo>,
     pub stack: StackCache,
 }
 
 impl ClientIdentity {
     pub fn new(cert_chain_der: Vec<Vec<u8>>, key_der: Vec<u8>) -> Self {
+        let cert_ders: Vec<rustls_pki_types::CertificateDer<'_>> = cert_chain_der
+            .iter()
+            .map(|d| rustls_pki_types::CertificateDer::from(d.as_slice()))
+            .collect();
+        let cert_info = crate::tls_policy::CertKeyInfo::from_chain_der(&cert_ders).ok();
         Self {
             cert_chain_der,
             key_der,
+            cert_info,
             stack: StackCache::default(),
         }
     }
@@ -780,8 +787,10 @@ pub struct ProxySnapshot {
     /// governed by a valid `BackendTLSPolicy`, built once per snapshot in
     /// `apply_config` to avoid rebuilding trust roots, client credentials, or
     /// re-parsing blocked bundles on the primary request path.
-    pub mirror_tls_configs:
-        HashMap<NamespacedBackendKey, Result<crate::tls::CachedBackendTlsConfig, String>>,
+    pub mirror_tls_configs: HashMap<
+        NamespacedBackendKey,
+        Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>,
+    >,
     /// Client certificate this data plane's Gateway presents to TLS backends
     /// (`spec.tls.backend.clientCertificateRef`).
     pub backend_client_cert: Option<Arc<ClientIdentity>>,
@@ -795,6 +804,8 @@ pub struct ProxySnapshot {
     /// `publish_config` (`0` for hand-built test snapshots). Used to stop
     /// stale in-flight snapshots from rolling `active_policy_key` backwards.
     pub policy_generation: u64,
+    /// Enforce-policy epoch bound to this snapshot for backend TLS dials.
+    pub backend_enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
     /// Fingerprint of the endpoint set each `Pool` was built from.
     /// `apply_config` reuses the existing `Pool` (and its health state) when
     /// the signature is unchanged.
@@ -840,7 +851,7 @@ impl ProxySnapshot {
         namespace: &str,
         service: &str,
         port: u16,
-    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, String>> {
+    ) -> Option<Result<crate::tls::CachedBackendTlsConfig, crate::tls::BackendTlsConfigError>> {
         if !namespace.is_empty() {
             return self
                 .mirror_tls_configs
@@ -920,6 +931,7 @@ impl Default for ProxySnapshot {
             tls_policy: None,
             backend_client_cert_blocked: false,
             policy_generation: 0,
+            backend_enforce_epoch: None,
             lb_signatures: HashMap::new(),
             namespaced_lb_signatures: HashMap::new(),
         }
