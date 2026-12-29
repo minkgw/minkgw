@@ -318,12 +318,12 @@ fn an_upgrade_leads_past_no_filter() {
     let found = assert_holds(&upgrading());
     let kinds = kinds(&found);
     for kind in [
-        r#"sent to 10.0.0.1 by a offering ["upgrade", "websocket"]"#,
-        r#"sent to 10.0.0.2 by a offering ["upgrade", "websocket"]"#,
-        r#"sent to 10.0.0.3 by b offering ["upgrade", "websocket"]"#,
-        "sent to 10.0.0.1 by a offering []",
-        "sent to 10.0.0.2 by a offering []",
-        "sent to 10.0.0.4 by b offering []",
+        r#"sent to 10.0.0.1 by a offering ["upgrade"] ["websocket"] []"#,
+        r#"sent to 10.0.0.2 by a offering ["upgrade"] ["websocket"] []"#,
+        r#"sent to 10.0.0.3 by b offering ["upgrade"] ["websocket"] []"#,
+        "sent to 10.0.0.1 by a offering [] [] []",
+        "sent to 10.0.0.2 by a offering [] [] []",
+        "sent to 10.0.0.4 by b offering [] [] []",
         r#"got 101 by a with ["a"]"#,
         "got 101 by b with []",
         r#"got 200 by a with ["a"]"#,
@@ -397,7 +397,7 @@ fn faulty_handlers_are_found_with_their_trace() {
             Mutation::OfferHttpUpgrades,
             upgrading(),
             vec![Publish, Arrive],
-            r#"offering [\"upgrade\", \"websocket, h2c\", \"AAMA\"]"#,
+            r#"offering [\"upgrade\"] [\"websocket, h2c\"] [\"AAMA\"]"#,
         ),
         (
             Mutation::SkipRouteHeadersOnUpgrade,

@@ -190,8 +190,8 @@ impl Requests {
     /// How the event of request `n` names the upgrade that the backend is offered.
     fn offered(&self, n: usize) -> String {
         match self.offer(n) {
-            Some((_, Some(protocol))) => offered(&["upgrade", protocol]),
-            Some((_, None)) => offered(&[]),
+            Some((_, Some(protocol))) => offered(&[vec!["upgrade"], vec![protocol], vec![]]),
+            Some((_, None)) => offered(&[vec![], vec![], vec![]]),
             None => String::new(),
         }
     }
@@ -672,10 +672,11 @@ fn auth_server(
 
 type Answers = mpsc::UnboundedSender<&'static str>;
 
-/// The value of each field of a request head that has this name, in order.
+/// The value of each field of a request head that has this name, in any case and
+/// in order.
 fn fields<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
     let fields = head.lines().filter_map(|line| line.split_once(':'));
-    let named = fields.filter(|(field, _)| *field == name);
+    let named = fields.filter(|(field, _)| field.eq_ignore_ascii_case(name));
     named.map(|(_, value)| value.trim()).collect()
 }
 
@@ -688,9 +689,10 @@ fn users(values: &[&str]) -> String {
     }
 }
 
-/// How a request's event names every value of the `UPGRADE` headers.
-fn offered(values: &[&str]) -> String {
-    format!(" offering {values:?}")
+/// How a request's event names every value of each of the `UPGRADE` headers.
+fn offered(values: &[Vec<&str>; 3]) -> String {
+    let [connection, upgrade, settings] = values;
+    format!(" offering {connection:?} {upgrade:?} {settings:?}")
 }
 
 /// How the event of a response names every session that the client gets.
@@ -759,7 +761,7 @@ async fn backend(
                     false => String::new(),
                 };
                 let offered = match upgrades {
-                    true => offered(&UPGRADE.map(|name| fields(&head, name)).concat()),
+                    true => offered(&UPGRADE.map(|name| fields(&head, name))),
                     false => String::new(),
                 };
                 record(format!(
@@ -1216,5 +1218,31 @@ fn a_backend_tells_apart_every_list_of_values_of_a_field() {
         for other in &lists[i + 1..] {
             assert_ne!(reported(one), reported(other), "{one:?} and {other:?}");
         }
+    }
+}
+
+/// A value under the name of another field is no offer, and the case of a name
+/// means nothing.
+#[test]
+fn a_backend_tells_apart_the_fields_of_an_offer() {
+    let reported = |lines: &str| {
+        let head = format!("GET / HTTP/1.1\r\nhost: {HOST}\r\n{lines}\r\n");
+        offered(&UPGRADE.map(|name| fields(&head, name)))
+    };
+    let offer = offered(&[vec!["upgrade"], vec!["websocket"], vec![]]);
+    for lines in [
+        "connection: upgrade\r\nupgrade: websocket\r\n",
+        "Connection: upgrade\r\nUPGRADE: websocket\r\n",
+    ] {
+        assert_eq!(reported(lines), offer, "{lines:?}");
+    }
+    for lines in [
+        "connection: upgrade\r\nconnection: websocket\r\n",
+        "upgrade: upgrade\r\nupgrade: websocket\r\n",
+        "connection: upgrade\r\nhttp2-settings: websocket\r\n",
+        "connection: upgrade\r\nupgrade: WebSocket\r\n",
+        "",
+    ] {
+        assert_ne!(reported(lines), offer, "{lines:?}");
     }
 }
