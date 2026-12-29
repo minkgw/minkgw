@@ -99,12 +99,15 @@ Leave the Gateways in place, and install minkgw in the new namespace with the sa
 
 The old release can be `0.8.2` or older, but the new one must be newer than `0.8.2`. Otherwise, remove the old release first and wait until it is gone.
 
-**Changing `targetNamespace` while `0.8.2` or older is installed** leaves the old controller's Deployment, Service, ServiceAccount and Secrets behind, although Flux reports a successful uninstall. Flux looks for them in the new namespace, because the charts up to `0.8.2` do not name the namespace of these objects. The new install works, and the old controller has no permissions any more. To avoid this, first upgrade in the old namespace and move with a second commit, or replace the HelmRelease with one in another namespace. To clean up afterwards:
+**Changing `targetNamespace` while `0.8.2` or older is installed** leaves the old controller's Deployment, Service, ServiceAccount and Secrets behind, although Flux reports a successful uninstall. Flux looks for them in the new namespace, because the charts up to `0.8.2` do not name the namespace of these objects. The new install works, and the old controller has no permissions any more. To avoid this, first upgrade in the old namespace and move with a second commit, or replace the HelmRelease with one in another namespace. To clean up afterwards, first list what is left:
 
 ```bash
-kubectl delete deployment,service,serviceaccount,secret,configmap,poddisruptionbudget,networkpolicy \
-  -n <old-namespace> -l app.kubernetes.io/name=minkgw,app.kubernetes.io/instance=<release>
+kubectl get deployment,service,serviceaccount,secret,configmap,poddisruptionbudget,networkpolicy \
+  -n <old-namespace> -l app.kubernetes.io/instance=<release> \
+  -o 'custom-columns=KIND:.kind,NAME:.metadata.name,RELEASE:.metadata.annotations.meta\.helm\.sh/release-name,RELEASE_NAMESPACE:.metadata.annotations.meta\.helm\.sh/release-namespace'
 ```
+
+Delete each object whose last two columns name the old release and the old namespace, with `kubectl delete <kind> <name> -n <old-namespace>`. An object with `<none>` there is not from the chart, for example a Secret or ServiceAccount of your own. One of the Secrets holds the private key of the old config stream.
 
 ### Uninstalling
 

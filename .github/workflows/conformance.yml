@@ -1317,6 +1317,7 @@ jobs:
           python3 -W error tests/e2e/flux_namespace_move_e2e.py \
             --chart "/tmp/chart/minkgw-${CHART_VERSION}.tgz" \
             --values /tmp/values.json \
+            --disposable-cluster \
             --verbose 2>&1 | tee /tmp/flux-namespace-move-e2e.log
 
       - name: Diagnostics on failure

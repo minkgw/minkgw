@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Live k3s e2e test: Flux moves a minkgw release to another namespace.
 
-Needs a running cluster with the Gateway API CRDs, and `flux`, `helm` and
-`kubectl` on the PATH. A registry in the cluster stands in for the Git
-repository, and one pushed revision is one commit:
+Needs a disposable cluster with the Gateway API CRDs but without Flux and minkgw,
+and `flux`, `helm` and `kubectl` on the PATH. A registry in the cluster stands in
+for the Git repository, and one pushed revision is one commit:
 
   1. Install minkgw with a HelmRelease.
   2. Change `targetNamespace` of the HelmRelease.
   3. Replace the HelmRelease with one in another namespace.
 
 Every move is one revision, with a Gateway in place and requests running. After
-each, only the new controller may exist, it must run the same dataplane
-Deployment, and it must apply a new route. No request may fail.
+each, nothing of the old release may be left, the new controller must run the same
+dataplane Deployment, and it must apply a new route. No request may fail.
 """
 from __future__ import annotations
 
@@ -38,6 +38,11 @@ CONFIG_NAME = "cluster-config"
 CHART_SOURCE = "minkgw-chart"
 RELEASE = "minkgw"
 MOVED_HEADER = "X-Moved-To"
+# Every namespaced or per-namespace kind of the chart. The GatewayClass is shared by both releases.
+RELEASE_KINDS = (
+    "deployments,services,serviceaccounts,secrets,configmaps,poddisruptionbudgets,networkpolicies,"
+    "roles,rolebindings,clusterroles,clusterrolebindings"
+)
 CONTROLLER_SELECTOR = "app.kubernetes.io/name=minkgw,app.kubernetes.io/component=controller"
 
 
@@ -170,6 +175,62 @@ def render_moved_route(target_ns: str) -> dict[str, Any]:
     return route
 
 
+def find_conflicts(
+    *, namespaces: list[str], crds: list[str], gateway_classes: list[str], controllers: list[str]
+) -> list[str]:
+    """What in the cluster this suite would overwrite or prune."""
+    ours = {FLUX_NS, REGISTRY_NS, ha.APP_NS} | {ns for p in PLACEMENTS for ns in (p.helmrelease_ns, p.target_ns)}
+    return [
+        *(f"namespace {ns}" for ns in namespaces if ns in ours),
+        *(f"CRD {crd}" for crd in crds if crd.endswith(".fluxcd.io")),
+        *(f"GatewayClass {name}" for name in gateway_classes if name == ha.GATEWAY_CLASS),
+        *(f"minkgw controller {name}" for name in controllers),
+    ]
+
+
+def preflight(*, disposable_cluster: bool) -> None:
+    """Stop before the first write unless the cluster is meant for this suite. Only reads."""
+    if not disposable_cluster:
+        raise SystemExit("this suite installs Flux and prunes objects: pass --disposable-cluster to run it")
+
+    def names(*args: str) -> list[str]:
+        template = '{range .items[*]}{.metadata.name}{"\\n"}{end}'
+        return ha._run_cmd(["kubectl", "get", *args, "-o", f"jsonpath={template}"]).stdout.split()
+
+    conflicts = find_conflicts(
+        namespaces=names("namespaces"),
+        crds=names("customresourcedefinitions"),
+        gateway_classes=names("gatewayclasses.gateway.networking.k8s.io"),
+        controllers=names("deployments", "-A", "-l", CONTROLLER_SELECTOR),
+    )
+    if conflicts:
+        raise SystemExit(f"the cluster is already in use, nothing was changed: {', '.join(conflicts)}")
+
+
+def parse_release_objects(output: str) -> list[tuple[str, str, str]]:
+    """`(release namespace, kind, name)` of every object that Helm marked as part of RELEASE."""
+    rows = [line.split("\t") for line in output.splitlines()]
+    return sorted((namespace, kind, name) for kind, name, release, namespace in rows if release == RELEASE)
+
+
+def check_no_leftovers(placement: Placement, objects: list[tuple[str, str, str]]) -> None:
+    """The release in `target_ns` is complete, and no object of another one is left."""
+    leftovers = [f"{kind} {name} of the release in {ns}" for ns, kind, name in objects if ns != placement.target_ns]
+    assert not leftovers, f"left behind: {', '.join(leftovers)}"
+    missing = {"Deployment", "Service", "ServiceAccount", "Secret", "ClusterRole"} - {kind for _, kind, _ in objects}
+    assert not missing, f"the release in {placement.target_ns} has no {', '.join(sorted(missing))}"
+
+
+def _release_objects() -> list[tuple[str, str, str]]:
+    # Only metadata, so that no Secret data can end up in an error message.
+    annotation = r"{.metadata.annotations.meta\.helm\.sh/release-%s}"
+    template = (
+        r'{range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}'
+        + annotation % "name" + r'{"\t"}' + annotation % "namespace" + r'{"\n"}{end}'
+    )  # fmt: skip
+    return parse_release_objects(ha._run_cmd(["kubectl", "get", RELEASE_KINDS, "-A", "-o", f"jsonpath={template}"]).stdout)
+
+
 def check_single_install(
     placement: Placement,
     *,
@@ -229,6 +290,7 @@ def _wait_installed(placement: Placement, uid: str | None, timeout: float) -> st
             helmreleases=_items("helmreleases.helm.toolkit.fluxcd.io", "-A"),
             controllers=_items("deployments", "-A", "-l", CONTROLLER_SELECTOR),
         )
+        check_no_leftovers(placement, _release_objects())
         gateway_class = ha._kubectl_json(["get", "gatewayclass", ha.GATEWAY_CLASS])
         accepted, reason, _ = ha.condition_status(gateway_class.get("status", {}).get("conditions", []), "Accepted")
         assert accepted == "True", f"GatewayClass Accepted={accepted} reason={reason}"
@@ -246,6 +308,7 @@ def run_suite(args: argparse.Namespace) -> None:
         if args.verbose:
             print(f"==> {message}", flush=True)
 
+    preflight(disposable_cluster=args.disposable_cluster)
     log("Installing Flux and the registry...")
     ha._run_cmd(["flux", "install", "--components", FLUX_COMPONENTS, "--timeout", "5m"])
     ha._kubectl_apply(render_registry())
@@ -307,6 +370,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--echo-image", default=ha.DEFAULT_ECHO_IMAGE, help="Backend image (default: %(default)s).")
     parser.add_argument(
         "--move-timeout", type=float, default=240.0, help="Seconds for the install and for each move (default: %(default)s)."
+    )
+    parser.add_argument(
+        "--disposable-cluster",
+        action="store_true",
+        help="Required: confirms that the current kube context is a cluster that this suite may change.",
     )
     parser.add_argument("--verbose", action="store_true", help="Print progress.")
     return parser.parse_args(argv)

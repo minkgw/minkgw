@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import pathlib
+import subprocess
 import sys
 import unittest
 from typing import Any
+from unittest import mock
 
 E2E_DIR = pathlib.Path(__file__).resolve().parent
 if str(E2E_DIR) not in sys.path:
@@ -78,6 +80,81 @@ class SingleInstallTest(unittest.TestCase):
         ):
             with self.subTest(name), self.assertRaises(AssertionError):
                 self._check(releases, controllers)
+
+
+class PreflightTest(unittest.TestCase):
+    """The suite prunes objects, so it must not write to a cluster that is in use."""
+
+    def _run_suite(self, *args: str, cluster: dict[str, str], failing: str = "") -> list[list[str]]:
+        """Runs the suite until it stops, and returns the commands."""
+        commands: list[list[str]] = []
+
+        def run(cmd: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            commands.append(cmd)
+            if cmd[:2] != ["kubectl", "get"]:
+                raise AssertionError(f"write: {cmd}")
+            if cmd[2] == failing:
+                raise RuntimeError("forbidden")
+            return subprocess.CompletedProcess(cmd, 0, cluster.get(cmd[2], ""), "")
+
+        parsed = flux.parse_args(["--chart", "c.tgz", "--values", "v.json", *args])
+        with mock.patch.object(flux.ha, "_run_cmd", run), self.assertRaises((SystemExit, RuntimeError)):
+            flux.run_suite(parsed)
+        return commands
+
+    def test_needs_the_opt_in(self) -> None:
+        self.assertEqual(self._run_suite(cluster={}), [])
+
+    def test_used_cluster_is_not_changed(self) -> None:
+        for kind, name in (
+            ("namespaces", flux.FLUX_NS),
+            ("namespaces", flux.REGISTRY_NS),
+            ("namespaces", flux.ha.APP_NS),
+            ("namespaces", OLD.target_ns),
+            ("namespaces", REPLACED.helmrelease_ns),
+            ("customresourcedefinitions", "kustomizations.kustomize.toolkit.fluxcd.io"),
+            ("gatewayclasses.gateway.networking.k8s.io", flux.ha.GATEWAY_CLASS),
+            ("deployments", "minkgw-controller"),
+        ):
+            with self.subTest(kind=kind, name=name):
+                self._run_suite("--disposable-cluster", cluster={kind: f"{name}\n"})
+
+    def test_unreadable_cluster_is_not_changed(self) -> None:
+        self._run_suite("--disposable-cluster", cluster={}, failing="customresourcedefinitions")
+
+    def test_unrelated_objects_are_no_conflict(self) -> None:
+        self.assertEqual(
+            flux.find_conflicts(
+                namespaces=["default", "kube-system"],
+                crds=["gateways.gateway.networking.k8s.io"],
+                gateway_classes=["other"],
+                controllers=[],
+            ),
+            [],
+        )
+
+
+class LeftoversTest(unittest.TestCase):
+    KINDS = ("Deployment", "Service", "ServiceAccount", "Secret", "ClusterRole")
+
+    def _objects(self, *extra: tuple[str, str, str]) -> list[tuple[str, str, str]]:
+        return [*((MOVED.target_ns, kind, "minkgw") for kind in self.KINDS), *extra]
+
+    def test_accepts_one_complete_release(self) -> None:
+        flux.check_no_leftovers(MOVED, self._objects())
+
+    def test_rejects_a_secret_that_outlives_its_deployment(self) -> None:
+        with self.assertRaisesRegex(AssertionError, "Secret minkgw-config-stream-tls of the release in minkgw-a"):
+            flux.check_no_leftovers(MOVED, self._objects((OLD.target_ns, "Secret", "minkgw-config-stream-tls")))
+
+    def test_rejects_an_incomplete_list(self) -> None:
+        for kind in self.KINDS:
+            with self.subTest(kind), self.assertRaisesRegex(AssertionError, f"has no {kind}$"):
+                flux.check_no_leftovers(MOVED, [o for o in self._objects() if o[1] != kind])
+
+    def test_only_objects_of_the_release_count(self) -> None:
+        output = "Secret\ttls\tminkgw\tminkgw-a\nSecret\town\t\t\nService\tx\tother\tminkgw-a\n"
+        self.assertEqual(flux.parse_release_objects(output), [("minkgw-a", "Secret", "tls")])
 
 
 class DataplaneTest(unittest.TestCase):
