@@ -103,6 +103,12 @@ impl HeaderSink for HeadersMut<'_> {
     fn get(&self, name: &http::HeaderName) -> Option<&[u8]> {
         self.0.get(name.as_str()).map(|v| v.as_bytes())
     }
+    fn get_all(&self, name: &http::HeaderName) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .get_all(name.as_str())
+            .into_iter()
+            .map(|v| v.as_bytes())
+    }
     fn insert(&mut self, name: http::HeaderName, value: http::HeaderValue) {
         if let (Some(n), Some(v)) = (rama_name(&name), rama_value(&value)) {
             self.0.insert(n, v);
@@ -115,6 +121,52 @@ impl HeaderSink for HeadersMut<'_> {
     }
     fn remove(&mut self, name: &http::HeaderName) {
         self.0.remove(name.as_str());
+    }
+}
+
+/// Write view of a backend's response for the changes of a route and of an
+/// authorization server. In a `101` they cannot change `Sec-WebSocket-*`, which
+/// answers the client's handshake: a change breaks the connection (RFC 6455
+/// §4.1).
+struct ResponseHeadersMut<'a> {
+    headers: HeadersMut<'a>,
+    is_upgrade: bool,
+}
+
+impl<'a> ResponseHeadersMut<'a> {
+    fn new(response: &'a mut Response) -> Self {
+        Self {
+            is_upgrade: response.status() == StatusCode::SWITCHING_PROTOCOLS,
+            headers: HeadersMut(response.headers_mut()),
+        }
+    }
+
+    fn may_change(&self, name: &http::HeaderName) -> bool {
+        !(self.is_upgrade && name.as_str().starts_with("sec-websocket-"))
+    }
+}
+
+impl HeaderSink for ResponseHeadersMut<'_> {
+    fn get(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.headers.get(name)
+    }
+    fn get_all(&self, name: &http::HeaderName) -> impl Iterator<Item = &[u8]> {
+        self.headers.get_all(name)
+    }
+    fn insert(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if self.may_change(&name) {
+            self.headers.insert(name, value);
+        }
+    }
+    fn append(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if self.may_change(&name) {
+            self.headers.append(name, value);
+        }
+    }
+    fn remove(&mut self, name: &http::HeaderName) {
+        if self.may_change(name) {
+            self.headers.remove(name);
+        }
     }
 }
 
@@ -844,14 +896,10 @@ impl ProxyService {
             .await
         {
             Ok(mut resp) => {
-                if resp.status() != StatusCode::SWITCHING_PROTOCOLS
-                    && !auth_response_headers.is_empty()
-                {
-                    apply_header_mutation_ops(
-                        &auth_response_headers,
-                        &mut HeadersMut(resp.headers_mut()),
-                    );
-                }
+                apply_header_mutation_ops(
+                    &auth_response_headers,
+                    &mut ResponseHeadersMut::new(&mut resp),
+                );
                 resp
             }
             Err(deny) => reply_response_with_cors_and_auth_headers(
@@ -1248,14 +1296,11 @@ impl ProxyService {
                     ),
                 }
             });
-            return Ok(response);
-        }
-
-        // Gateway API defines request and backendRequest timeouts through
-        // receipt of the full backend response body, not just response headers.
-        if let Some(dl) = response_deadline
+        } else if let Some(dl) = response_deadline
             && !response.body().is_end_stream()
         {
+            // Gateway API defines request and backendRequest timeouts through
+            // receipt of the full backend response body, not just response headers.
             let remaining = dl.saturating_duration_since(clock::now());
             response = response.map(|body| {
                 Body::new(rama::http::layer::timeout::DeadlineBody::new(
@@ -1264,7 +1309,11 @@ impl ProxyService {
             });
         }
 
-        let mut sink = HeadersMut(response.headers_mut());
+        // Also on a `101`: it reaches the client like any other response. The
+        // headers that perform the upgrade stay as the backend sent them: no
+        // modifier can name `Connection` or `Upgrade`
+        // (`plan::is_proxy_owned_header`), and the sink keeps `Sec-WebSocket-*`.
+        let mut sink = ResponseHeadersMut::new(&mut response);
         plan.response_headers.apply(&mut sink);
         if let Some((origin, cors, has_credentials)) = &plan.cors {
             apply_cors_response_headers(&mut sink, origin, cors, *has_credentials);
@@ -6399,6 +6448,33 @@ mod tests {
         options.append(CONNECTION, HeaderValue::from_static("Upgrade"));
         drop_nominated_headers(&mut options);
         assert_eq!(options.get_all(CONNECTION).iter().count(), 2);
+    }
+
+    /// `Sec-WebSocket-*` can be changed in every response but a `101`.
+    #[test]
+    fn only_an_accepted_upgrade_keeps_its_handshake_headers() {
+        let name = http::HeaderName::from_static("sec-websocket-version");
+        for (status, expected) in [
+            (StatusCode::SWITCHING_PROTOCOLS, &["13"][..]),
+            (StatusCode::UPGRADE_REQUIRED, &["8", "7"]),
+        ] {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            let mut sink = HeadersMut(response.headers_mut());
+            sink.insert(name.clone(), http::HeaderValue::from_static("13"));
+
+            let mut sink = ResponseHeadersMut::new(&mut response);
+            sink.remove(&name);
+            assert_eq!(
+                sink.get(&name).is_some(),
+                status == StatusCode::SWITCHING_PROTOCOLS
+            );
+            sink.insert(name.clone(), http::HeaderValue::from_static("8"));
+            sink.append(name.clone(), http::HeaderValue::from_static("7"));
+            let got: Vec<_> = sink.get_all(&name).collect();
+            let expected: Vec<_> = expected.iter().map(|v| v.as_bytes()).collect();
+            assert_eq!(got, expected, "{status}");
+        }
     }
 
     #[test]

@@ -208,7 +208,7 @@ The network stack is a thin adapter; every decision is the core's.
 
 **Forward** — `proxy.rs` sets `X-Forwarded-For` and `X-Real-IP` (`X-Forwarded-Proto` and `X-Forwarded-Host` were set before any filter ran, so that `ExternalAuth` servers, route matches, mirrors and the backend are told the same: the request's own values or, if it has none, the host the client asked for and, on a TLS connection, `https`), applies the request header mutations and `traceparent`, rewrites path and host, and sends through `client::Upstream`: minkgw's own connector over Rama's TCP and TLS connectors, with idle connections sharded per target (address, HTTP version, and TLS fingerprint, so a connection verified under one `BackendTLSPolicy` never serves another). Retries replay buffered bodies (and trailers) on the configured status codes and connection errors. Upstream errors map to Gateway API statuses: 502 for a backend that is refused, reset or not connected within `dataplane.backendConnectTimeoutSeconds`, 504 for a configured timeout, 500 for no valid endpoints.
 
-**Finish** — Response header mutations, CORS headers, and accumulated `ExternalAuth` `response_headers_to_add` (skipped on `101 Switching Protocols`) are applied, and the request is counted (`Forward::finish`, which also ends the span).
+**Finish** — Response header mutations, CORS headers, and accumulated `ExternalAuth` `response_headers_to_add` are applied, also to a `101 Switching Protocols` (except to its `Sec-WebSocket-*` headers), and the request is counted (`Forward::finish`, which also ends the span).
 
 ### ArcSwap for Zero-Lock Config Reads
 

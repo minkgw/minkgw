@@ -2684,3 +2684,118 @@ async fn scenario_15_auth_upgrade_headers_cannot_upgrade_a_plain_request() {
         assert_eq!(auth_hits.load(Ordering::SeqCst), 2, "{ctx}");
     }
 }
+
+/// `response_headers_to_add` applies to an accepted upgrade as to any other
+/// response, from a listener's filter and from a route's. Up to `0.8.2` it was
+/// skipped on a `101`: an authorization server could not replace the
+/// `Set-Cookie` of a backend there, and a refreshed session cookie was lost.
+/// It still cannot change the headers that perform the upgrade.
+#[tokio::test]
+async fn scenario_18_auth_response_headers_apply_to_an_accepted_upgrade() {
+    use rama::net::stream::SocketInfo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Reads from `stream` until what came ends with `end`.
+    async fn read_until(stream: &mut tokio::net::TcpStream, end: &str) -> String {
+        let mut got = Vec::new();
+        while !got.ends_with(end.as_bytes()) {
+            let read = stream.read_buf(&mut got);
+            let n = tokio::time::timeout(Duration::from_secs(10), read)
+                .await
+                .unwrap_or_else(|_| panic!("no {end:?} within 10s"))
+                .unwrap();
+            assert_ne!(n, 0, "closed after {:?}", String::from_utf8_lossy(&got));
+        }
+        String::from_utf8(got).unwrap()
+    }
+
+    for pre_routing in [true, false] {
+        let (auth_addr, _) = spawn_auth_grpc(Arc::new(|_| {
+            Box::pin(async {
+                Ok(tonic::Response::new(ok_response(OkHttpResponse {
+                    response_headers_to_add: vec![
+                        envoy_hv_action(
+                            "set-cookie",
+                            "session=new",
+                            HeaderAppendAction::OverwriteIfExistsOrAdd,
+                        ),
+                        envoy_hv("connection", "close", Some(false)),
+                        envoy_hv("upgrade", "h2c", Some(false)),
+                        envoy_hv("sec-websocket-accept", "forged", Some(false)),
+                        envoy_hv("sec-websocket-protocol", "other", Some(true)),
+                    ],
+                    ..Default::default()
+                })))
+            })
+        }))
+        .await;
+
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            read_until(&mut stream, "\r\n\r\n").await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
+                      sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+                      set-cookie: a=1\r\nset-cookie: b=2\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            read_until(&mut stream, "ping").await;
+            stream.write_all(b"pong").await.unwrap();
+            let _ = stream.read(&mut [0]).await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = proxy_with_snapshot(auth_route_snapshot(
+            proxy_addr.port(),
+            pre_routing,
+            auth_addr,
+            backend_addr,
+        ));
+        tokio::spawn(async move {
+            let (sock, peer) = listener.accept().await.unwrap();
+            let stream = TcpStream::new(sock);
+            stream
+                .extensions()
+                .insert(SocketInfo::new(Some(proxy_addr.into()), peer.into()));
+            let server = HttpServer::auto(Executor::default()).service(Arc::new(proxy));
+            let _ = server.serve(stream).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client
+            .write_all(
+                b"GET /chat HTTP/1.1\r\nhost: app.example.com\r\n\
+                  connection: upgrade\r\nupgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let head = read_until(&mut client, "\r\n\r\n").await;
+        let ctx = format!("pre_routing={pre_routing}; {head}");
+        assert!(head.starts_with("HTTP/1.1 101 "), "{ctx}");
+        let mut got: Vec<_> = head
+            .lines()
+            .skip(1)
+            .filter(|line| !line.is_empty() && !line.starts_with("date:"))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "connection: upgrade",
+                "sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=",
+                "set-cookie: session=new",
+                "upgrade: websocket",
+            ],
+            "{ctx}"
+        );
+
+        client.write_all(b"ping").await.unwrap();
+        assert_eq!(read_until(&mut client, "pong").await, "pong", "{ctx}");
+    }
+}

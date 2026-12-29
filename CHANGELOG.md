@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **Response header changes were skipped on an accepted upgrade (WebSocket):** when a backend answered `101 Switching Protocols`, the client got its headers unchanged. A `ResponseHeaderModifier` (rule and `backendRef`), the CORS filter and an `ExternalAuth` server's `response_headers_to_add` had no effect there. A header that a route removes, such as `Set-Cookie` or an internal one, reached the client, and browsers store a cookie from such a response. A session cookie that an authorization server refreshes was lost. They now apply as to any other response, except to the headers that perform the upgrade: `Connection`, `Upgrade` and, on a `101`, `Sec-WebSocket-*` stay as the backend sent them.
+
+### Fixed
+
+- A header modifier's `add` no longer loses values when a message has the header on several lines. It kept only the first line and joined the new value to it with a comma. So a route that adds a `Set-Cookie` lost all but the first of the backend's cookies, and the browser did not get the new one either. `add` now joins the values of all lines, and gives each `Set-Cookie` a line of its own.
+
 ## [0.8.2] - 2026-12-27
 
 > **Upgrade notes:** a bug-fix release without security fixes. The config stream schema is unchanged from `0.8.0`. Update both images, because one fix is in the dataplane and the others are in the controller and the chart. If your values set `controller.controllerName` to something other than `github.com/minkgw/minkgw`, remove it: the upgrade now fails, where before no Gateway worked. From `0.8.0` or earlier, also follow the upgrade notes of `0.8.1` and of the releases before it.
