@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-29
+
+> **Security release:** upgrade every installation of `0.8.2` or earlier. Most urgent are Gateways that use `ExternalAuth`, or whose routes keep clients away from some paths, in front of a backend that accepts HTTP/2 upgrades (`Upgrade: h2c`). Until you upgrade, turn off HTTP/2 upgrades in those backends. See the Security section below.
+
+> **Upgrade notes:** the config stream schema is unchanged from `0.8.0`, and the chart and its values are unchanged from `0.8.2`. All fixes are in the dataplane: if your values pin `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove it together with `controller.image.tag`. An upgrade restarts the dataplane pods, which also closes tunnels that clients opened before. After the upgrade, check that every Gateway's dataplane pods run `0.8.3`:
+>
+> ```bash
+> kubectl get pods -A -l 'app.kubernetes.io/component in (controller,dataplane)' -o 'custom-columns=NAMESPACE:.metadata.namespace,POD:.metadata.name,IMAGE:.spec.containers[*].image'
+> ```
+>
+> From `0.8.1` or earlier, also follow the upgrade notes of the releases in between.
+
+> **Check before the upgrade,** because these now behave differently:
+> - **Response header filters on WebSocket routes:** `ResponseHeaderModifier`, CORS and an authorization server's `response_headers_to_add` now also change the response that opens a WebSocket.
+> - **`add` in a header modifier:** if a message has the header on several lines, all values are now kept, joined by commas on one line. Each `Set-Cookie` keeps a line of its own.
+> - **`Upgrade: h2c`, `HTTP/x` or `TLS/x` from clients:** the gateway no longer passes it on, and answers over HTTP/1.1. HTTP/2 to the gateway itself and `appProtocol: kubernetes.io/h2c` backends are not affected.
+
 ### Security
 
 - **A client could send requests past routing and `ExternalAuth` with `Upgrade: h2c`:** the dataplane passed any `Upgrade` of an HTTP/1.1 client on to the backend. If the backend switched to HTTP/2, the client could send it requests for any path directly, without route matching, authorization, header changes or limits, and with its own values for headers that the Gateway sets. The dataplane now takes `h2c`, other versions of HTTP and `TLS` out of a client's `Upgrade`, and drops `HTTP2-Settings`; the request is then answered over HTTP/1.1. WebSocket and other protocols still work. Only backends that accept such an upgrade over HTTP/1.1 are affected. All releases from `0.4.1` to `0.8.2` are affected.
