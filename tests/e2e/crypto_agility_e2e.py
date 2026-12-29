@@ -120,6 +120,13 @@ class EphemeralCertBundle:
     p384_key_pem: str
 
 
+@dataclasses.dataclass
+class OwnedFixtures:
+    namespaces: list[tuple[str, str]] = dataclasses.field(default_factory=list)
+    configmap: tuple[str, str, str] | None = None
+    gateway_class: tuple[str, str] | None = None
+
+
 # ---------------------------------------------------------------------------
 # Canonical protobuf digest computation (matches Rust rule_set_digest)
 # ---------------------------------------------------------------------------
@@ -343,6 +350,11 @@ def _kubectl_json(args: list[str]) -> Any:
 
 def _kubectl_apply(manifest: dict[str, Any]) -> None:
     _run_cmd(["kubectl", "apply", "-f", "-"], input_text=json.dumps(manifest))
+
+
+def _kubectl_create_json(obj: dict[str, Any]) -> dict[str, Any]:
+    proc = _run_cmd(["kubectl", "create", "-f", "-", "-o", "json"], input_text=json.dumps(obj))
+    return json.loads(proc.stdout)
 
 
 def condition_status(
@@ -679,11 +691,22 @@ def render_isolate_pod_network_policy(
     *,
     label_key: str = ISOLATE_LABEL_KEY,
     label_value: str = ISOLATE_LABEL_VALUE,
-    grpc_port: int = CONTROLLER_GRPC_PORT,
+    backend_name: str = BACKEND_NAME,
+    backend_port: int = 8080,
+    backend_target_port: int = 3000,
 ) -> dict[str, Any]:
-    """Build a `NetworkPolicy` blocking only TCP egress to `grpc_port` on the labeled pod."""
-    if not (1 < grpc_port < 65535):
-        raise ValueError(f"grpc_port must be in (1, 65535), got {grpc_port}")
+    """Build a CNI-portable `NetworkPolicy` allowing egress only to `echo-ca` pods.
+
+    Denies all other egress (including controller gRPC port 50051 and DNS) without
+    relying on `endPort` range support. Includes both `backend_target_port`
+    (post-DNAT containerPort) and `backend_port` (Service port).
+    """
+    for name, port in (("backend_port", backend_port), ("backend_target_port", backend_target_port)):
+        if not (1 <= port <= 65535):
+            raise ValueError(f"{name} must be in [1, 65535], got {port}")
+    ports = [{"protocol": "TCP", "port": backend_target_port}]
+    if backend_port != backend_target_port:
+        ports.append({"protocol": "TCP", "port": backend_port})
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -698,11 +721,8 @@ def render_isolate_pod_network_policy(
             "policyTypes": ["Egress"],
             "egress": [
                 {
-                    "ports": [
-                        {"protocol": "TCP", "port": 1, "endPort": grpc_port - 1},
-                        {"protocol": "TCP", "port": grpc_port + 1, "endPort": 65535},
-                        {"protocol": "UDP", "port": 1, "endPort": 65535},
-                    ]
+                    "to": [{"podSelector": {"matchLabels": {"app": backend_name}}}],
+                    "ports": ports,
                 }
             ],
         },
@@ -715,14 +735,22 @@ def render_manifests(
     key_pem: str,
     policy_yaml: str = AUDIT_BLOCK_P256_YAML,
     echo_image: str = DEFAULT_ECHO_IMAGE,
+    include_shared_fixtures: bool = True,
 ) -> dict[str, Any]:
-    """Build all manifests for the MIP-0002 Phase 4 crypto agility e2e test."""
-    items: list[dict[str, Any]] = [
-        render_policy_configmap(policy_yaml),
-        render_gateway_class(),
-        render_tls_secret(cert_pem, key_pem),
-        {
-            "apiVersion": "apps/v1",
+    """Build manifests for the MIP-0002 Phase 4 crypto agility e2e test."""
+    items: list[dict[str, Any]] = []
+    if include_shared_fixtures:
+        items.extend(
+            [
+                render_policy_configmap(policy_yaml),
+                render_gateway_class(),
+            ]
+        )
+    items.extend(
+        [
+            render_tls_secret(cert_pem, key_pem),
+            {
+                "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": {"name": BACKEND_NAME, "namespace": APP_NS},
             "spec": {
@@ -813,7 +841,8 @@ def render_manifests(
                 ],
             },
         },
-    ]
+        ]
+    )
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
@@ -949,21 +978,147 @@ def send_keepalive_get(
     return payload
 
 
+_POLICY_TLS_ERROR_REASONS = (
+    "HANDSHAKE_FAILURE",
+    "INSUFFICIENT_SECURITY",
+    "PROTOCOL_VERSION",
+    "ILLEGAL_PARAMETER",
+    "TLSV1_ALERT_",
+    "SSLV3_ALERT_HANDSHAKE_FAILURE",
+    "UNEXPECTED_EOF_WHILE_READING",
+)
+_POLICY_TLS_ERROR_SUBSTRINGS = (
+    "handshake failure",
+    "insufficient security",
+    "protocol version",
+    "illegal parameter",
+    "tlsv1 alert",
+    "sslv3 alert handshake failure",
+    "eof occurred in violation of protocol",
+)
+
+
+def _is_policy_tls_handshake_error(exc: ssl.SSLError) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return False
+    reason = (getattr(exc, "reason", None) or "").upper()
+    if any(token in reason for token in _POLICY_TLS_ERROR_REASONS):
+        return True
+    msg = str(exc).lower()
+    return any(token in msg for token in _POLICY_TLS_ERROR_SUBSTRINGS)
+
+
+def pem_cert_sha256(cert_pem: str) -> str:
+    """Return the lowercase hex SHA-256 fingerprint of a PEM-encoded X.509 certificate's DER bytes."""
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_pem)).hexdigest()
+
+
+def fetch_served_cert_sha256(
+    connect_ip: str,
+    *,
+    port: int = GATEWAY_HTTPS_PORT,
+    hostname: str = GATEWAY_HOST,
+    ca_cert_path: str,
+    curve: str = "X25519",
+    timeout: float = 5.0,
+) -> str:
+    """Connect directly via TLS and return the served leaf certificate's DER SHA-256 hex digest."""
+    ctx = build_tls_client_context(ca_cert_path, curve=curve)
+    with socket.create_connection((connect_ip, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=hostname) as tls_sock:
+            der = tls_sock.getpeercert(binary_form=True)
+    if not isinstance(der, (bytes, bytearray)) or not der:
+        raise AssertionError(f"{connect_ip}:{port}: peer did not present a DER leaf certificate")
+    return hashlib.sha256(der).hexdigest()
+
+
 def assert_p256_rejected(
     connect_ip: str,
     *,
     ca_cert_path: str,
     label: str,
+    port: int = GATEWAY_HTTPS_PORT,
+    hostname: str = GATEWAY_HOST,
+    timeout: float = 5.0,
+    fetch_metrics: Callable[[], str] | None = None,
 ) -> None:
-    try:
-        send_https_get(
-            connect_ip,
-            ca_cert_path=ca_cert_path,
-            curve="prime256v1",
+    rejected_before = 0.0
+    failures_before = 0.0
+    if fetch_metrics is not None:
+        m_before = fetch_metrics()
+        rejected_before = sum_metric_values(
+            m_before,
+            "minkgw_tls_policy_violations_total",
+            {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
         )
-    except (ssl.SSLError, OSError, http.client.HTTPException):
-        return
-    raise AssertionError(f"{label}: expected secp256r1-only TLS handshake to be rejected, but it succeeded")
+        failures_before = sum_metric_values(
+            m_before,
+            "minkgw_tls_handshake_failures_total",
+            {"direction": "frontend"},
+        )
+
+    try:
+        sock = socket.create_connection((connect_ip, port), timeout=timeout)
+    except OSError as exc:
+        raise AssertionError(f"{label}: TCP connect failed before TLS handshake: {exc}") from exc
+
+    ctx = build_tls_client_context(ca_cert_path, curve="prime256v1")
+    with sock:
+        try:
+            tls_sock = ctx.wrap_socket(sock, server_hostname=hostname)
+        except ssl.SSLCertVerificationError as exc:
+            raise AssertionError(
+                f"{label}: TLS handshake failed certificate verification, not crypto policy: {exc}"
+            ) from exc
+        except ssl.SSLError as exc:
+            if not _is_policy_tls_handshake_error(exc):
+                raise AssertionError(
+                    f"{label}: unexpected non-policy SSL error during handshake: {exc}"
+                ) from exc
+        except (ConnectionResetError, BrokenPipeError) as exc:
+            if fetch_metrics is None:
+                raise AssertionError(
+                    f"{label}: connection reset during TLS handshake without pod metric correlation: {exc}"
+                ) from exc
+        except OSError as exc:
+            raise AssertionError(
+                f"{label}: transport error during TLS handshake (not policy rejection): {exc}"
+            ) from exc
+        else:
+            with contextlib.suppress(OSError):
+                tls_sock.close()
+            raise AssertionError(
+                f"{label}: expected secp256r1-only TLS handshake to be rejected, but TLS handshake succeeded"
+            )
+
+    if fetch_metrics is not None:
+        def check_rejection_deltas() -> None:
+            m_after = fetch_metrics()
+            rejected_after = sum_metric_values(
+                m_after,
+                "minkgw_tls_policy_violations_total",
+                {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
+            )
+            failures_after = sum_metric_values(
+                m_after,
+                "minkgw_tls_handshake_failures_total",
+                {"direction": "frontend"},
+            )
+            assert rejected_after > rejected_before, (
+                f"{label}: expected rejected kx_group violations to increment "
+                f"(before={rejected_before}, after={rejected_after})"
+            )
+            assert failures_after > failures_before, (
+                f"{label}: expected frontend handshake failures to increment "
+                f"(before={failures_before}, after={failures_after})"
+            )
+
+        assert_eventually(
+            f"{label} rejected kx_group and handshake failure deltas",
+            check_rejection_deltas,
+            timeout=30.0,
+            interval=0.5,
+        )
 
 
 class HttpsClusterIpLoadRunner:
@@ -1060,6 +1215,40 @@ class HttpsClusterIpLoadRunner:
 # ---------------------------------------------------------------------------
 
 
+def _delete_if_uid_matches(
+    kind: str,
+    name: str,
+    expected_uid: str,
+    *,
+    namespace: str | None = None,
+    wait: bool = False,
+    verbose: bool = False,
+) -> bool:
+    """Delete `kind/name` only if its current `metadata.uid` still equals `expected_uid`."""
+    prefix = ["kubectl", *(["-n", namespace] if namespace else [])]
+    proc = _run_cmd([*prefix, "get", kind, name, "-o", "json"], check=False)
+    if proc.returncode != 0:
+        return False
+    try:
+        current = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return False
+    current_uid = str(current.get("metadata", {}).get("uid") or "")
+    if current_uid != expected_uid:
+        if verbose:
+            target = f"{namespace}/{name}" if namespace else name
+            print(
+                f"==> Skipping delete of {kind} {target}: UID {current_uid!r} != owned {expected_uid!r}",
+                flush=True,
+            )
+        return False
+    del_cmd = [*prefix, "delete", kind, name, "--ignore-not-found"]
+    if wait:
+        del_cmd.append("--wait=true")
+    _run_cmd(del_cmd, check=False)
+    return True
+
+
 def _delete_namespaces(namespaces: list[str], verbose: bool) -> None:
     if not namespaces:
         return
@@ -1088,19 +1277,60 @@ def create_exclusive_namespaces(
     return created
 
 
+def create_exclusive_fixtures(
+    policy_yaml: str = AUDIT_BLOCK_P256_YAML,
+    *,
+    namespaces: tuple[str, ...] = (APP_NS,),
+    verbose: bool = False,
+) -> OwnedFixtures:
+    """Atomically create namespaces, policy ConfigMap, and GatewayClass; roll back only created UIDs on error."""
+    owned = OwnedFixtures()
+    try:
+        for ns in namespaces:
+            proc = _run_cmd(["kubectl", "create", "namespace", ns, "-o", "json"])
+            uid = str(json.loads(proc.stdout).get("metadata", {}).get("uid") or "")
+            if not uid:
+                raise RuntimeError(f"created namespace {ns!r} returned empty metadata.uid")
+            owned.namespaces.append((ns, uid))
+
+        cm_obj = _kubectl_create_json(render_policy_configmap(policy_yaml))
+        cm_uid = str(cm_obj.get("metadata", {}).get("uid") or "")
+        if not cm_uid:
+            raise RuntimeError(
+                f"created ConfigMap {POLICY_CONFIGMAP_NS}/{POLICY_CONFIGMAP_NAME} returned empty metadata.uid"
+            )
+        owned.configmap = (POLICY_CONFIGMAP_NS, POLICY_CONFIGMAP_NAME, cm_uid)
+
+        gc_obj = _kubectl_create_json(render_gateway_class())
+        gc_uid = str(gc_obj.get("metadata", {}).get("uid") or "")
+        if not gc_uid:
+            raise RuntimeError(f"created GatewayClass {GATEWAY_CLASS} returned empty metadata.uid")
+        owned.gateway_class = (GATEWAY_CLASS, gc_uid)
+    except Exception:
+        _cleanup_resources(owned, verbose=verbose)
+        raise
+    return owned
+
+
 def _cleanup_resources(
-    created_namespaces: list[str],
+    owned: OwnedFixtures,
     *,
     verbose: bool,
 ) -> None:
-    if verbose:
-        print(f"==> Deleting GatewayClass {GATEWAY_CLASS} and ConfigMap {POLICY_CONFIGMAP_NS}/{POLICY_CONFIGMAP_NAME}...", flush=True)
-    _run_cmd(["kubectl", "delete", "gatewayclass", GATEWAY_CLASS, "--ignore-not-found"], check=False)
-    _run_cmd(
-        ["kubectl", "-n", POLICY_CONFIGMAP_NS, "delete", "configmap", POLICY_CONFIGMAP_NAME, "--ignore-not-found"],
-        check=False,
-    )
-    _delete_namespaces(created_namespaces, verbose=verbose)
+    if owned.gateway_class is not None:
+        gc_name, gc_uid = owned.gateway_class
+        if verbose:
+            print(f"==> Deleting owned GatewayClass {gc_name} (uid={gc_uid})...", flush=True)
+        _delete_if_uid_matches("gatewayclass", gc_name, gc_uid, verbose=verbose)
+    if owned.configmap is not None:
+        cm_ns, cm_name, cm_uid = owned.configmap
+        if verbose:
+            print(f"==> Deleting owned ConfigMap {cm_ns}/{cm_name} (uid={cm_uid})...", flush=True)
+        _delete_if_uid_matches("configmap", cm_name, cm_uid, namespace=cm_ns, verbose=verbose)
+    for ns_name, ns_uid in reversed(owned.namespaces):
+        if verbose:
+            print(f"==> Deleting owned namespace {ns_name} (uid={ns_uid})...", flush=True)
+        _delete_if_uid_matches("namespace", ns_name, ns_uid, wait=True, verbose=verbose)
 
 
 def _remove_network_policy_and_label(pod_name: str | None, *, verbose: bool) -> None:
@@ -1117,12 +1347,12 @@ def _remove_network_policy_and_label(pod_name: str | None, *, verbose: bool) -> 
         )
 
 
-def _ready_dataplane_pods() -> list[tuple[str, str]]:
-    """Return sorted `(pod_name, pod_ip)` pairs for Ready non-terminating `ca-gw` pods."""
+def _ready_dataplane_pods() -> list[tuple[str, str, str]]:
+    """Return sorted `(pod_name, pod_ip, pod_uid)` tuples for Ready non-terminating `ca-gw` pods."""
     data = _kubectl_json(
         ["-n", APP_NS, "get", "pods", "-l", f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}"]
     )
-    ready: list[tuple[str, str]] = []
+    ready: list[tuple[str, str, str]] = []
     for item in data.get("items", []):
         meta = item.get("metadata", {})
         if meta.get("deletionTimestamp") is not None:
@@ -1130,36 +1360,185 @@ def _ready_dataplane_pods() -> list[tuple[str, str]]:
         status = item.get("status", {})
         conds = status.get("conditions", [])
         pod_ip = status.get("podIP")
-        if status.get("phase") == "Running" and condition_status(conds, "Ready")[0] == "True" and pod_ip:
-            ready.append((str(meta["name"]), str(pod_ip)))
+        pod_uid = meta.get("uid")
+        if (
+            status.get("phase") == "Running"
+            and condition_status(conds, "Ready")[0] == "True"
+            and pod_ip
+            and pod_uid
+        ):
+            ready.append((str(meta["name"]), str(pod_ip), str(pod_uid)))
     return sorted(ready)
 
 
-def _fetch_controller_metrics() -> str:
+def _gateway_dataplane_service_name() -> str:
+    data = _kubectl_json(
+        ["-n", APP_NS, "get", "services", "-l", f"gateway.networking.k8s.io/gateway-name={GATEWAY_NAME}"]
+    )
+    items = data.get("items", [])
+    assert len(items) == 1, f"expected 1 dataplane Service for {GATEWAY_NAME}, got {len(items)}"
+    return str(items[0]["metadata"]["name"])
+
+
+def assert_pod_ready_in_endpointslice(
+    pod_obj: dict[str, Any],
+    slices_obj: dict[str, Any],
+    *,
+    pod_name: str,
+    pod_ip: str,
+    expected_uid: str,
+) -> None:
+    meta = pod_obj.get("metadata", {})
+    assert meta.get("deletionTimestamp") is None, f"{pod_name}: pod is terminating"
+    assert meta.get("uid") == expected_uid, (
+        f"{pod_name}: pod UID changed ({meta.get('uid')!r} != {expected_uid!r})"
+    )
+    status = pod_obj.get("status", {})
+    assert status.get("phase") == "Running", f"{pod_name}: phase={status.get('phase')!r} != 'Running'"
+    assert status.get("podIP") == pod_ip, f"{pod_name}: podIP={status.get('podIP')!r} != {pod_ip!r}"
+    conds = status.get("conditions", [])
+    assert condition_status(conds, "Ready")[0] == "True", f"{pod_name}: Ready != True in {conds}"
+
+    for sl in slices_obj.get("items", []):
+        for ep in sl.get("endpoints", []):
+            if pod_ip not in ep.get("addresses", []):
+                continue
+            if ep.get("conditions", {}).get("ready") is not True:
+                continue
+            target_ref = ep.get("targetRef")
+            if target_ref is not None:
+                if target_ref.get("name") != pod_name or target_ref.get("uid") != expected_uid:
+                    continue
+            return
+    raise AssertionError(
+        f"{pod_name} ({pod_ip}, uid={expected_uid}) is not listed as ready in EndpointSlices"
+    )
+
+
+def _assert_pod_ready_and_in_endpointslice(
+    pod_name: str,
+    pod_ip: str,
+    expected_uid: str,
+    service_name: str,
+) -> None:
+    pod_obj = _kubectl_json(["-n", APP_NS, "get", "pod", pod_name])
+    slices_obj = _kubectl_json(
+        ["-n", APP_NS, "get", "endpointslices", "-l", f"kubernetes.io/service-name={service_name}"]
+    )
+    assert_pod_ready_in_endpointslice(
+        pod_obj,
+        slices_obj,
+        pod_name=pod_name,
+        pod_ip=pod_ip,
+        expected_uid=expected_uid,
+    )
+
+
+def _ready_controller_pods() -> list[tuple[bool, str, str]]:
     data = _kubectl_json(
         ["-n", CONTROLLER_NS, "get", "pods", "-l", "app.kubernetes.io/component=controller"]
     )
-    candidates: list[tuple[bool, str]] = []
+    candidates: list[tuple[bool, str, str]] = []
     for item in data.get("items", []):
         meta = item.get("metadata", {})
         if meta.get("deletionTimestamp") is not None:
             continue
         status = item.get("status", {})
+        conds = status.get("conditions", [])
         pod_ip = status.get("podIP")
-        if status.get("phase") == "Running" and pod_ip:
+        pod_uid = meta.get("uid")
+        if (
+            status.get("phase") == "Running"
+            and condition_status(conds, "Ready")[0] == "True"
+            and pod_ip
+            and pod_uid
+        ):
             is_leader = meta.get("labels", {}).get("minkgw.dev/leader") == "true"
-            candidates.append((is_leader, str(pod_ip)))
+            candidates.append((is_leader, str(pod_ip), str(pod_uid)))
+    candidates.sort(key=lambda entry: (not entry[0], entry[1]))
+    return candidates
+
+
+def _running_controller_pod_uids() -> set[str]:
+    data = _kubectl_json(
+        ["-n", CONTROLLER_NS, "get", "pods", "-l", "app.kubernetes.io/component=controller"]
+    )
+    return {
+        str(item["metadata"]["uid"])
+        for item in data.get("items", [])
+        if item.get("metadata", {}).get("uid")
+    }
+
+
+def _fetch_controller_metrics() -> str:
+    candidates = _ready_controller_pods()
     assert candidates, "no Ready minkgw-controller pods found"
-    candidates.sort(key=lambda pair: (not pair[0], pair[1]))
     return fetch_http_text(candidates[0][1], CONTROLLER_METRICS_PORT, "/metrics")
+
+
+def _recycle_controller_pods(*, verbose: bool) -> None:
+    """Restart controller pods so isolated Pod B's established gRPC socket is severed.
+
+    On k3s/kube-router, newly applied egress NetworkPolicies do not tear down
+    already-established conntrack flows; recycling the controller forces fresh
+    TCP SYNs so Pod B is blocked while Pod A reconnects immediately.
+    """
+    old_uids = _running_controller_pod_uids()
+    if verbose:
+        print(
+            f"==> Recycling minkgw-controller pods (old UIDs={sorted(old_uids)}) "
+            f"to sever established gRPC stream...",
+            flush=True,
+        )
+    _run_cmd(
+        [
+            "kubectl",
+            "-n",
+            CONTROLLER_NS,
+            "delete",
+            "pod",
+            "-l",
+            "app.kubernetes.io/component=controller",
+            "--wait=true",
+        ]
+    )
+
+    def check_replacement_ready() -> None:
+        ready = _ready_controller_pods()
+        replacements = [c for c in ready if c[2] not in old_uids]
+        assert replacements, f"waiting for new Ready controller pod (old_uids={sorted(old_uids)}, ready={ready})"
+        fetch_http_text(replacements[0][1], CONTROLLER_METRICS_PORT, "/metrics")
+
+    assert_eventually("replacement minkgw-controller Ready", check_replacement_ready, timeout=120.0, interval=1.0)
 
 
 def _fetch_pod_metrics(pod_ip: str) -> str:
     return fetch_http_text(pod_ip, DATAPLANE_METRICS_PORT, "/metrics")
 
 
-def _patch_policy_configmap(policy_yaml: str) -> None:
-    _kubectl_apply(render_policy_configmap(policy_yaml))
+def _patch_policy_configmap(policy_yaml: str, *, expected_uid: str | None = None) -> None:
+    if expected_uid is not None:
+        current = _kubectl_json(["-n", POLICY_CONFIGMAP_NS, "get", "configmap", POLICY_CONFIGMAP_NAME])
+        current_uid = str(current.get("metadata", {}).get("uid") or "")
+        if current_uid != expected_uid:
+            raise RuntimeError(
+                f"refusing to patch ConfigMap {POLICY_CONFIGMAP_NS}/{POLICY_CONFIGMAP_NAME}: "
+                f"UID {current_uid!r} != owned {expected_uid!r}"
+            )
+    patch = json.dumps({"data": {POLICY_DATA_KEY: policy_yaml}})
+    _run_cmd(
+        [
+            "kubectl",
+            "-n",
+            POLICY_CONFIGMAP_NS,
+            "patch",
+            "configmap",
+            POLICY_CONFIGMAP_NAME,
+            "--type=merge",
+            "-p",
+            patch,
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1167,7 +1546,7 @@ def _patch_policy_configmap(policy_yaml: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _wait_for_initial_ready(verbose: bool) -> tuple[str, list[tuple[str, str]]]:
+def _wait_for_initial_ready(verbose: bool) -> tuple[str, list[tuple[str, str, str]]]:
     def log(msg: str) -> None:
         if verbose:
             print(msg, flush=True)
@@ -1225,7 +1604,7 @@ def _wait_for_initial_ready(verbose: bool) -> tuple[str, list[tuple[str, str]]]:
 
     log("==> Waiting for 2 Ready dataplane pods for ca-gw...")
 
-    def check_two_pods() -> list[tuple[str, str]]:
+    def check_two_pods() -> list[tuple[str, str, str]]:
         pods = _ready_dataplane_pods()
         assert len(pods) == 2, f"expected 2 Ready dataplane pods, got {pods}"
         return pods
@@ -1237,7 +1616,7 @@ def _wait_for_initial_ready(verbose: bool) -> tuple[str, list[tuple[str, str]]]:
 
 def _stage1_audit_mode(
     cluster_ip: str,
-    pods: list[tuple[str, str]],
+    pods: list[tuple[str, str, str]],
     certs: EphemeralCertBundle,
     verbose: bool,
 ) -> None:
@@ -1266,7 +1645,8 @@ def _stage1_audit_mode(
 
     assert_eventually("controller Stage 1 audit gauges", check_controller_stage1, timeout=90.0, interval=1.0)
 
-    for pod_name, pod_ip in pods:
+    expected_p256_fp = pem_cert_sha256(certs.p256_cert_pem)
+    for pod_name, pod_ip, _pod_uid in pods:
         def check_pod_stage1(name: str = pod_name, ip: str = pod_ip) -> None:
             m = _fetch_pod_metrics(ip)
             assert_policy_applied(
@@ -1285,8 +1665,16 @@ def _stage1_audit_mode(
 
         assert_eventually(f"{pod_name} Stage 1 audit metrics", check_pod_stage1, timeout=90.0, interval=1.0)
 
+        def check_pod_p256_leaf(name: str = pod_name, ip: str = pod_ip) -> None:
+            actual_fp = fetch_served_cert_sha256(ip, ca_cert_path=certs.ca_cert_path, curve="X25519")
+            assert actual_fp == expected_p256_fp, (
+                f"{name}: expected served leaf SHA-256 {expected_p256_fp} (P-256), got {actual_fp}"
+            )
+
+        assert_eventually(f"{pod_name} serves initial P-256 leaf cert", check_pod_p256_leaf, timeout=30.0, interval=0.5)
+
     # Probe Pod A directly so violation deltas are deterministic on a single pod.
-    pod_a_name, pod_a_ip = pods[0]
+    pod_a_name, pod_a_ip, _pod_a_uid = pods[0]
     before_metrics = _fetch_pod_metrics(pod_a_ip)
     audited_kx_labels = {
         "direction": "frontend",
@@ -1350,18 +1738,23 @@ def _stage1_audit_mode(
         f"(before={kx_total_after_p256}, after={kx_total_after_x25519})"
     )
 
-    print("[PASS] Stage 1 (audit mode): policy applied, noncompliant certs reported, P-256 audited, X25519 clean", flush=True)
+    print(
+        "[PASS] Stage 1 (audit mode): policy applied, P-256 leaf verified on both pods, "
+        "noncompliant certs reported, P-256 audited, X25519 clean",
+        flush=True,
+    )
 
 
 def _stage2_cert_rotation(
     cluster_ip: str,
-    pods: list[tuple[str, str]],
+    pods: list[tuple[str, str, str]],
     certs: EphemeralCertBundle,
     verbose: bool,
 ) -> None:
     if verbose:
         print("==> Stage 2: Rotating listener Secret from P-256 to P-384 under continuous HTTPS traffic...", flush=True)
 
+    expected_p384_fp = pem_cert_sha256(certs.p384_cert_pem)
     runner = HttpsClusterIpLoadRunner(
         cluster_ip,
         GATEWAY_HTTPS_PORT,
@@ -1385,7 +1778,7 @@ def _stage2_cert_rotation(
 
         assert_eventually("controller noncompliant_certs == 0", check_controller_zero, timeout=90.0, interval=1.0)
 
-        for pod_name, pod_ip in pods:
+        for pod_name, pod_ip, _pod_uid in pods:
             def check_pod_zero(name: str = pod_name, ip: str = pod_ip) -> None:
                 m = _fetch_pod_metrics(ip)
                 nc = sum_metric_values(m, "minkgw_tls_noncompliant_certs")
@@ -1393,12 +1786,21 @@ def _stage2_cert_rotation(
 
             assert_eventually(f"{pod_name} noncompliant_certs == 0", check_pod_zero, timeout=90.0, interval=1.0)
 
+            def check_pod_p384_leaf(name: str = pod_name, ip: str = pod_ip) -> None:
+                actual_fp = fetch_served_cert_sha256(ip, ca_cert_path=certs.ca_cert_path, curve="X25519")
+                assert actual_fp == expected_p384_fp, (
+                    f"{name}: expected served leaf SHA-256 {expected_p384_fp} (P-384), got {actual_fp}"
+                )
+
+            assert_eventually(f"{pod_name} serves rotated P-384 leaf cert", check_pod_p384_leaf, timeout=30.0, interval=0.5)
+
         time.sleep(1.0)
     finally:
         stats = runner.stop()
 
     print(
-        f"[PASS] Stage 2 (zero-downtime cert rotation): requests={stats.total}, succeeded={stats.succeeded}, "
+        f"[PASS] Stage 2 (zero-downtime cert rotation): P-384 leaf verified on both pods, "
+        f"requests={stats.total}, succeeded={stats.succeeded}, "
         f"failed={stats.failed}, duration={stats.duration_secs:.2f}s, rps={stats.rps:.1f}",
         flush=True,
     )
@@ -1408,20 +1810,44 @@ def _stage2_cert_rotation(
     )
 
 
-def _stage3_live_enforce_cutover(
-    pods: list[tuple[str, str]],
+def _assert_isolated_pod_b_lkg_serving(
+    pod_b_name: str,
+    pod_b_ip: str,
+    pod_b_uid: str,
+    gw_svc_name: str,
     certs: EphemeralCertBundle,
+) -> None:
+    _assert_pod_ready_and_in_endpointslice(pod_b_name, pod_b_ip, pod_b_uid, gw_svc_name)
+    m = _fetch_pod_metrics(pod_b_ip)
+    conn_val = get_metric_value(m, "grpc_stream_connected", default=-1.0)
+    assert conn_val == 0.0, f"{pod_b_name}: expected grpc_stream_connected == 0 while isolated, got {conn_val}"
+    assert_policy_applied(
+        m,
+        enforce_digest=DIGEST_DEFAULT,
+        audit_digest=EXPECTED_BLOCK_P256_DIGEST,
+        label=f"{pod_b_name} (isolated LKG)",
+    )
+    send_https_get(pod_b_ip, ca_cert_path=certs.ca_cert_path, curve="prime256v1")
+    send_https_get(pod_b_ip, ca_cert_path=certs.ca_cert_path, curve="X25519")
+
+
+def _stage3_live_enforce_cutover(
+    pods: list[tuple[str, str, str]],
+    certs: EphemeralCertBundle,
+    *,
+    configmap_uid: str,
     verbose: bool,
 ) -> None:
-    (pod_a_name, pod_a_ip), (pod_b_name, pod_b_ip) = pods[0], pods[1]
+    (pod_a_name, pod_a_ip, pod_a_uid), (pod_b_name, pod_b_ip, pod_b_uid) = pods[0], pods[1]
+    gw_svc_name = _gateway_dataplane_service_name()
     if verbose:
         print(
-            f"==> Stage 3: Live audit->enforce cutover (Pod A={pod_a_name}/{pod_a_ip}, "
-            f"isolated Pod B={pod_b_name}/{pod_b_ip})...",
+            f"==> Stage 3: Live audit->enforce cutover (svc={gw_svc_name}, "
+            f"Pod A={pod_a_name}/{pod_a_ip}, isolated Pod B={pod_b_name}/{pod_b_ip})...",
             flush=True,
         )
 
-    # Label Pod B and isolate only its egress to controller gRPC port 50051.
+    # Label Pod B and apply a CNI-portable egress NetworkPolicy allowing only echo-ca.
     _run_cmd(
         [
             "kubectl",
@@ -1437,36 +1863,35 @@ def _stage3_live_enforce_cutover(
     isolated_pod: str | None = pod_b_name
     _kubectl_apply(render_isolate_pod_network_policy())
 
-    if verbose:
-        print(
-            f"    Waiting for isolated {pod_b_name} grpc_stream_connected == 0 "
-            f"(keepalive interval 15s + timeout 60s)...",
-            flush=True,
+    # Give kube-router time to program Pod B's egress rules before cutting the existing socket.
+    time.sleep(3.0)
+    _recycle_controller_pods(verbose=verbose)
+
+    def check_split_connectivity() -> None:
+        ma = _fetch_pod_metrics(pod_a_ip)
+        conn_a = get_metric_value(ma, "grpc_stream_connected", default=0.0)
+        assert conn_a == 1.0, f"{pod_a_name}: expected grpc_stream_connected == 1, got {conn_a}"
+        assert_policy_applied(
+            ma,
+            enforce_digest=DIGEST_DEFAULT,
+            audit_digest=EXPECTED_BLOCK_P256_DIGEST,
+            label=pod_a_name,
+        )
+        mb = _fetch_pod_metrics(pod_b_ip)
+        conn_b = get_metric_value(mb, "grpc_stream_connected", default=-1.0)
+        assert conn_b == 0.0, f"{pod_b_name}: expected grpc_stream_connected == 0, got {conn_b}"
+        assert_policy_applied(
+            mb,
+            enforce_digest=DIGEST_DEFAULT,
+            audit_digest=EXPECTED_BLOCK_P256_DIGEST,
+            label=pod_b_name,
         )
 
-    def check_pod_b_disconnected() -> None:
-        m = _fetch_pod_metrics(pod_b_ip)
-        conn_val = get_metric_value(m, "grpc_stream_connected", default=-1.0)
-        assert conn_val == 0.0, f"{pod_b_name}: expected grpc_stream_connected == 0, got {conn_val}"
-
     assert_eventually(
-        f"{pod_b_name} disconnected from controller",
-        check_pod_b_disconnected,
-        timeout=150.0,
-        interval=2.0,
-    )
-
-    # Baseline violation & failure counters on Pod A before enforce flip.
-    pod_a_before = _fetch_pod_metrics(pod_a_ip)
-    rejected_before = sum_metric_values(
-        pod_a_before,
-        "minkgw_tls_policy_violations_total",
-        {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
-    )
-    failures_before = sum_metric_values(
-        pod_a_before,
-        "minkgw_tls_handshake_failures_total",
-        {"direction": "frontend"},
+        f"Pod A connected and isolated {pod_b_name} disconnected",
+        check_split_connectivity,
+        timeout=90.0,
+        interval=1.0,
     )
 
     # Hold an active pre-flip secp256r1 HTTPS keep-alive connection to Pod A
@@ -1483,7 +1908,7 @@ def _stage3_live_enforce_cutover(
         send_keepalive_get(pre_flip_conn)
 
         # Flip policy from audit to enforce while Pod B is isolated and pre_flip_conn is open.
-        _patch_policy_configmap(ENFORCE_BLOCK_P256_YAML)
+        _patch_policy_configmap(ENFORCE_BLOCK_P256_YAML, expected_uid=configmap_uid)
 
         def check_pod_a_enforced_and_stale() -> None:
             m = _fetch_pod_metrics(pod_a_ip)
@@ -1508,56 +1933,36 @@ def _stage3_live_enforce_cutover(
             interval=1.0,
         )
 
-        # Controller must report pending_pods >= 1 while Pod B is still isolated.
-        def check_controller_pending() -> None:
+        # After Pod A's ACK, controller must report exactly 1 pending endpoint (Pod B).
+        def check_controller_pending_one() -> None:
             m = _fetch_controller_metrics()
             pending = get_metric_value(
                 m,
                 "minkgw_controller_dataplane_policy_pending_pods",
                 {"gateway_namespace": APP_NS, "gateway_name": GATEWAY_NAME},
-                default=0.0,
+                default=-1.0,
             )
-            assert pending >= 1.0, f"expected controller pending_pods >= 1 while Pod B isolated, got {pending}"
+            assert pending == 1.0, f"expected controller pending_pods == 1 while Pod B isolated, got {pending}"
 
         assert_eventually(
-            "controller pending_pods >= 1 while Pod B isolated",
-            check_controller_pending,
+            "controller pending_pods == 1 while Pod B isolated",
+            check_controller_pending_one,
             timeout=60.0,
             interval=1.0,
         )
 
+        # Isolated Pod B must remain Ready in EndpointSlice and keep serving LKG audit traffic.
+        _assert_isolated_pod_b_lkg_serving(pod_b_name, pod_b_ip, pod_b_uid, gw_svc_name, certs)
+
         # Pre-flip P-256 keep-alive connection continues serving HTTP 200.
         send_keepalive_get(pre_flip_conn)
 
-        # New P-256-only handshake to Pod A must fail and increment rejection + failure metrics.
-        assert_p256_rejected(pod_a_ip, ca_cert_path=certs.ca_cert_path, label=pod_a_name)
-
-        def check_pod_a_rejection_metrics() -> None:
-            m = _fetch_pod_metrics(pod_a_ip)
-            rejected_after = sum_metric_values(
-                m,
-                "minkgw_tls_policy_violations_total",
-                {"direction": "frontend", "action": "rejected", "reason": "kx_group"},
-            )
-            failures_after = sum_metric_values(
-                m,
-                "minkgw_tls_handshake_failures_total",
-                {"direction": "frontend"},
-            )
-            assert rejected_after > rejected_before, (
-                f"{pod_a_name}: expected rejected kx_group violations to increment "
-                f"(before={rejected_before}, after={rejected_after})"
-            )
-            assert failures_after > failures_before, (
-                f"{pod_a_name}: expected handshake failures to increment "
-                f"(before={failures_before}, after={failures_after})"
-            )
-
-        assert_eventually(
-            f"{pod_a_name} rejected violation and handshake failure counters",
-            check_pod_a_rejection_metrics,
-            timeout=30.0,
-            interval=0.5,
+        # New P-256-only handshake to Pod A must fail at TLS handshake and increment Pod A counters.
+        assert_p256_rejected(
+            pod_a_ip,
+            ca_cert_path=certs.ca_cert_path,
+            label=pod_a_name,
+            fetch_metrics=lambda: _fetch_pod_metrics(pod_a_ip),
         )
 
         # Compliant X25519 still succeeds on Pod A.
@@ -1577,6 +1982,18 @@ def _stage3_live_enforce_cutover(
         assert stale == 0.0, f"{pod_a_name}: expected stale_policy == 0 after closing keep-alive, got {stale}"
 
     assert_eventually(f"{pod_a_name} stale_policy returns to 0", check_stale_zero, timeout=30.0, interval=0.5)
+
+    # Re-verify isolated Pod B LKG serving and pending_pods == 1 right before unisolating.
+    _assert_isolated_pod_b_lkg_serving(pod_b_name, pod_b_ip, pod_b_uid, gw_svc_name, certs)
+    pending_before_restore = get_metric_value(
+        _fetch_controller_metrics(),
+        "minkgw_controller_dataplane_policy_pending_pods",
+        {"gateway_namespace": APP_NS, "gateway_name": GATEWAY_NAME},
+        default=-1.0,
+    )
+    assert pending_before_restore == 1.0, (
+        f"expected controller pending_pods == 1 before restoring {pod_b_name}, got {pending_before_restore}"
+    )
 
     # Remove NetworkPolicy and wait for Pod B to reconnect, converge, and enforce.
     _remove_network_policy_and_label(isolated_pod, verbose=verbose)
@@ -1606,33 +2023,44 @@ def _stage3_live_enforce_cutover(
             m,
             "minkgw_controller_dataplane_policy_pending_pods",
             {"gateway_namespace": APP_NS, "gateway_name": GATEWAY_NAME},
-            default=0.0,
+            default=-1.0,
         )
         assert pending == 0.0, f"expected controller pending_pods == 0 after Pod B recovery, got {pending}"
 
     assert_eventually("controller pending_pods returns to 0", check_controller_pending_zero, timeout=90.0, interval=1.0)
 
-    # Both pods must now reject P-256 and serve X25519.
-    for pod_name, pod_ip in pods:
-        assert_p256_rejected(pod_ip, ca_cert_path=certs.ca_cert_path, label=pod_name)
+    # Confirm both pods kept their original UIDs and remain Ready in EndpointSlices.
+    _assert_pod_ready_and_in_endpointslice(pod_a_name, pod_a_ip, pod_a_uid, gw_svc_name)
+    _assert_pod_ready_and_in_endpointslice(pod_b_name, pod_b_ip, pod_b_uid, gw_svc_name)
+
+    # Both pods must now reject P-256 at the TLS handshake with correlated counters and serve X25519.
+    for pod_name, pod_ip, _pod_uid in pods:
+        assert_p256_rejected(
+            pod_ip,
+            ca_cert_path=certs.ca_cert_path,
+            label=pod_name,
+            fetch_metrics=lambda ip=pod_ip: _fetch_pod_metrics(ip),
+        )
         send_https_get(pod_ip, ca_cert_path=certs.ca_cert_path, curve="X25519")
 
     print(
         "[PASS] Stage 3 (live audit->enforce cutover): stale-policy tracking verified, "
-        "pending_pods tracked during Pod B isolation and cleared on recovery, both pods enforcing",
+        "isolated Pod B kept serving LKG while pending_pods == 1, cleared to 0 on recovery, both pods enforcing",
         flush=True,
     )
 
 
 def _stage4_invalid_lkg_retention(
-    pods: list[tuple[str, str]],
+    pods: list[tuple[str, str, str]],
     certs: EphemeralCertBundle,
+    *,
+    configmap_uid: str,
     verbose: bool,
 ) -> None:
     if verbose:
         print("==> Stage 4: Patching invalid YAML to verify LKG retention and recovery...", flush=True)
 
-    _patch_policy_configmap(INVALID_POLICY_YAML)
+    _patch_policy_configmap(INVALID_POLICY_YAML, expected_uid=configmap_uid)
 
     def check_invalid_state() -> None:
         assert_gateway_class_invalid(_kubectl_json(["get", "gatewayclass", GATEWAY_CLASS]))
@@ -1653,12 +2081,17 @@ def _stage4_invalid_lkg_retention(
     assert condition_status(gw_conds, "Programmed")[0] == "True", (
         f"expected Gateway {GATEWAY_NAME} to remain Programmed=True during invalid policy, got {gw_conds}"
     )
-    for pod_name, pod_ip in pods:
-        assert_p256_rejected(pod_ip, ca_cert_path=certs.ca_cert_path, label=f"{pod_name} (LKG)")
+    for pod_name, pod_ip, _pod_uid in pods:
+        assert_p256_rejected(
+            pod_ip,
+            ca_cert_path=certs.ca_cert_path,
+            label=f"{pod_name} (LKG)",
+            fetch_metrics=lambda ip=pod_ip: _fetch_pod_metrics(ip),
+        )
         send_https_get(pod_ip, ca_cert_path=certs.ca_cert_path, curve="X25519")
 
     # Restore valid enforce policy and verify recovery.
-    _patch_policy_configmap(ENFORCE_BLOCK_P256_YAML)
+    _patch_policy_configmap(ENFORCE_BLOCK_P256_YAML, expected_uid=configmap_uid)
 
     def check_recovered_state() -> None:
         assert_gateway_class_valid(_kubectl_json(["get", "gatewayclass", GATEWAY_CLASS]))
@@ -1697,7 +2130,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    created_namespaces: list[str] = []
+    owned = OwnedFixtures()
     isolated_pod: str | None = None
 
     with tempfile.TemporaryDirectory(prefix="minkgw-ca-e2e-") as workdir:
@@ -1707,11 +2140,14 @@ def main(argv: list[str] | None = None) -> int:
             key_pem=certs.p256_key_pem,
             policy_yaml=AUDIT_BLOCK_P256_YAML,
             echo_image=args.echo_image,
+            include_shared_fixtures=False,
         )
-        created_namespaces = create_exclusive_namespaces(verbose=args.verbose)
+        owned = create_exclusive_fixtures(AUDIT_BLOCK_P256_YAML, verbose=args.verbose)
         try:
+            assert owned.configmap is not None
+            configmap_uid = owned.configmap[2]
             if args.verbose:
-                print("==> Applying crypto-agility e2e manifests...", flush=True)
+                print("==> Applying crypto-agility e2e app manifests...", flush=True)
             _kubectl_apply(manifest)
 
             cluster_ip, pods = _wait_for_initial_ready(args.verbose)
@@ -1719,13 +2155,24 @@ def main(argv: list[str] | None = None) -> int:
             _stage2_cert_rotation(cluster_ip, pods, certs, args.verbose)
             # Track Pod B label so finally always strips it if Stage 3 fails midway.
             isolated_pod = pods[1][0]
-            _stage3_live_enforce_cutover(pods, certs, args.verbose)
+            _stage3_live_enforce_cutover(
+                pods,
+                certs,
+                configmap_uid=configmap_uid,
+                verbose=args.verbose,
+            )
             isolated_pod = None
-            _stage4_invalid_lkg_retention(pods, certs, args.verbose)
+            _stage4_invalid_lkg_retention(
+                pods,
+                certs,
+                configmap_uid=configmap_uid,
+                verbose=args.verbose,
+            )
         finally:
-            _remove_network_policy_and_label(isolated_pod, verbose=args.verbose)
+            if isolated_pod is not None:
+                _remove_network_policy_and_label(isolated_pod, verbose=args.verbose)
             if args.cleanup:
-                _cleanup_resources(created_namespaces, verbose=args.verbose)
+                _cleanup_resources(owned, verbose=args.verbose)
 
     print("All MIP-0002 Phase 4 k3s crypto agility e2e checks passed!", flush=True)
     return 0

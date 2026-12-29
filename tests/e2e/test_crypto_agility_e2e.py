@@ -148,17 +148,22 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
             {ca_e2e.ISOLATE_LABEL_KEY: ca_e2e.ISOLATE_LABEL_VALUE},
         )
         self.assertEqual(np["spec"]["policyTypes"], ["Egress"])
-        ports = np["spec"]["egress"][0]["ports"]
         self.assertEqual(
-            ports,
+            np["spec"]["egress"],
             [
-                {"protocol": "TCP", "port": 1, "endPort": 50050},
-                {"protocol": "TCP", "port": 50052, "endPort": 65535},
-                {"protocol": "UDP", "port": 1, "endPort": 65535},
+                {
+                    "to": [{"podSelector": {"matchLabels": {"app": ca_e2e.BACKEND_NAME}}}],
+                    "ports": [
+                        {"protocol": "TCP", "port": 3000},
+                        {"protocol": "TCP", "port": 8080},
+                    ],
+                }
             ],
         )
         with self.assertRaises(ValueError):
-            ca_e2e.render_isolate_pod_network_policy(grpc_port=1)
+            ca_e2e.render_isolate_pod_network_policy(backend_port=0)
+        with self.assertRaises(ValueError):
+            ca_e2e.render_isolate_pod_network_policy(backend_target_port=70000)
 
     def test_prometheus_parsing_and_label_matching(self) -> None:
         sample_text = (
@@ -333,6 +338,352 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
                 ca_e2e.create_exclusive_namespaces()
 
         self.assertEqual(calls, [["kubectl", "create", "namespace", ca_e2e.APP_NS]])
+
+    def test_render_manifests_excludes_shared_fixtures_when_requested(self) -> None:
+        manifest = ca_e2e.render_manifests(
+            cert_pem="CERT",
+            key_pem="KEY",
+            include_shared_fixtures=False,
+        )
+        kinds = {item["kind"] for item in manifest["items"]}
+        self.assertEqual(kinds, {"Secret", "Deployment", "Service", "Gateway", "HTTPRoute"})
+
+    def test_exclusive_fixtures_collisions_and_uid_checked_cleanup(self) -> None:
+        import json as _json
+
+        def make_proc(cmd: list[str], stdout: str = "", rc: int = 0) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+
+        # 1. Existing ConfigMap collision rolls back ONLY newly created namespace (with UID check).
+        deleted_cmds: list[list[str]] = []
+
+        def cm_collision_run(cmd: list[str], *, input_text=None, check=True):
+            if cmd[:3] == ["kubectl", "create", "namespace"]:
+                return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-1"}}))
+            if cmd[:3] == ["kubectl", "create", "-f"]:
+                obj = _json.loads(input_text)
+                if obj["kind"] == "ConfigMap":
+                    raise RuntimeError('configmaps "ca-e2e-tls-policy" already exists')
+                raise AssertionError(f"unexpected create: {obj['kind']}")
+            if cmd[:2] == ["kubectl", "get"] and cmd[2] == "namespace":
+                return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-1"}}))
+            if cmd[:2] == ["kubectl", "delete"]:
+                deleted_cmds.append(cmd)
+                return make_proc(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=cm_collision_run):
+            with self.assertRaises(RuntimeError):
+                ca_e2e.create_exclusive_fixtures()
+        self.assertEqual(
+            deleted_cmds,
+            [["kubectl", "delete", "namespace", ca_e2e.APP_NS, "--ignore-not-found", "--wait=true"]],
+        )
+
+        # 2. Existing GatewayClass collision rolls back ONLY ConfigMap and namespace (with UID checks).
+        deleted_cmds.clear()
+
+        def gc_collision_run(cmd: list[str], *, input_text=None, check=True):
+            if cmd[:3] == ["kubectl", "create", "namespace"]:
+                return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-2"}}))
+            if cmd[:3] == ["kubectl", "create", "-f"]:
+                obj = _json.loads(input_text)
+                if obj["kind"] == "ConfigMap":
+                    return make_proc(cmd, _json.dumps({"metadata": {"uid": "cm-uid-2"}}))
+                if obj["kind"] == "GatewayClass":
+                    raise RuntimeError('gatewayclasses "minkgw-ca-e2e" already exists')
+            if cmd[0] == "kubectl" and "get" in cmd:
+                if "configmap" in cmd:
+                    return make_proc(cmd, _json.dumps({"metadata": {"uid": "cm-uid-2"}}))
+                if "namespace" in cmd:
+                    return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-2"}}))
+            if "delete" in cmd:
+                deleted_cmds.append(cmd)
+                return make_proc(cmd)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=gc_collision_run):
+            with self.assertRaises(RuntimeError):
+                ca_e2e.create_exclusive_fixtures()
+        self.assertEqual(
+            deleted_cmds,
+            [
+                [
+                    "kubectl",
+                    "-n",
+                    ca_e2e.POLICY_CONFIGMAP_NS,
+                    "delete",
+                    "configmap",
+                    ca_e2e.POLICY_CONFIGMAP_NAME,
+                    "--ignore-not-found",
+                ],
+                ["kubectl", "delete", "namespace", ca_e2e.APP_NS, "--ignore-not-found", "--wait=true"],
+            ],
+        )
+
+        # 3. _delete_if_uid_matches refuses to delete when UID does not match.
+        uid_mismatch_calls: list[list[str]] = []
+
+        def mismatch_run(cmd: list[str], *, input_text=None, check=True):
+            uid_mismatch_calls.append(cmd)
+            return make_proc(cmd, _json.dumps({"metadata": {"uid": "someone-elses-uid"}}))
+
+        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=mismatch_run):
+            removed = ca_e2e._delete_if_uid_matches(
+                "configmap",
+                ca_e2e.POLICY_CONFIGMAP_NAME,
+                "our-uid",
+                namespace=ca_e2e.POLICY_CONFIGMAP_NS,
+            )
+        self.assertFalse(removed)
+        self.assertEqual(len(uid_mismatch_calls), 1)
+
+    def test_assert_p256_rejected_strict_handshake_and_metrics(self) -> None:
+        import socket as _socket
+        import threading as _threading
+
+        # 1. Closed TCP port must fail (not be treated as policy rejection).
+        probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+
+        with tempfile.TemporaryDirectory() as workdir:
+            bundle = ca_e2e.generate_ephemeral_certs(workdir, hostname="ca.example.com")
+            with self.assertRaises(AssertionError) as ctx_closed:
+                ca_e2e.assert_p256_rejected(
+                    "127.0.0.1",
+                    port=closed_port,
+                    ca_cert_path=bundle.ca_cert_path,
+                    label="closed-port",
+                )
+            self.assertIn("TCP connect failed", str(ctx_closed.exception))
+
+            # 2. Server that accepts P-256 TLS handshake then drops HTTP must fail.
+            p256_crt = os.path.join(workdir, "p256.crt")
+            p256_key = os.path.join(workdir, "p256.key")
+            with open(p256_crt, "w", encoding="utf-8") as fh:
+                fh.write(bundle.p256_cert_pem)
+            with open(p256_key, "w", encoding="utf-8") as fh:
+                fh.write(bundle.p256_key_pem)
+
+            srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            srv_ctx.load_cert_chain(p256_crt, p256_key)
+
+            srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv_port = srv.getsockname()[1]
+
+            def accept_and_close() -> None:
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        with srv_ctx.wrap_socket(conn, server_side=True):
+                            pass
+                except OSError:
+                    pass
+
+            t = _threading.Thread(target=accept_and_close, daemon=True)
+            t.start()
+            try:
+                with self.assertRaises(AssertionError) as ctx_ok_tls:
+                    ca_e2e.assert_p256_rejected(
+                        "127.0.0.1",
+                        port=srv_port,
+                        ca_cert_path=bundle.ca_cert_path,
+                        label="tls-ok-broken-http",
+                    )
+                self.assertIn("TLS handshake succeeded", str(ctx_ok_tls.exception))
+            finally:
+                srv.close()
+                t.join(timeout=2.0)
+
+            # 3. Untrusted cert verification error must fail (not count as policy rejection).
+            other_bundle = ca_e2e.generate_ephemeral_certs(
+                os.path.join(workdir, "other") if not os.makedirs(os.path.join(workdir, "other"), exist_ok=True) else os.path.join(workdir, "other"),
+                hostname="ca.example.com",
+            )
+            srv2 = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+            srv2.bind(("127.0.0.1", 0))
+            srv2.listen(4)
+            srv2_port = srv2.getsockname()[1]
+
+            def accept_untrusted() -> None:
+                try:
+                    conn, _ = srv2.accept()
+                    with conn:
+                        with srv_ctx.wrap_socket(conn, server_side=True):
+                            pass
+                except (OSError, ssl.SSLError):
+                    pass
+
+            t2 = _threading.Thread(target=accept_untrusted, daemon=True)
+            t2.start()
+            try:
+                with self.assertRaises(AssertionError) as ctx_verify:
+                    ca_e2e.assert_p256_rejected(
+                        "127.0.0.1",
+                        port=srv2_port,
+                        ca_cert_path=other_bundle.ca_cert_path,
+                        label="untrusted-ca",
+                    )
+                self.assertIn("certificate verification", str(ctx_verify.exception))
+            finally:
+                srv2.close()
+                t2.join(timeout=2.0)
+
+            # 4. Policy handshake alert passes with metric delta and fails without metric delta.
+            m_seq_pass = iter(
+                [
+                    'minkgw_tls_policy_violations_total{direction="frontend",action="rejected",reason="kx_group",algorithm="secp256r1"} 1\n'
+                    'minkgw_tls_handshake_failures_total{direction="frontend",reason="kx_group"} 1\n',
+                    'minkgw_tls_policy_violations_total{direction="frontend",action="rejected",reason="kx_group",algorithm="secp256r1"} 2\n'
+                    'minkgw_tls_handshake_failures_total{direction="frontend",reason="kx_group"} 2\n',
+                ]
+            )
+            fake_alert = ssl.SSLError(1, "[SSL: SSLV3_ALERT_HANDSHAKE_FAILURE] ssl/tls alert handshake failure")
+            fake_alert.reason = "SSLV3_ALERT_HANDSHAKE_FAILURE"
+            fake_sock = mock.MagicMock()
+            fake_sock.__enter__.return_value = fake_sock
+            fake_ctx = mock.MagicMock()
+            fake_ctx.wrap_socket.side_effect = fake_alert
+            with (
+                mock.patch.object(ca_e2e.socket, "create_connection", return_value=fake_sock),
+                mock.patch.object(ca_e2e, "build_tls_client_context", return_value=fake_ctx),
+            ):
+                ca_e2e.assert_p256_rejected(
+                    "127.0.0.1",
+                    ca_cert_path=bundle.ca_cert_path,
+                    label="policy-alert",
+                    fetch_metrics=lambda: next(m_seq_pass),
+                )
+
+            stale_metrics = (
+                'minkgw_tls_policy_violations_total{direction="frontend",action="rejected",reason="kx_group",algorithm="secp256r1"} 1\n'
+                'minkgw_tls_handshake_failures_total{direction="frontend",reason="kx_group"} 1\n'
+            )
+            with (
+                mock.patch.object(ca_e2e.socket, "create_connection", return_value=fake_sock),
+                mock.patch.object(ca_e2e, "build_tls_client_context", return_value=fake_ctx),
+                mock.patch.object(ca_e2e, "assert_eventually", side_effect=lambda _d, fn, **_kw: fn()),
+            ):
+                with self.assertRaises(AssertionError):
+                    ca_e2e.assert_p256_rejected(
+                        "127.0.0.1",
+                        ca_cert_path=bundle.ca_cert_path,
+                        label="stale-metrics",
+                        fetch_metrics=lambda: stale_metrics,
+                    )
+
+    def test_fetch_served_cert_sha256_distinguishes_p256_and_p384(self) -> None:
+        import socket as _socket
+        import threading as _threading
+
+        with tempfile.TemporaryDirectory() as workdir:
+            bundle = ca_e2e.generate_ephemeral_certs(workdir, hostname="ca.example.com")
+            p256_fp = ca_e2e.pem_cert_sha256(bundle.p256_cert_pem)
+            p384_fp = ca_e2e.pem_cert_sha256(bundle.p384_cert_pem)
+            self.assertNotEqual(p256_fp, p384_fp)
+
+            for cert_pem, key_pem, expected_fp in (
+                (bundle.p256_cert_pem, bundle.p256_key_pem, p256_fp),
+                (bundle.p384_cert_pem, bundle.p384_key_pem, p384_fp),
+            ):
+                crt = os.path.join(workdir, f"{expected_fp[:8]}.crt")
+                key = os.path.join(workdir, f"{expected_fp[:8]}.key")
+                with open(crt, "w", encoding="utf-8") as fh:
+                    fh.write(cert_pem)
+                with open(key, "w", encoding="utf-8") as fh:
+                    fh.write(key_pem)
+                srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                srv_ctx.load_cert_chain(crt, key)
+                srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(2)
+                port = srv.getsockname()[1]
+
+                def serve_once(s=srv, c=srv_ctx) -> None:
+                    try:
+                        conn, _ = s.accept()
+                        with conn:
+                            with c.wrap_socket(conn, server_side=True) as tls:
+                                tls.recv(1)
+                    except (OSError, ssl.SSLError):
+                        pass
+
+                t = _threading.Thread(target=serve_once, daemon=True)
+                t.start()
+                try:
+                    actual_fp = ca_e2e.fetch_served_cert_sha256(
+                        "127.0.0.1",
+                        port=port,
+                        ca_cert_path=bundle.ca_cert_path,
+                        curve="X25519",
+                    )
+                    self.assertEqual(actual_fp, expected_fp)
+                finally:
+                    srv.close()
+                    t.join(timeout=2.0)
+
+    def test_assert_pod_ready_in_endpointslice(self) -> None:
+        pod_ok = {
+            "metadata": {"name": "pod-b", "uid": "uid-b"},
+            "status": {
+                "phase": "Running",
+                "podIP": "10.42.0.8",
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        }
+        slices_ok = {
+            "items": [
+                {
+                    "endpoints": [
+                        {
+                            "addresses": ["10.42.0.8"],
+                            "conditions": {"ready": True},
+                            "targetRef": {"name": "pod-b", "uid": "uid-b"},
+                        }
+                    ]
+                }
+            ]
+        }
+        ca_e2e.assert_pod_ready_in_endpointslice(
+            pod_ok, slices_ok, pod_name="pod-b", pod_ip="10.42.0.8", expected_uid="uid-b"
+        )
+
+        # Not ready in EndpointSlice -> fails.
+        slices_not_ready = {
+            "items": [
+                {
+                    "endpoints": [
+                        {
+                            "addresses": ["10.42.0.8"],
+                            "conditions": {"ready": False},
+                            "targetRef": {"name": "pod-b", "uid": "uid-b"},
+                        }
+                    ]
+                }
+            ]
+        }
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_pod_ready_in_endpointslice(
+                pod_ok, slices_not_ready, pod_name="pod-b", pod_ip="10.42.0.8", expected_uid="uid-b"
+            )
+
+        # Missing IP in EndpointSlice -> fails.
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_pod_ready_in_endpointslice(
+                pod_ok, {"items": []}, pod_name="pod-b", pod_ip="10.42.0.8", expected_uid="uid-b"
+            )
+
+        # UID mismatch on pod -> fails.
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_pod_ready_in_endpointslice(
+                pod_ok, slices_ok, pod_name="pod-b", pod_ip="10.42.0.8", expected_uid="other-uid"
+            )
 
 
 if __name__ == "__main__":
