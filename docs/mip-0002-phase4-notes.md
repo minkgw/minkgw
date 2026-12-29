@@ -17,7 +17,7 @@ This document records the complete [MIP-0002](./mip-0002-ca.md) PR stack, perfor
 | `3a` (compliance metrics & audit core) | [#144](https://github.com/minkgw/minkgw/pull/144) | `77a2445` | `ProxyMetrics`-scoped compliance metrics, rate-limited `minkgw_dataplane::tls_compliance` logger, `StalePolicyTracker`, and upfront audit callbacks |
 | `3b` (wire audit & telemetry) | [#145](https://github.com/minkgw/minkgw/pull/145) | `e80be57` | Concurrent `enforce ∩ audit` evaluation, `ClientHelloCapture`, dual-digest `ReportApplied` ACKs, `TrackedTlsStream`/`UpstreamTlsIo` stale-policy tracking, and `tls_compliance_tests.rs` |
 | `4a-e2e` (live k3s e2e) | [#148](https://github.com/minkgw/minkgw/pull/148) | `0f16aeb` | Live k3s suite `tests/e2e/crypto_agility_e2e.py` (Stages 1–4), offline unit tests `tests/e2e/test_crypto_agility_e2e.py`, `conformance.yml` `crypto agility e2e` job, `ci-checks.yml` wiring, and `Makefile` target |
-| `4b` (docs & `Implemented` status) | *(this PR)* | *(this PR)* | Docs updates (`SECURITY.md`, `docs/architecture.md`, `docs/deployment.md`), `docs/mip-0002-ca.md` marked `Implemented (Phases 1–4)`, and these Phase 4 notes |
+| `4b` (docs & `Implemented` status) | [#150](https://github.com/minkgw/minkgw/pull/150) | *(this PR)* | Docs updates (`SECURITY.md`, `docs/architecture.md`, `docs/deployment.md`, `CHANGELOG.md` `[Unreleased]`), `docs/mip-0002-ca.md` marked `Implemented (Phases 1–4)`, and these Phase 4 notes |
 
 ## Performance Gate Summary
 

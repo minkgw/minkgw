@@ -229,6 +229,17 @@ So a client that sends these headers itself is believed. If clients can reach th
 
 Cluster administrators can enforce or dry-run cryptographic TLS policies per `GatewayClass` via `GatewayClass.spec.parametersRef` pointing to a core `ConfigMap` containing `tlsPolicy.yaml` (see [MIP-0002](./mip-0002-ca.md)). Either attach an existing `ConfigMap` with `controller.parametersRef.*` or let the chart render a starter `ConfigMap` with `tlsPolicy.enabled: true` and `tlsPolicy.yaml`.
 
+For example, these Helm values create a starter `ConfigMap` that runs a dry-run audit flagging `P-256` usage (see the [full `tlsPolicy.yaml` schema](./mip-0002-ca.md#22-gatewayclassspecparametersref-and-configmap-schema) for `enforce:`, `minTlsVersion`, `kxGroups`, `cipherSuites`, `signatureAlgorithms`, `minRsaBits`, and scope options):
+
+```yaml
+tlsPolicy:
+  enabled: true
+  yaml: |
+    audit:
+      blockedKeyAlgorithms:
+        - P-256
+```
+
 > **Live propagation per Gateway API `v1.7.1`:** Changes to a `GatewayClass`'s referenced `ConfigMap` propagate **live** to existing Gateways with **zero controller or dataplane pod restarts**. New handshakes (including session resumptions) immediately use the updated policy; already-established HTTP/2, gRPC, WebSocket, and L4 TLS connections finish serving cleanly while tracked in `minkgw_tls_connections_stale_policy`.
 
 > **Auto-generated `grpcTls` Secret uses RSA-2048:** `templates/grpc-tls-secret.yaml` generates an RSA-2048 certificate by default (`genSignedCert`). The control-plane `grpcTls` config stream is kept strictly separate from `GatewayClass` policy so corrective updates can always be pushed, and deployments enforcing `blockedKeyAlgorithms: ["RSA"]` or `minRsaBits: 3072` should supply their own Secret via `grpcTls.secretName` (e.g., `P-384` or `RSA-3072`).
@@ -252,7 +263,13 @@ Protocol versions are chosen per rule set rather than per certificate. A mixed `
 ### Zero-Downtime Cutover Runbook
 
 1. **Stage candidate rules under `audit:`** (keeping any active `enforce:` rules intact) in `ConfigMap` key `tlsPolicy.yaml` referenced by `GatewayClass.spec.parametersRef`. Monitor `minkgw_controller_noncompliant_certs` (`:8082/metrics`), `minkgw_tls_noncompliant_certs` (`:9090/metrics`), Gateway/`ListenerSet`/`BackendTLSPolicy` `Warning` events, `rate(minkgw_tls_policy_violations_total{action="audited"}[5m])`, and `minkgw_dataplane::tls_compliance` logs.
-2. **Confirm the candidate `audit:` policy is actually installed on every serving replica before reading audit metrics:** A malformed `ConfigMap` retains LKG and a disconnected replica keeps serving its prior policy — both produce zero new audit events. Verify:
+2. **Confirm the candidate `audit:` policy is actually installed on every serving replica before reading audit metrics:** A malformed `ConfigMap` retains LKG and a disconnected replica keeps serving its prior policy — both produce zero new audit events. Read the expected `enforce_digest` and `audit_digest` from the `GatewayClass` `minkgw.dev/ParametersValid` condition message (`ConfigMap <ns>/<name> (rv=<rv>) active; enforce_digest=<digest>, audit_digest=<digest>`):
+
+   ```bash
+   kubectl get gatewayclass <class> -o jsonpath='{.status.conditions[?(@.type=="minkgw.dev/ParametersValid")].message}'
+   ```
+
+   When a block is omitted, its fixed digest value is `default` (no `enforce:` block) or `none` (no `audit:` block). Verify:
    - The `GatewayClass` reports `Accepted=True` and `minkgw.dev/ParametersValid=True` with healthy/fresh scrapes on the controller (`:8082/metrics`) and every active dataplane pod (`:9090/metrics`).
    - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` (treating missing pods or scrapes as pending, never compliant).
    - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1`.
@@ -260,7 +277,7 @@ Protocol versions are chosen per rule set rather than per certificate. A mixed `
 4. **Verify a clean audit window before promoting:** Ensure representative frontend and backend handshakes actually exercised the candidate `audit:` policy across the window, with continuous healthy scrapes on every active pod (accounting for pod restarts or scrape gaps, which make the window incomplete; `minkgw_dataplane::tls_compliance` logs can corroborate):
    - No positive increase **and** no newly appearing nonzero `minkgw_tls_policy_violations_total{action="audited"}` series across the observation window. This counter resolves labeled handles lazily on the first violation, so a clean deployment emits no `action="audited"` series at all, and a single violation between scrapes can appear at `1` and stay flat — making `rate()` alone empty at first and then `0`. Check for active `minkgw_tls_handshakes_total` traffic and compare raw counter series (handling absent clean series explicitly rather than coalescing missing rates to zero).
    - No positive `minkgw_controller_noncompliant_certs` (`:8082/metrics`) or `minkgw_tls_noncompliant_certs` (`:9090/metrics`) series. Both gauges emit only positive counts (no zero-valued series when clean), so check with `(sum(minkgw_controller_noncompliant_certs) or vector(0)) == 0` and `(sum(minkgw_tls_noncompliant_certs) or vector(0)) == 0` **only after** confirming the controller and every active dataplane target are `up` and scraped successfully.
-5. **Promote to `enforce:` and verify every active endpoint:** Because the audited candidate is the effective `enforce ∩ audit` rule set per direction, author `enforce:` as the **complete intended replacement policy** preserving all existing restrictions and scopes (unless deliberately relaxing them) — replacing `enforce:` with an incremental `audit:` block alone can accidentally re-enable previously blocked algorithms (for example, promoting `audit: {minRsaBits: 3072}` on top of `enforce: {blockedKeyAlgorithms: ["P-256"]}` must set **both** in `enforce:`). Do **not** rely on `Gateway` `Programmed=True` alone to confirm convergence (a disconnected or skewed replica could still run the prior policy). Verify **both**:
+5. **Promote to `enforce:` and verify every active endpoint:** Because the audited candidate is the effective `enforce ∩ audit` rule set per direction, author `enforce:` as the **complete intended replacement policy** preserving all existing restrictions and scopes (unless deliberately relaxing them) — replacing `enforce:` with an incremental `audit:` block alone can accidentally re-enable previously blocked algorithms (for example, promoting `audit: {minRsaBits: 3072}` on top of `enforce: {blockedKeyAlgorithms: ["P-256"]}` must set **both** in `enforce:`). Do **not** rely on `Gateway` `Programmed=True` alone to confirm convergence (a disconnected or skewed replica could still run the prior policy). Read the updated expected digests from `minkgw.dev/ParametersValid` as in step 2 (`audit_digest` is `none` if the `audit:` block was removed) and verify **both**:
    - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics`, **and**
    - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1` (treating missing pods as pending).
 
