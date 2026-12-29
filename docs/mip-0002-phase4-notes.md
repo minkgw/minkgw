@@ -23,9 +23,9 @@ This document records the complete [MIP-0002](./mip-0002-ca.md) PR stack, perfor
 
 ### Final PR #145 CI Performance Gate (Run `52407469306`, Job `162111051942`)
 
-Comparison of final Phase 3b head `50733c8` against `77a2445` (`scripts/ci/perf-gate.py --base HEAD^1`, budget `≤ +5%`):
+Measured on the PR #145 merge ref `1369d86` (`Merge 50733c8866fe46d5c0a8d630353b541d43b31a42 into 1ebf5ea4d47d258554ceccb821258b46617b092f`) against its first parent `1ebf5ea` (`scripts/ci/perf-gate.py --base HEAD^1`, budget `≤ +5%`):
 
-| Scenario | Base (`77a2445`) | Head (`50733c8`) | Difference | Verdict |
+| Scenario | Base (`1ebf5ea`) | Tested Merge Ref (`1369d86`) | Difference | Verdict |
 |---|---:|---:|---:|---|
 | `plan_request_exact` | `1,611,011` | `1,666,011` | `+3.41%` | ok |
 | `plan_request_prefix_scan` | `4,638,011` | `4,811,011` | `+3.73%` | ok |
@@ -58,7 +58,7 @@ Recorded in [`mip-0002-phase3-notes.md`](./mip-0002-phase3-notes.md) (3-run medi
 - **Phase 4a-e2e (`#148`, `0f16aeb`):**
   - Offline unit tests (`tests/e2e/test_crypto_agility_e2e.py`): 16 passed.
   - Conformance CI run `52419756394` on `5875604`: 9/9 jobs `SUCCESS`, including live k3s `crypto agility e2e` (job `162155648227`): Stages 1–4 PASS (`302/302` requests served with zero failures during `P-256`→`P-384` rotation, live `audit`→`enforce` cutover with isolated Pod B and held `secp256r1` keep-alive, malformed ConfigMap LKG retention & recovery, and UID-preconditioned `--cleanup-on-success` cleanup).
-  - `main` CI run `52434505853` on `0f16aeb` tracked after merging `#148`.
+  - `main` CI run `52434505853` on `0f16aeb`: completed `SUCCESS` (all 8 active jobs `SUCCESS`; `verify README badges` skipped).
 - **Phase 4b (docs):** Verified with `test_docs_and_release_drift.py`, `test_helm_chart.py`, and `test_conformance_scripts.py` (with `-W error`).
 
 ## Deferred Optional Follow-Ups

@@ -225,8 +225,15 @@ Cluster administrators can enforce or dry-run cryptographic TLS policies per `Ga
 
 ### Upgrade and Rollback Order (`0.8.x` ↔ `enforce:`)
 
-- **Upgrading from `0.8.x`:** Upgrade both the controller and dataplane images first, then enable `enforce:` in `tlsPolicy.yaml`.
-- **Rolling back to `0.8.x`:** Remove `enforce:` (for example, clear `tlsPolicy.yaml` so the stored `minkgw-tls-policy-lkg` record is deleted) **before** rolling back controller and dataplane images to `0.8.x`. Otherwise a rolled-back `0.8.x` controller rejects the `enforce:` ConfigMap (`Accepted=False`), falls back to the persisted LKG record still carrying `enforce:`, and `0.8.x` dataplane pods refuse that config and never become ready (leaving the rollout stuck because `maxUnavailable: 0` keeps the newer pods serving).
+Treat both upgrades and rollbacks as **two-step, observed transitions** rather than back-to-back edits:
+
+- **Upgrading from `0.8.x`:** Upgrade both the controller and dataplane images first, wait for both rollouts to complete across all active pods, and **only then** enable `enforce:` in `tlsPolicy.yaml`.
+- **Rolling back to `0.8.x`:** Remove `enforce:` (either clear `tlsPolicy.yaml` or change it to an `audit:`-only policy) **and verify reconciliation completed before changing any images**:
+  1. Confirm the `GatewayClass` reports valid status (`Accepted=True`, `minkgw.dev/ParametersValid=True`).
+  2. Confirm the controller-namespace `Secret` `minkgw-tls-policy-lkg` no longer carries `enforce:` for that class — either the raw `<class>` key is absent (for an empty policy) or its stored record reflects the `audit:`-only policy. The controller persists or deletes LKG before updating serving state, and a failed LKG write requeues while retaining the old policy.
+  3. Confirm `minkgw_controller_dataplane_policy_pending_pods == 0` and every active dataplane pod's `:9090/metrics` exposes the cleared `enforce_digest="default"` (and expected `audit_digest`) on `minkgw_tls_policy_applied_info`.
+
+  Starting the image rollback before those checks pass risks starting a legacy `0.8.x` controller against an LKG record that still contains `enforce:`: it rejects the `ConfigMap` (`Accepted=False`), falls back to the stored `enforce:` record, and `0.8.x` dataplane pods refuse that config and never become ready (leaving the rollout stuck because `maxUnavailable: 0` keeps the newer pods serving).
 
 ### Mixed `signatureAlgorithms` Lists and TLS 1.3
 
@@ -234,18 +241,27 @@ Protocol versions are chosen per rule set rather than per certificate. A mixed `
 
 ### Zero-Downtime Cutover Runbook
 
-1. **Stage candidate rules under `audit:`** (keeping any active `enforce:` rules intact) in `ConfigMap` key `tlsPolicy.yaml` referenced by `GatewayClass.spec.parametersRef`. Monitor `minkgw_controller_noncompliant_certs > 0` (`:8082/metrics`), Gateway/`ListenerSet`/`BackendTLSPolicy` `Warning` events, `rate(minkgw_tls_policy_violations_total{action="audited"}[5m])`, and `minkgw_dataplane::tls_compliance` logs.
-2. **Rotate non-compliant credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, backend server certs, and CA `ConfigMap`s with compliant keys (for example, `P-384` or `RSA-3072`; reserve `Ed25519` for internal mTLS and backend certs since browsers and CA/B Baseline Requirements exclude it). If enforcing `RSA` / `minRsaBits: 3072` cluster-wide, also supply `grpcTls.secretName` and restart the controller after rotating so it reloads the server certificate.
-3. **Verify zero audited violations:** Confirm `sum(rate(minkgw_tls_policy_violations_total{action="audited"}[15m])) == 0` and `sum(minkgw_controller_noncompliant_certs) == 0`.
-4. **Promote to `enforce:` and verify every active endpoint:** Move the validated rules into `enforce:`. Do **not** rely on `Gateway` `Programmed=True` alone to confirm convergence (a disconnected or skewed replica could still run the prior policy). Verify **both**:
+1. **Stage candidate rules under `audit:`** (keeping any active `enforce:` rules intact) in `ConfigMap` key `tlsPolicy.yaml` referenced by `GatewayClass.spec.parametersRef`. Monitor `minkgw_controller_noncompliant_certs` (`:8082/metrics`), `minkgw_tls_noncompliant_certs` (`:9090/metrics`), Gateway/`ListenerSet`/`BackendTLSPolicy` `Warning` events, `rate(minkgw_tls_policy_violations_total{action="audited"}[5m])`, and `minkgw_dataplane::tls_compliance` logs.
+2. **Confirm the candidate `audit:` policy is actually installed on every serving replica before reading audit metrics:** A malformed `ConfigMap` retains LKG and a disconnected replica keeps serving its prior policy — both produce zero new audit events. Verify:
+   - The `GatewayClass` reports `Accepted=True` and `minkgw.dev/ParametersValid=True` with healthy/fresh scrapes on the controller (`:8082/metrics`) and every active dataplane pod (`:9090/metrics`).
+   - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` (treating missing pods or scrapes as pending, never compliant).
+   - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1`.
+3. **Rotate non-compliant credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, backend server certs, and CA `ConfigMap`s with compliant keys (for example, `P-384` or `RSA-3072`; reserve `Ed25519` for internal mTLS and backend certs since browsers and CA/B Baseline Requirements exclude it). If enforcing `RSA` / `minRsaBits: 3072` cluster-wide, also supply `grpcTls.secretName` and restart the controller after rotating so it reloads the server certificate.
+4. **Verify a clean audit window before promoting:** Ensure representative frontend and backend handshakes actually exercised the candidate `audit:` policy across the window, with fresh scrapes and:
+   - `sum(rate(minkgw_tls_policy_violations_total{action="audited"}[15m])) == 0` (with active `minkgw_tls_handshakes_total` traffic confirming handshakes occurred; treat missing scrapes as unknown).
+   - No positive `minkgw_controller_noncompliant_certs` (`:8082/metrics`) or `minkgw_tls_noncompliant_certs` (`:9090/metrics`) series. Both gauges emit only positive counts (no zero-valued series when clean), so check with `(sum(minkgw_controller_noncompliant_certs) or vector(0)) == 0` and `(sum(minkgw_tls_noncompliant_certs) or vector(0)) == 0` **only after** confirming the controller and every active dataplane target are `up` and scraped successfully.
+5. **Promote to `enforce:` and verify every active endpoint:** Move the validated rules into `enforce:`. Do **not** rely on `Gateway` `Programmed=True` alone to confirm convergence (a disconnected or skewed replica could still run the prior policy). Verify **both**:
    - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics`, **and**
    - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1` (treating missing pods as pending).
 
-   Watch `minkgw_tls_connections_stale_policy` return to `0` as pre-flip connections close. For urgent incident response requiring an **immediate hard cutover** (terminating long-lived pre-flip connections via graceful drain), run:
+   Watch `minkgw_tls_connections_stale_policy` return to `0` as pre-flip connections close. To perform a **controlled, accelerated cutover** (gracefully replacing pods instead of waiting indefinitely for idle long-lived streams), run:
 
    ```bash
-   kubectl rollout restart deployment/<gateway-deployment>
+   kubectl rollout restart -n <gateway-namespace> deployment/<gateway-deployment>
+   kubectl rollout status -n <gateway-namespace> deployment/<gateway-deployment>
    ```
+
+   This is a **rolling replacement, not an immediate cutoff**: existing sessions on old pods keep running through pod scheduling/rollout plus `preStop` and `drainSeconds` (default `5s` preStop + `25s` drain, `35s` total `terminationGracePeriodSeconds`), and a pod's `minkgw_tls_connections_stale_policy` gauge can disappear from the scrape set once its endpoint leaves rotation even while its connections are still draining. Wait for the rollout to complete and old pod UIDs to terminate, then re-verify `minkgw_tls_policy_applied_info` on every new endpoint. For a **truly immediate incident response** (for example, revoking a compromised algorithm where even 25–35s of continued serving is unacceptable), isolate traffic externally (such as via `NetworkPolicy` or upstream load-balancer removal) or force-terminate affected pods rather than relying on a graceful rolling restart.
 
 ### Compliance Metrics & Structured Logs
 
