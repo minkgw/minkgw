@@ -232,8 +232,13 @@ ext-authz-e2e:
 ha-dataplane-e2e:
 	$(PYTHON) -W error tests/e2e/ha_dataplane_smoke.py --verbose --cleanup
 
+# Live k3s MIP-0002 crypto-agility e2e suite. Stage 3 recycles minkgw-controller
+# pods in namespace `minkgw` to sever an existing gRPC stream across conntrack,
+# so running against a dedicated/disposable cluster requires opting in via:
+#   make crypto-agility-e2e CRYPTO_AGILITY_E2E_ARGS=--allow-controller-restart
+CRYPTO_AGILITY_E2E_ARGS ?=
 crypto-agility-e2e:
-	$(PYTHON) -W error tests/e2e/crypto_agility_e2e.py --verbose --cleanup
+	$(PYTHON) -W error tests/e2e/crypto_agility_e2e.py --verbose --cleanup $(CRYPTO_AGILITY_E2E_ARGS)
 
 # Instruction counts of the hot paths compared with the merge base with
 # origin/main, as in CI, or with an older commit PERF_BASE, for which accepted

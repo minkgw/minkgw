@@ -287,7 +287,11 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
         args = ca_e2e.parse_args(["--verbose", "--cleanup", "--echo-image", "example/echo:1"])
         self.assertTrue(args.verbose)
         self.assertTrue(args.cleanup)
+        self.assertFalse(args.allow_controller_restart)
         self.assertEqual(args.echo_image, "example/echo:1")
+
+        args_restart = ca_e2e.parse_args(["--allow-controller-restart"])
+        self.assertTrue(args_restart.allow_controller_restart)
 
     def test_generate_ephemeral_certs_with_openssl(self) -> None:
         with tempfile.TemporaryDirectory() as workdir:
@@ -335,9 +339,9 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
 
         with mock.patch.object(ca_e2e, "_run_cmd", side_effect=fake_run):
             with self.assertRaises(RuntimeError):
-                ca_e2e.create_exclusive_namespaces()
+                ca_e2e.create_exclusive_fixtures()
 
-        self.assertEqual(calls, [["kubectl", "create", "namespace", ca_e2e.APP_NS]])
+        self.assertEqual(calls, [["kubectl", "create", "namespace", ca_e2e.APP_NS, "-o", "json"]])
 
     def test_render_manifests_excludes_shared_fixtures_when_requested(self) -> None:
         manifest = ca_e2e.render_manifests(
@@ -348,14 +352,19 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
         kinds = {item["kind"] for item in manifest["items"]}
         self.assertEqual(kinds, {"Secret", "Deployment", "Service", "Gateway", "HTTPRoute"})
 
-    def test_exclusive_fixtures_collisions_and_uid_checked_cleanup(self) -> None:
+    def test_exclusive_fixtures_collisions_and_atomic_uid_guards(self) -> None:
+        import contextlib as _contextlib
         import json as _json
 
-        def make_proc(cmd: list[str], stdout: str = "", rc: int = 0) -> subprocess.CompletedProcess:
-            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+        def make_proc(cmd: list[str], stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr=stderr)
 
-        # 1. Existing ConfigMap collision rolls back ONLY newly created namespace (with UID check).
-        deleted_cmds: list[list[str]] = []
+        @_contextlib.contextmanager
+        def fake_proxy():
+            yield "http://127.0.0.1:43210"
+
+        # 1. Existing ConfigMap collision rolls back ONLY newly created namespace via atomic DELETE.
+        api_calls: list[tuple[str, str, dict | None]] = []
 
         def cm_collision_run(cmd: list[str], *, input_text=None, check=True):
             if cmd[:3] == ["kubectl", "create", "namespace"]:
@@ -365,23 +374,37 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
                 if obj["kind"] == "ConfigMap":
                     raise RuntimeError('configmaps "ca-e2e-tls-policy" already exists')
                 raise AssertionError(f"unexpected create: {obj['kind']}")
-            if cmd[:2] == ["kubectl", "get"] and cmd[2] == "namespace":
-                return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-1"}}))
-            if cmd[:2] == ["kubectl", "delete"]:
-                deleted_cmds.append(cmd)
-                return make_proc(cmd)
             raise AssertionError(f"unexpected cmd: {cmd}")
 
-        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=cm_collision_run):
+        def cm_collision_api(base_url: str, method: str, path: str, body=None, *, timeout=15.0):
+            api_calls.append((method, path, body))
+            if method == "DELETE":
+                return 200, {}
+            if method == "GET":
+                return 404, {}
+            raise AssertionError(f"unexpected api call: {method} {path}")
+
+        with (
+            mock.patch.object(ca_e2e, "_run_cmd", side_effect=cm_collision_run),
+            mock.patch.object(ca_e2e, "_kubectl_api_proxy", fake_proxy),
+            mock.patch.object(ca_e2e, "_k8s_api_request", side_effect=cm_collision_api),
+        ):
             with self.assertRaises(RuntimeError):
                 ca_e2e.create_exclusive_fixtures()
         self.assertEqual(
-            deleted_cmds,
-            [["kubectl", "delete", "namespace", ca_e2e.APP_NS, "--ignore-not-found", "--wait=true"]],
+            api_calls,
+            [
+                (
+                    "DELETE",
+                    f"/api/v1/namespaces/{ca_e2e.APP_NS}",
+                    {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": "ns-uid-1"}},
+                ),
+                ("GET", f"/api/v1/namespaces/{ca_e2e.APP_NS}", None),
+            ],
         )
 
-        # 2. Existing GatewayClass collision rolls back ONLY ConfigMap and namespace (with UID checks).
-        deleted_cmds.clear()
+        # 2. Existing GatewayClass collision rolls back ONLY ConfigMap and namespace via atomic DELETE.
+        api_calls.clear()
 
         def gc_collision_run(cmd: list[str], *, input_text=None, check=True):
             if cmd[:3] == ["kubectl", "create", "namespace"]:
@@ -392,51 +415,98 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
                     return make_proc(cmd, _json.dumps({"metadata": {"uid": "cm-uid-2"}}))
                 if obj["kind"] == "GatewayClass":
                     raise RuntimeError('gatewayclasses "minkgw-ca-e2e" already exists')
-            if cmd[0] == "kubectl" and "get" in cmd:
-                if "configmap" in cmd:
-                    return make_proc(cmd, _json.dumps({"metadata": {"uid": "cm-uid-2"}}))
-                if "namespace" in cmd:
-                    return make_proc(cmd, _json.dumps({"metadata": {"uid": "ns-uid-2"}}))
-            if "delete" in cmd:
-                deleted_cmds.append(cmd)
-                return make_proc(cmd)
             raise AssertionError(f"unexpected cmd: {cmd}")
 
-        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=gc_collision_run):
+        with (
+            mock.patch.object(ca_e2e, "_run_cmd", side_effect=gc_collision_run),
+            mock.patch.object(ca_e2e, "_kubectl_api_proxy", fake_proxy),
+            mock.patch.object(ca_e2e, "_k8s_api_request", side_effect=cm_collision_api),
+        ):
             with self.assertRaises(RuntimeError):
                 ca_e2e.create_exclusive_fixtures()
         self.assertEqual(
-            deleted_cmds,
+            api_calls,
             [
-                [
-                    "kubectl",
-                    "-n",
-                    ca_e2e.POLICY_CONFIGMAP_NS,
-                    "delete",
-                    "configmap",
-                    ca_e2e.POLICY_CONFIGMAP_NAME,
-                    "--ignore-not-found",
-                ],
-                ["kubectl", "delete", "namespace", ca_e2e.APP_NS, "--ignore-not-found", "--wait=true"],
+                (
+                    "DELETE",
+                    f"/api/v1/namespaces/{ca_e2e.POLICY_CONFIGMAP_NS}/configmaps/{ca_e2e.POLICY_CONFIGMAP_NAME}",
+                    {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": "cm-uid-2"}},
+                ),
+                (
+                    "DELETE",
+                    f"/api/v1/namespaces/{ca_e2e.APP_NS}",
+                    {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": "ns-uid-2"}},
+                ),
+                ("GET", f"/api/v1/namespaces/{ca_e2e.APP_NS}", None),
             ],
         )
 
-        # 3. _delete_if_uid_matches refuses to delete when UID does not match.
-        uid_mismatch_calls: list[list[str]] = []
+        # 3. Replacement race: server-side 409 Conflict / 404 NotFound return False without retry.
+        conflict_calls: list[tuple[str, str]] = []
 
-        def mismatch_run(cmd: list[str], *, input_text=None, check=True):
-            uid_mismatch_calls.append(cmd)
-            return make_proc(cmd, _json.dumps({"metadata": {"uid": "someone-elses-uid"}}))
+        def conflict_api(base_url: str, method: str, path: str, body=None, *, timeout=15.0):
+            conflict_calls.append((method, path))
+            return 409, {"message": "the UID in the precondition (our-uid) does not match the UID in record (new-uid)"}
 
-        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=mismatch_run):
-            removed = ca_e2e._delete_if_uid_matches(
+        with (
+            mock.patch.object(ca_e2e, "_kubectl_api_proxy", fake_proxy),
+            mock.patch.object(ca_e2e, "_k8s_api_request", side_effect=conflict_api),
+        ):
+            removed = ca_e2e._delete_with_uid_precondition(
                 "configmap",
                 ca_e2e.POLICY_CONFIGMAP_NAME,
                 "our-uid",
                 namespace=ca_e2e.POLICY_CONFIGMAP_NS,
             )
         self.assertFalse(removed)
-        self.assertEqual(len(uid_mismatch_calls), 1)
+        self.assertEqual(len(conflict_calls), 1)
+
+        with (
+            mock.patch.object(ca_e2e, "_kubectl_api_proxy", fake_proxy),
+            mock.patch.object(ca_e2e, "_k8s_api_request", return_value=(404, {})),
+        ):
+            self.assertFalse(
+                ca_e2e._delete_with_uid_precondition(
+                    "gatewayclass",
+                    ca_e2e.GATEWAY_CLASS,
+                    "our-uid",
+                )
+            )
+
+        # 4. _patch_policy_configmap sends a single atomic JSON Patch test+replace (no GET)
+        #    and surfaces lost ownership when the server rejects the UID precondition.
+        patch_cmds: list[list[str]] = []
+
+        def patch_ok(cmd: list[str], *, input_text=None, check=True):
+            patch_cmds.append(cmd)
+            return make_proc(cmd)
+
+        with mock.patch.object(ca_e2e, "_run_cmd", side_effect=patch_ok):
+            ca_e2e._patch_policy_configmap(ca_e2e.ENFORCE_BLOCK_P256_YAML, expected_uid="cm-uid-1")
+        self.assertEqual(len(patch_cmds), 1)
+        cmd = patch_cmds[0]
+        self.assertEqual(
+            cmd[:6],
+            ["kubectl", "-n", ca_e2e.POLICY_CONFIGMAP_NS, "patch", "configmap", ca_e2e.POLICY_CONFIGMAP_NAME],
+        )
+        self.assertIn("--type=json", cmd)
+        ops = _json.loads(cmd[cmd.index("-p") + 1])
+        self.assertEqual(
+            ops,
+            [
+                {"op": "test", "path": "/metadata/uid", "value": "cm-uid-1"},
+                {"op": "replace", "path": f"/data/{ca_e2e.POLICY_DATA_KEY}", "value": ca_e2e.ENFORCE_BLOCK_P256_YAML},
+            ],
+        )
+
+        with mock.patch.object(
+            ca_e2e,
+            "_run_cmd",
+            return_value=make_proc(cmd, stderr="Error from server (UnprocessableEntity): test operation failed", rc=1),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_lost:
+                ca_e2e._patch_policy_configmap(ca_e2e.ENFORCE_BLOCK_P256_YAML, expected_uid="cm-uid-1")
+        self.assertIn("lost ownership", str(ctx_lost.exception))
 
     def test_assert_p256_rejected_strict_handshake_and_metrics(self) -> None:
         import socket as _socket
@@ -684,6 +754,45 @@ class CryptoAgilityE2EUnitTests(unittest.TestCase):
             ca_e2e.assert_pod_ready_in_endpointslice(
                 pod_ok, slices_ok, pod_name="pod-b", pod_ip="10.42.0.8", expected_uid="other-uid"
             )
+
+    def test_missing_allow_controller_restart_fails_before_any_kubectl_call(self) -> None:
+        with mock.patch.object(ca_e2e, "_run_cmd") as mock_run:
+            for argv in ([], ["--verbose", "--cleanup"]):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ca_e2e.main(argv)
+                self.assertIn("--allow-controller-restart", str(ctx.exception))
+            with self.assertRaises(RuntimeError) as ctx_recycle:
+                ca_e2e._recycle_controller_pods(allow_controller_restart=False, verbose=False)
+            self.assertIn("allow_controller_restart", str(ctx_recycle.exception))
+        mock_run.assert_not_called()
+
+    def test_assert_controller_pending_pods_distinguishes_absent_from_explicit_zero(self) -> None:
+        absent_metrics = "# HELP other_metric example\nother_metric 1\n"
+        with self.assertRaises(AssertionError) as ctx_absent:
+            ca_e2e.assert_controller_pending_pods(absent_metrics, 0, context="recovery")
+        self.assertIn("missing explicit", str(ctx_absent.exception))
+
+        wrong_gw_metrics = (
+            'minkgw_controller_dataplane_policy_pending_pods{gateway_namespace="other",gateway_name="gw"} 0\n'
+        )
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_controller_pending_pods(wrong_gw_metrics, 0, context="recovery")
+
+        explicit_zero = (
+            f'minkgw_controller_dataplane_policy_pending_pods{{gateway_namespace="{ca_e2e.APP_NS}",'
+            f'gateway_name="{ca_e2e.GATEWAY_NAME}"}} 0\n'
+        )
+        ca_e2e.assert_controller_pending_pods(explicit_zero, 0, context="recovery")
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_controller_pending_pods(explicit_zero, 1, context="isolated")
+
+        explicit_one = (
+            f'minkgw_controller_dataplane_policy_pending_pods{{gateway_namespace="{ca_e2e.APP_NS}",'
+            f'gateway_name="{ca_e2e.GATEWAY_NAME}"}} 1\n'
+        )
+        ca_e2e.assert_controller_pending_pods(explicit_one, 1, context="isolated")
+        with self.assertRaises(AssertionError):
+            ca_e2e.assert_controller_pending_pods(explicit_one, 0, context="recovery")
 
 
 if __name__ == "__main__":
