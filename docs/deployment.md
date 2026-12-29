@@ -26,7 +26,7 @@ On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundl
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.2 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
   --namespace minkgw --create-namespace
 ```
 
@@ -54,7 +54,7 @@ Two installs in one namespace share the leader election Lease, so only one of th
 Two installs with the same `controllerName` would both serve every GatewayClass that has it, and overwrite each other's dataplanes. The controllers detect this:
 
 - A controller waits, without serving anything, while another install is active. If two are already active, the one that became leader later steps down. Dataplanes keep serving their last config meanwhile.
-- Releases up to `0.8.2` do not detect other installs, so a newer controller always gives way to one of them in another namespace. This does not affect upgrading an install in place.
+- Releases up to `0.8.3` do not detect other installs, so a newer controller always gives way to one of them in another namespace. This does not affect upgrading an install in place.
 - The waiting controller logs an error, and `minkgw_controller_install_conflict` is `1`. Its pods are ready, so `helm install --wait` succeeds.
 - It takes over within about 10 seconds after the other install is uninstalled, or about a minute after the other controller stops for another reason.
 
@@ -62,7 +62,7 @@ A controller finds other installs by the ClusterRoleBinding of the chart. It doe
 
 If you already have two installs with the same `controllerName`, and need only one, uninstall the other one and move its Gateways to the remaining GatewayClass. To keep both:
 
-1. Upgrade the install that keeps the name. While the other one still runs `0.8.2` or older, the upgraded controller waits and the other one serves all Gateways.
+1. Upgrade the install that keeps the name. While the other one still runs `0.8.3` or older, the upgraded controller waits and the other one serves all Gateways.
 2. Upgrade the other install with a new `controller.controllerName` **and** a new `controller.gatewayClassName`, because the name of an existing GatewayClass cannot change. Helm replaces its old GatewayClass with the new one.
 3. Check with `kubectl get gatewayclass` that both classes exist. If the two installs shared one GatewayClass, step 2 may delete it, and the first controller creates it again after about 30 seconds.
 4. Set `spec.gatewayClassName` of the second install's Gateways to the new class. Until then no controller serves them, and their dataplanes keep serving their last config.
@@ -97,9 +97,9 @@ Leave the Gateways in place, and install minkgw in the new namespace with the sa
 - In between, the dataplanes keep serving their last config, without endpoint, route or certificate updates, and new pods do not become ready. If `dataplane.staleConfigGraceSeconds` is above `0`, it should be longer than the move takes.
 - What your values refer to must also exist in the new namespace, for example the Secret of `grpcTls.secretName`. Its certificate must be valid for the controller Service there.
 
-The old release can be `0.8.2` or older, but the new one must be newer than `0.8.2`. Otherwise, remove the old release first and wait until it is gone.
+The old release can be `0.8.3` or older, but the new one must be newer than `0.8.3`. Otherwise, remove the old release first and wait until it is gone.
 
-**Changing `targetNamespace` while `0.8.2` or older is installed** leaves the old controller's Deployment, Service, ServiceAccount and Secrets behind, although Flux reports a successful uninstall. Flux looks for them in the new namespace, because the charts up to `0.8.2` do not name the namespace of these objects. The new install works, and the old controller has no permissions any more. To avoid this, first upgrade in the old namespace and move with a second commit, or replace the HelmRelease with one in another namespace. To clean up afterwards, first list what Helm installed in the old namespace:
+**Changing `targetNamespace` while `0.8.3` or older is installed** leaves the old controller's Deployment, Service, ServiceAccount and Secrets behind, although Flux reports a successful uninstall. Flux looks for them in the new namespace, because the charts up to `0.8.3` do not name the namespace of these objects. The new install works, and the old controller has no permissions any more. To avoid this, first upgrade in the old namespace and move with a second commit, or replace the HelmRelease with one in another namespace. To clean up afterwards, first list what Helm installed in the old namespace:
 
 ```bash
 kubectl get deployment,service,serviceaccount,secret,configmap,poddisruptionbudget,networkpolicy \

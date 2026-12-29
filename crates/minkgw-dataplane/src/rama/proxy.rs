@@ -103,6 +103,12 @@ impl HeaderSink for HeadersMut<'_> {
     fn get(&self, name: &http::HeaderName) -> Option<&[u8]> {
         self.0.get(name.as_str()).map(|v| v.as_bytes())
     }
+    fn get_all(&self, name: &http::HeaderName) -> impl Iterator<Item = &[u8]> {
+        self.0
+            .get_all(name.as_str())
+            .into_iter()
+            .map(|v| v.as_bytes())
+    }
     fn insert(&mut self, name: http::HeaderName, value: http::HeaderValue) {
         if let (Some(n), Some(v)) = (rama_name(&name), rama_value(&value)) {
             self.0.insert(n, v);
@@ -115,6 +121,52 @@ impl HeaderSink for HeadersMut<'_> {
     }
     fn remove(&mut self, name: &http::HeaderName) {
         self.0.remove(name.as_str());
+    }
+}
+
+/// Write view of a backend's response for the changes of a route and of an
+/// authorization server. In a `101` they cannot change `Sec-WebSocket-*`, which
+/// answers the client's handshake: a change breaks the connection (RFC 6455
+/// §4.1).
+struct ResponseHeadersMut<'a> {
+    headers: HeadersMut<'a>,
+    is_upgrade: bool,
+}
+
+impl<'a> ResponseHeadersMut<'a> {
+    fn new(response: &'a mut Response) -> Self {
+        Self {
+            is_upgrade: response.status() == StatusCode::SWITCHING_PROTOCOLS,
+            headers: HeadersMut(response.headers_mut()),
+        }
+    }
+
+    fn may_change(&self, name: &http::HeaderName) -> bool {
+        !(self.is_upgrade && name.as_str().starts_with("sec-websocket-"))
+    }
+}
+
+impl HeaderSink for ResponseHeadersMut<'_> {
+    fn get(&self, name: &http::HeaderName) -> Option<&[u8]> {
+        self.headers.get(name)
+    }
+    fn get_all(&self, name: &http::HeaderName) -> impl Iterator<Item = &[u8]> {
+        self.headers.get_all(name)
+    }
+    fn insert(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if self.may_change(&name) {
+            self.headers.insert(name, value);
+        }
+    }
+    fn append(&mut self, name: http::HeaderName, value: http::HeaderValue) {
+        if self.may_change(&name) {
+            self.headers.append(name, value);
+        }
+    }
+    fn remove(&mut self, name: &http::HeaderName) {
+        if self.may_change(name) {
+            self.headers.remove(name);
+        }
     }
 }
 
@@ -527,6 +579,7 @@ impl ProxyService {
         if before_filters {
             drop_nominated_headers(req.headers_mut());
         }
+        drop_http_upgrades(req.headers_mut());
 
         let socket = req
             .extensions()
@@ -911,14 +964,10 @@ impl ProxyService {
             .await
         {
             Ok(mut resp) => {
-                if resp.status() != StatusCode::SWITCHING_PROTOCOLS
-                    && !auth_response_headers.is_empty()
-                {
-                    apply_header_mutation_ops(
-                        &auth_response_headers,
-                        &mut HeadersMut(resp.headers_mut()),
-                    );
-                }
+                apply_header_mutation_ops(
+                    &auth_response_headers,
+                    &mut ResponseHeadersMut::new(&mut resp),
+                );
                 resp
             }
             Err(deny) => reply_response_with_cors_and_auth_headers(
@@ -1340,14 +1389,11 @@ impl ProxyService {
                     ),
                 }
             });
-            return Ok(response);
-        }
-
-        // Gateway API defines request and backendRequest timeouts through
-        // receipt of the full backend response body, not just response headers.
-        if let Some(dl) = response_deadline
+        } else if let Some(dl) = response_deadline
             && !response.body().is_end_stream()
         {
+            // Gateway API defines request and backendRequest timeouts through
+            // receipt of the full backend response body, not just response headers.
             let remaining = dl.saturating_duration_since(clock::now());
             response = response.map(|body| {
                 Body::new(rama::http::layer::timeout::DeadlineBody::new(
@@ -1356,7 +1402,11 @@ impl ProxyService {
             });
         }
 
-        let mut sink = HeadersMut(response.headers_mut());
+        // Also on a `101`: it reaches the client like any other response. The
+        // headers that perform the upgrade stay as the backend sent them: no
+        // modifier can name `Connection` or `Upgrade`
+        // (`plan::is_proxy_owned_header`), and the sink keeps `Sec-WebSocket-*`.
+        let mut sink = ResponseHeadersMut::new(&mut response);
         plan.response_headers.apply(&mut sink);
         if let Some((origin, cors, has_credentials)) = &plan.cors {
             apply_cors_response_headers(&mut sink, origin, cors, *has_credentials);
@@ -1744,6 +1794,7 @@ fn status_response(status: StatusCode) -> Response {
 
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+const HTTP2_SETTINGS: HeaderName = HeaderName::from_static("http2-settings");
 
 /// Whether a `Connection` token is one of its options, or a header that a
 /// peer may not name away, and so not the name of a header to drop.
@@ -1796,6 +1847,42 @@ fn drop_nominated_headers(headers: &mut HeaderMap) {
         }
         _ => {
             headers.remove(CONNECTION);
+        }
+    }
+}
+
+/// Whether an `Upgrade` protocol carries HTTP requests: HTTP/2 in cleartext
+/// (`h2c`, and `h2c-14` in drafts), another version of HTTP, or TLS (RFC 2817).
+fn carries_http(protocol: &str) -> bool {
+    let name = protocol.split('/').next().unwrap_or(protocol);
+    let name = name.trim().to_ascii_lowercase();
+    matches!(name.as_str(), "http" | "h2" | "tls") || name.starts_with("h2c")
+}
+
+/// Take the protocols that carry HTTP out of a client's `Upgrade`. An accepted
+/// upgrade is a tunnel, so its requests would reach the backend without
+/// routing, authorization and header changes. A server may ignore `Upgrade`
+/// (RFC 9110 §7.8), and the client then goes on with HTTP/1.1.
+fn drop_http_upgrades(headers: &mut HeaderMap) {
+    headers.remove(HTTP2_SETTINGS);
+    if !headers.contains_key(UPGRADE) {
+        return;
+    }
+    let others = headers
+        .get_all(UPGRADE)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|protocol| !protocol.is_empty() && !carries_http(protocol))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match HeaderValue::from_str(&others) {
+        Ok(value) if !others.is_empty() => {
+            headers.insert(UPGRADE, value);
+        }
+        _ => {
+            headers.remove(UPGRADE);
         }
     }
 }
@@ -6727,6 +6814,33 @@ mod tests {
         options.append(CONNECTION, HeaderValue::from_static("Upgrade"));
         drop_nominated_headers(&mut options);
         assert_eq!(options.get_all(CONNECTION).iter().count(), 2);
+    }
+
+    /// `Sec-WebSocket-*` can be changed in every response but a `101`.
+    #[test]
+    fn only_an_accepted_upgrade_keeps_its_handshake_headers() {
+        let name = http::HeaderName::from_static("sec-websocket-version");
+        for (status, expected) in [
+            (StatusCode::SWITCHING_PROTOCOLS, &["13"][..]),
+            (StatusCode::UPGRADE_REQUIRED, &["8", "7"]),
+        ] {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            let mut sink = HeadersMut(response.headers_mut());
+            sink.insert(name.clone(), http::HeaderValue::from_static("13"));
+
+            let mut sink = ResponseHeadersMut::new(&mut response);
+            sink.remove(&name);
+            assert_eq!(
+                sink.get(&name).is_some(),
+                status == StatusCode::SWITCHING_PROTOCOLS
+            );
+            sink.insert(name.clone(), http::HeaderValue::from_static("8"));
+            sink.append(name.clone(), http::HeaderValue::from_static("7"));
+            let got: Vec<_> = sink.get_all(&name).collect();
+            let expected: Vec<_> = expected.iter().map(|v| v.as_bytes()).collect();
+            assert_eq!(got, expected, "{status}");
+        }
     }
 
     #[test]

@@ -223,6 +223,8 @@ pub fn is_proxy_owned_header(name: &str) -> bool {
 /// stack whose header type is not a plain map wraps it.
 pub trait HeaderSink {
     fn get(&self, name: &HeaderName) -> Option<&[u8]>;
+    /// Every value of `name`, one for each line of the header.
+    fn get_all(&self, name: &HeaderName) -> impl Iterator<Item = &[u8]>;
     /// Replace every value of `name` with `value`.
     fn insert(&mut self, name: HeaderName, value: HeaderValue);
     /// Add another value for `name`, keeping existing ones.
@@ -233,6 +235,9 @@ pub trait HeaderSink {
 impl HeaderSink for HeaderMap {
     fn get(&self, name: &HeaderName) -> Option<&[u8]> {
         HeaderMap::get(self, name).map(|v| v.as_bytes())
+    }
+    fn get_all(&self, name: &HeaderName) -> impl Iterator<Item = &[u8]> {
+        HeaderMap::get_all(self, name).iter().map(|v| v.as_bytes())
     }
     fn insert(&mut self, name: HeaderName, value: HeaderValue) {
         HeaderMap::insert(self, name, value);
@@ -258,11 +263,13 @@ fn apply_header_stage<H: HeaderSink>(
         headers.insert(name.clone(), value.clone());
     }
     for (name, value) in add {
-        let merged = match headers.get(name) {
-            Some(existing) => appended_value(existing, value),
-            None => value.clone(),
-        };
-        headers.insert(name.clone(), merged);
+        // Cookies cannot share a line (RFC 9110 §5.3).
+        if *name == http::header::SET_COOKIE {
+            headers.append(name.clone(), value.clone());
+        } else {
+            let merged = appended_value(headers.get_all(name), value);
+            headers.insert(name.clone(), merged);
+        }
     }
 }
 
@@ -295,8 +302,9 @@ impl HeaderMutations {
     }
 
     /// Apply removes, then sets (overwrite), then adds (comma-append when the
-    /// header exists, as the Gateway API defines `add`), for the primary stage
-    /// followed by the optional second stage.
+    /// header exists, as the Gateway API defines `add`, but a line of its own
+    /// for each `Set-Cookie`), for the primary stage followed by the optional
+    /// second stage.
     pub fn apply<H: HeaderSink>(&self, headers: &mut H) {
         apply_header_stage(&self.remove, &self.set, &self.add, headers);
         if let Some(next) = &self.then {
@@ -305,11 +313,21 @@ impl HeaderMutations {
     }
 }
 
-/// `existing,value` as one header value (Gateway API `add` semantics).
-pub fn appended_value(existing: &[u8], value: &HeaderValue) -> HeaderValue {
-    let mut merged = Vec::with_capacity(existing.len() + 1 + value.len());
-    merged.extend_from_slice(existing);
-    merged.push(b',');
+/// The `existing` values and `value`, joined by commas into one header value
+/// (Gateway API `add` semantics).
+fn appended_value<'a>(
+    existing: impl Iterator<Item = &'a [u8]>,
+    value: &HeaderValue,
+) -> HeaderValue {
+    let mut merged = Vec::new();
+    for line in existing {
+        merged.reserve(line.len() + 1 + value.len());
+        merged.extend_from_slice(line);
+        merged.push(b',');
+    }
+    if merged.is_empty() {
+        return value.clone();
+    }
     merged.extend_from_slice(value.as_bytes());
     HeaderValue::from_bytes(&merged).unwrap_or_else(|_| value.clone())
 }
@@ -1091,6 +1109,44 @@ mod tests {
         let mut fresh = HeaderMap::new();
         m.apply(&mut fresh);
         assert_eq!(fresh.get("x-a").unwrap(), "2", "add creates when missing");
+    }
+
+    /// A header may come on several lines. `add` joins them all, except that
+    /// each cookie keeps a line of its own.
+    #[test]
+    fn header_add_keeps_every_line_of_the_header() {
+        let add = |name, value| {
+            Arc::new(vec![(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            )])
+        };
+        let mut h = HeaderMap::new();
+        for (name, value) in [
+            ("x-a", "1"),
+            ("x-a", "2"),
+            ("set-cookie", "a=1; HttpOnly"),
+            ("set-cookie", "b=2; Secure"),
+        ] {
+            h.append(name, HeaderValue::from_static(value));
+        }
+        for (name, first, second) in [("x-a", "3", "4"), ("set-cookie", "c=3", "d=4")] {
+            let m = HeaderMutations {
+                add: add(name, first),
+                then: Some(HeaderMutationSet {
+                    add: add(name, second),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            m.apply(&mut h);
+        }
+        let lines = |name: &str| h.get_all(name).iter().collect::<Vec<_>>();
+        assert_eq!(lines("x-a"), ["1,2,3,4"]);
+        assert_eq!(
+            lines("set-cookie"),
+            ["a=1; HttpOnly", "b=2; Secure", "c=3", "d=4"]
+        );
     }
 
     #[test]
