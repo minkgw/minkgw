@@ -43,7 +43,7 @@ async fn advance(by: Duration) {
 
 /// Everything that has arrived on `io`, without waiting for more, and whether
 /// the proxy has closed it.
-async fn arrived(io: &mut DuplexStream) -> (String, bool) {
+pub(super) async fn arrived(io: &mut DuplexStream) -> (String, bool) {
     settle().await;
     let mut raw = Vec::new();
     loop {

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- **A client could send requests past routing and `ExternalAuth` with `Upgrade: h2c`:** the dataplane passed any `Upgrade` of an HTTP/1.1 client on to the backend. If the backend switched to HTTP/2, the client could send it requests for any path directly, without route matching, authorization, header changes or limits, and with its own values for headers that the Gateway sets. The dataplane now takes `h2c`, other versions of HTTP and `TLS` out of a client's `Upgrade`, and drops `HTTP2-Settings`; the request is then answered over HTTP/1.1. WebSocket and other protocols still work. Only backends that accept such an upgrade over HTTP/1.1 are affected. All releases from `0.4.1` to `0.8.2` are affected.
 - **Response header changes were skipped on an accepted upgrade (WebSocket):** when a backend answered `101 Switching Protocols`, the client got its headers unchanged. A `ResponseHeaderModifier` (rule and `backendRef`), the CORS filter and an `ExternalAuth` server's `response_headers_to_add` had no effect there. A header that a route removes, such as `Set-Cookie` or an internal one, reached the client, and browsers store a cookie from such a response. A session cookie that an authorization server refreshes was lost. They now apply as to any other response, except to the headers that perform the upgrade: `Connection`, `Upgrade` and, on a `101`, `Sec-WebSocket-*` stay as the backend sent them.
 
 ### Fixed

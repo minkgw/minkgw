@@ -530,6 +530,7 @@ impl ProxyService {
         if before_filters {
             drop_nominated_headers(req.headers_mut());
         }
+        drop_http_upgrades(req.headers_mut());
 
         let socket = req
             .extensions()
@@ -1697,6 +1698,7 @@ fn status_response(status: StatusCode) -> Response {
 
 const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+const HTTP2_SETTINGS: HeaderName = HeaderName::from_static("http2-settings");
 
 /// Whether a `Connection` token is one of its options, or a header that a
 /// peer may not name away, and so not the name of a header to drop.
@@ -1749,6 +1751,42 @@ fn drop_nominated_headers(headers: &mut HeaderMap) {
         }
         _ => {
             headers.remove(CONNECTION);
+        }
+    }
+}
+
+/// Whether an `Upgrade` protocol carries HTTP requests: HTTP/2 in cleartext
+/// (`h2c`, and `h2c-14` in drafts), another version of HTTP, or TLS (RFC 2817).
+fn carries_http(protocol: &str) -> bool {
+    let name = protocol.split('/').next().unwrap_or(protocol);
+    let name = name.trim().to_ascii_lowercase();
+    matches!(name.as_str(), "http" | "h2" | "tls") || name.starts_with("h2c")
+}
+
+/// Take the protocols that carry HTTP out of a client's `Upgrade`. An accepted
+/// upgrade is a tunnel, so its requests would reach the backend without
+/// routing, authorization and header changes. A server may ignore `Upgrade`
+/// (RFC 9110 §7.8), and the client then goes on with HTTP/1.1.
+fn drop_http_upgrades(headers: &mut HeaderMap) {
+    headers.remove(HTTP2_SETTINGS);
+    if !headers.contains_key(UPGRADE) {
+        return;
+    }
+    let others = headers
+        .get_all(UPGRADE)
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|protocol| !protocol.is_empty() && !carries_http(protocol))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match HeaderValue::from_str(&others) {
+        Ok(value) if !others.is_empty() => {
+            headers.insert(UPGRADE, value);
+        }
+        _ => {
+            headers.remove(UPGRADE);
         }
     }
 }
