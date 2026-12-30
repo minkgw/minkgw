@@ -44,6 +44,14 @@ pub(super) enum Mutation {
     /// Drop the headers that the client's `Connection` names when the request
     /// is sent, after the filters have run, as up to `0.8.0`.
     DropNamedHeadersLast,
+    /// Offer the backend every upgrade that the client asks for, also to
+    /// another form of HTTP, as up to `0.8.2`.
+    OfferHttpUpgrades,
+    /// Give the client a `101` without the changes of the route, as up to
+    /// `0.8.2`.
+    SkipRouteHeadersOnUpgrade,
+    /// The same without those of the authorization servers.
+    SkipAuthHeadersOnUpgrade,
     /// Replace the `X-Forwarded-Proto` and `X-Forwarded-Host` that a request
     /// came with, which may be those of a load balancer.
     ReplaceClaimedOrigin,

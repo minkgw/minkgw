@@ -579,7 +579,13 @@ impl ProxyService {
         if before_filters {
             drop_nominated_headers(req.headers_mut());
         }
-        drop_http_upgrades(req.headers_mut());
+        #[cfg(all(test, not(coverage)))]
+        let refuse_http = !Mutation::OfferHttpUpgrades.is_active();
+        #[cfg(not(all(test, not(coverage))))]
+        let refuse_http = true;
+        if refuse_http {
+            drop_http_upgrades(req.headers_mut());
+        }
 
         let socket = req
             .extensions()
@@ -964,6 +970,12 @@ impl ProxyService {
             .await
         {
             Ok(mut resp) => {
+                #[cfg(all(test, not(coverage)))]
+                if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+                    && Mutation::SkipAuthHeadersOnUpgrade.is_active()
+                {
+                    return resp;
+                }
                 apply_header_mutation_ops(
                     &auth_response_headers,
                     &mut ResponseHeadersMut::new(&mut resp),
@@ -1402,6 +1414,12 @@ impl ProxyService {
             });
         }
 
+        #[cfg(all(test, not(coverage)))]
+        if response.status() == StatusCode::SWITCHING_PROTOCOLS
+            && Mutation::SkipRouteHeadersOnUpgrade.is_active()
+        {
+            return Ok(response);
+        }
         // Also on a `101`: it reaches the client like any other response. The
         // headers that perform the upgrade stay as the backend sent them: no
         // modifier can name `Connection` or `Upgrade`
