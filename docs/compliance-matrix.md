@@ -69,7 +69,7 @@ These are the request routing and traffic management features defined in the Gat
 | Listener protocol TCP | Supported | Raw bidirectional byte proxy. |
 | Listener hostname restriction | Supported | Hostname intersection between listener and route hostnames. |
 | Gateway status Accepted | Supported | |
-| Gateway status Programmed | Supported | |
+| Gateway status Programmed | Supported | Requires that a dataplane has applied the config (`Pending` before) and that `status.addresses` is set. If only the address is missing, the reason is `AddressNotAssigned`, unless provisioning failed. |
 | Listener status attachedRoutes | Supported | Accurate count per listener. |
 | Multiple listeners per Gateway | Supported | Including mixed protocols on different ports. |
 | ReferenceGrant | Supported | Dedicated reconciler, enforced on cross-namespace backend and Secret refs. |

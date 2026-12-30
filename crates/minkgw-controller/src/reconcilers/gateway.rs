@@ -146,24 +146,34 @@ fn gateway_accepted_condition(
 ///
 /// Provisioning failures (such as `AddressNotUsable` or `NoResources`) take
 /// precedence over dataplane ack state so the Gateway accurately reports
-/// `Programmed=False`.
+/// `Programmed=False`. A Gateway without an address is never programmed, also
+/// if a dataplane has applied its config: whoever waits for the condition reads
+/// `status.addresses` next.
 fn gateway_programmed_condition(
     is_programmed: bool,
+    has_address: bool,
     programmed_failure: Option<(&'static str, &str)>,
 ) -> (bool, &'static str, String) {
     if let Some((reason, msg)) = programmed_failure {
         (false, reason, msg.to_string())
-    } else if is_programmed {
-        (
-            true,
-            "Programmed",
-            "Configuration applied by the data plane".to_string(),
-        )
-    } else {
+    } else if !is_programmed {
         (
             false,
             "Pending",
             "Waiting for a data plane to apply the current configuration".to_string(),
+        )
+    } else if !has_address {
+        (
+            false,
+            "AddressNotAssigned",
+            "No address assigned: the Gateway's Service has no IP or no reachable data plane yet"
+                .to_string(),
+        )
+    } else {
+        (
+            true,
+            "Programmed",
+            "Configuration applied by the data plane".to_string(),
         )
     }
 }
@@ -1817,7 +1827,9 @@ pub(crate) fn reconcile_gateway_post(
                 });
             store.refresh_policy_pending_pods();
             TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
-            // A Gateway that is not accepted gets no dataplane and therefore no address.
+            // A Gateway that is not accepted gets no dataplane and therefore no
+            // address. One from before may still run and report its config.
+            programmed_failure = Some(("Invalid", prepared.gw_message.clone()));
             Vec::new()
         }
         ProvisioningOutcome::StaticAddressUnusable(msg) => {
@@ -2051,6 +2063,7 @@ pub(crate) fn reconcile_gateway_post(
 
     let (gw_programmed, gw_programmed_reason, gw_programmed_message) = gateway_programmed_condition(
         is_programmed,
+        !addresses.is_empty(),
         programmed_failure
             .as_ref()
             .map(|(reason, msg)| (*reason, msg.as_str())),
@@ -2795,17 +2808,24 @@ pub(crate) mod tests {
 
     #[test]
     fn gateway_programmed_condition_matrix() {
-        let (ok, reason, _) = gateway_programmed_condition(true, None);
+        let (ok, reason, _) = gateway_programmed_condition(true, true, None);
         assert!(ok);
         assert_eq!(reason, "Programmed");
 
-        let (ok, reason, _) = gateway_programmed_condition(false, None);
+        let (ok, reason, _) = gateway_programmed_condition(true, false, None);
         assert!(!ok);
-        assert_eq!(reason, "Pending");
+        assert_eq!(reason, "AddressNotAssigned");
+
+        for has_address in [true, false] {
+            let (ok, reason, _) = gateway_programmed_condition(false, has_address, None);
+            assert!(!ok);
+            assert_eq!(reason, "Pending");
+        }
 
         // AddressNotUsable takes precedence even when dataplane already acked.
         let (ok, reason, msg) = gateway_programmed_condition(
             true,
+            false,
             Some(("AddressNotUsable", "198.51.100.1 not in ServiceCIDR")),
         );
         assert!(!ok);
@@ -2815,6 +2835,7 @@ pub(crate) mod tests {
         // Service ownership collision in dynamic mode surfaces NoResources.
         let (ok, reason, msg) = gateway_programmed_condition(
             true,
+            false,
             Some((
                 "NoResources",
                 "Service infra/minkgw-gw is not owned by Gateway infra/gw",
@@ -8683,6 +8704,127 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 }
             }
         }
+    }
+
+    /// Whoever waits for `Programmed` reads the address next (#137).
+    #[test]
+    fn gateway_is_programmed_only_with_an_address() {
+        let store = ConfigStore::new();
+        let tpl = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+        let key = NamespacedName {
+            namespace: "infra".into(),
+            name: "gw".into(),
+        };
+        store.gateway_classes.insert(
+            "minkgw".into(),
+            crate::store::GatewayClassState {
+                accepted: true,
+                generation: 1,
+                deleted: false,
+                policy_state: crate::store::GatewayClassPolicyState::Default,
+            },
+        );
+        let new_gw = make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false);
+        let prepared =
+            match reconcile_gateway_pre(&new_gw, &store, DeploymentLookup::NotNeeded).unwrap() {
+                GatewayPreReconcile::Continue(p) => p,
+                _ => panic!("expected Continue"),
+            };
+        let svc = make_dp_service("infra", "minkgw-gw", "svc-uid", "10.96.0.10");
+        let svc_without_ip = make_dp_service("infra", "minkgw-gw", "svc-uid", "");
+        let status_of = |gw: &Gateway, svc: &k8s_openapi::api::core::v1::Service, probe| {
+            let outcome = ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            };
+            let post = reconcile_gateway_post(gw, &store, &prepared, &tpl, outcome, probe);
+            let status = post.desired_status["status"].clone();
+            let conditions = status["conditions"].as_array().unwrap();
+            let programmed = conditions.iter().find(|c| c["type"] == "Programmed");
+            let programmed = programmed.expect("a Programmed condition");
+            let answer = (
+                programmed["status"].as_str().unwrap().to_string(),
+                programmed["reason"].as_str().unwrap().to_string(),
+                status["addresses"].as_array().unwrap().len(),
+            );
+            (answer, status)
+        };
+        let unassigned = ("False".to_string(), "AddressNotAssigned".to_string(), 0);
+
+        // The data plane applies the config before its Service has endpoints.
+        store.compiled_fingerprint.store(1, Ordering::Release);
+        store.set_compiled_slice(&key, 1);
+        assert!(store.record_applied("dp-0", key.clone(), 1));
+        for probe in [
+            ProbeOutcome::WaitingForEndpoints,
+            ProbeOutcome::NoProbeRequired,
+            ProbeOutcome::Probed(true),
+        ] {
+            assert_eq!(status_of(&new_gw, &svc, probe).0, unassigned);
+        }
+
+        // Ready, but not reachable, or without an IP.
+        seed_ready_dp_endpoints(&store, "infra", "minkgw-gw", "svc-uid");
+        assert_eq!(
+            status_of(&new_gw, &svc, ProbeOutcome::Probed(false)).0,
+            unassigned
+        );
+        assert_eq!(
+            status_of(&new_gw, &svc_without_ip, ProbeOutcome::NoProbeRequired).0,
+            unassigned
+        );
+
+        let (answer, status) = status_of(&new_gw, &svc, ProbeOutcome::Probed(true));
+        assert_eq!(answer, ("True".into(), "Programmed".into(), 1));
+
+        // A running Gateway loses its last ready endpoint.
+        let mut running_gw = new_gw.clone();
+        running_gw.status = serde_json::from_value(status).ok();
+        store.service_ready_pods.clear();
+        assert_eq!(
+            status_of(&running_gw, &svc, ProbeOutcome::WaitingForEndpoints).0,
+            unassigned
+        );
+
+        // An edit makes it invalid while its data plane still has a config: it
+        // does not wait for an address.
+        let mut invalid_gw = serde_json::to_value(&running_gw).unwrap();
+        invalid_gw["spec"]["addresses"] = json!([{"type": "example.com/custom", "value": "a"}]);
+        let invalid_gw: Gateway = serde_json::from_value(invalid_gw).unwrap();
+        let rejected = match reconcile_gateway_pre(&invalid_gw, &store, DeploymentLookup::NotNeeded)
+            .unwrap()
+        {
+            GatewayPreReconcile::Continue(p) => p,
+            _ => panic!("expected Continue"),
+        };
+        assert!(!rejected.gw_accepted);
+        assert!(store.is_programmed_for(&key));
+        let post = reconcile_gateway_post(
+            &invalid_gw,
+            &store,
+            &rejected,
+            &tpl,
+            ProvisioningOutcome::NotAccepted,
+            ProbeOutcome::NoProbeRequired,
+        );
+        let programmed = post
+            .gateway_conditions
+            .iter()
+            .find(|c| c.type_ == "Programmed");
+        let programmed = programmed.unwrap();
+        assert_eq!(
+            (programmed.status.as_str(), programmed.reason.as_str()),
+            ("False", "Invalid")
+        );
+        assert_eq!(programmed.message, rejected.gw_message);
+
+        // Without a data plane, that is what the Gateway waits for first.
+        store.forget_data_plane("dp-0");
+        assert_eq!(
+            status_of(&running_gw, &svc, ProbeOutcome::WaitingForEndpoints).0,
+            ("False".into(), "Pending".into(), 0)
+        );
     }
 
     #[test]
