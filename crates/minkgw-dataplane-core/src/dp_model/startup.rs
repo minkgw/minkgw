@@ -39,6 +39,7 @@ use crate::config_receiver::{
 };
 use crate::l4_proxy::L4Config;
 use crate::listener_manager::Transport::{Tcp, Udp};
+use crate::metrics::ProxyMetrics;
 use crate::plan::{ListenerResolution, Plan, RequestFacts, plan_request, resolve_listener};
 use crate::readiness::Readiness;
 use crate::router::ProxySnapshot;
@@ -54,6 +55,13 @@ fn wall_time(ms: u64) -> SystemTime {
 /// The limits the MIP states, repeated here rather than read from production.
 const FIRST_CONFIG_LIMIT: u64 = 60_000;
 const REPORT_LIMIT: u64 = 5_000;
+
+thread_local! {
+    /// The metrics of the world that this thread replays. They hold the policy
+    /// epoch, and a new epoch rebuilds the TLS configs. A search replays a world
+    /// on each core, so with shared metrics one would see the policies of others.
+    static METRICS: Rc<ProxyMetrics> = Rc::new(ProxyMetrics::isolated().0);
+}
 
 /// The synthetic configs a controller may send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1012,6 +1020,7 @@ impl StartupHarness {
         };
         let controller = link.controller.clone();
         let (receiver_state, receiver_readiness) = (state.clone(), readiness.clone());
+        let metrics = METRICS.with(Rc::clone);
         let receiver = Box::pin(async move {
             let node = NodeIdentity {
                 node_id: "dp".into(),
@@ -1024,7 +1033,7 @@ impl StartupHarness {
                 &node,
                 &receiver_state,
                 &receiver_readiness,
-                crate::metrics::shared_metrics(),
+                &metrics,
             )
             .await;
         });
