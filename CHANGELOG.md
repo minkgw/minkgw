@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Security
 
 - **A less specific listener served the hostname of a rejected listener without its `ExternalAuth` filter:** if a listener with such a filter was rejected, for example because the filter names a protocol that is not supported, and another listener of the port covered its hostname with a wildcard or without a hostname, requests for the hostname went to the routes of that listener, without authorization. The rejected listener now keeps its hostname, and answers with an error. This also applies to a `ListenerSet` listener whose filter is valid and that was rejected for another reason, such as a certificate that it may not use.
+- **A client could supply an identity header that the authorization server left empty:** if a gRPC `ExternalAuth` server answered with an empty value for a header that it overwrites, such as `x-auth-groups` for a user without groups, the dataplane ignored the change, and the backend got the value that the client had sent. An overwrite with an empty value now removes the header, unless the server asks to keep it with `keep_empty_value`. So does one with a value that is not valid in HTTP.
 
 ### Fixed
 

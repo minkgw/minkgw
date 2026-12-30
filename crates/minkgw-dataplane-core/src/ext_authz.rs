@@ -187,30 +187,37 @@ pub enum HeaderAppendOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderMutationOp {
     pub name: HeaderName,
-    pub value: HeaderValue,
+    /// `None` if the authorization server sent no value that the gateway keeps.
+    /// An overwrite then removes the header: what the client sent under that
+    /// name must not pass for what the authorization server set.
+    pub value: Option<HeaderValue>,
     pub action: HeaderAppendOp,
 }
 
 /// Apply ordered [`HeaderMutationOp`] operations onto any [`HeaderSink`].
 pub fn apply_header_mutation_ops<H: HeaderSink>(ops: &[HeaderMutationOp], headers: &mut H) {
     for op in ops {
-        match op.action {
-            HeaderAppendOp::AppendIfExistsOrAdd => {
-                headers.append(op.name.clone(), op.value.clone());
+        match (op.action, &op.value) {
+            (HeaderAppendOp::AppendIfExistsOrAdd, Some(value)) => {
+                headers.append(op.name.clone(), value.clone());
             }
-            HeaderAppendOp::AddIfAbsent => {
+            (HeaderAppendOp::AddIfAbsent, Some(value)) => {
                 if headers.get(&op.name).is_none() {
-                    headers.insert(op.name.clone(), op.value.clone());
+                    headers.insert(op.name.clone(), value.clone());
                 }
             }
-            HeaderAppendOp::OverwriteIfExistsOrAdd => {
-                headers.insert(op.name.clone(), op.value.clone());
+            (HeaderAppendOp::OverwriteIfExistsOrAdd, Some(value)) => {
+                headers.insert(op.name.clone(), value.clone());
             }
-            HeaderAppendOp::OverwriteIfExists => {
+            (HeaderAppendOp::OverwriteIfExists, Some(value)) => {
                 if headers.get(&op.name).is_some() {
-                    headers.insert(op.name.clone(), op.value.clone());
+                    headers.insert(op.name.clone(), value.clone());
                 }
             }
+            (HeaderAppendOp::OverwriteIfExistsOrAdd | HeaderAppendOp::OverwriteIfExists, None) => {
+                headers.remove(&op.name);
+            }
+            (HeaderAppendOp::AppendIfExistsOrAdd | HeaderAppendOp::AddIfAbsent, None) => {}
         }
     }
 }
@@ -1112,16 +1119,31 @@ fn parse_header_mutation_ops(opts: &[HeaderValueOption]) -> Vec<HeaderMutationOp
     opts.iter()
         .filter_map(|opt| {
             let hv = opt.header.as_ref()?;
-            let name = parse_header_name(&hv.key)?;
-            let value = parse_header_value(hv, opt.keep_empty_value)?;
-            let action = resolve_append_action(opt);
-            Some(HeaderMutationOp {
-                name,
-                value,
-                action,
-            })
+            header_mutation_op(opt, hv, parse_header_name(&hv.key)?)
         })
         .collect()
+}
+
+/// The change that `opt` makes to the header `name`, or `None` if it makes none.
+fn header_mutation_op(
+    opt: &HeaderValueOption,
+    hv: &EnvoyHeaderValue,
+    name: HeaderName,
+) -> Option<HeaderMutationOp> {
+    let value = parse_header_value(hv, opt.keep_empty_value);
+    // The host is the one that the request was routed by. No request goes
+    // without one.
+    if value.is_none() && name == http::header::HOST {
+        return None;
+    }
+    if value.is_none() && !(hv.value.is_empty() && hv.raw_value.is_empty()) {
+        warn!("ExternalAuth sent a value for {name} that is not a valid header value");
+    }
+    Some(HeaderMutationOp {
+        name,
+        value,
+        action: resolve_append_action(opt),
+    })
 }
 
 fn is_authority_header_name(raw: &str) -> bool {
@@ -1166,14 +1188,7 @@ fn translate_ok_response(ok: OkHttpResponse, phase: AuthPhase) -> AuthDecision {
         let Some(name) = parse_request_header_name(&hv.key, phase) else {
             continue;
         };
-        let Some(value) = parse_header_value(hv, opt.keep_empty_value) else {
-            continue;
-        };
-        headers.push(HeaderMutationOp {
-            name,
-            value,
-            action: resolve_append_action(opt),
-        });
+        headers.extend(header_mutation_op(opt, hv, name));
     }
 
     let response_headers_to_add = parse_header_mutation_ops(&ok.response_headers_to_add);
@@ -1543,6 +1558,85 @@ mod tests {
         assert_eq!(http_req.protocol, "HTTP/2");
         assert_eq!(attrs.tls_session.unwrap().sni, "api.example.com");
         assert_eq!(attrs.source.unwrap().certificate, "CN=client.example.com");
+    }
+
+    /// What the client sent must not pass for what the authorization server
+    /// set, also when the server overwrites the header with nothing.
+    #[test]
+    fn an_overwrite_without_a_usable_value_removes_the_header() {
+        const APPEND: i32 = HeaderAppendAction::AppendIfExistsOrAdd as i32;
+        const ADD: i32 = HeaderAppendAction::AddIfAbsent as i32;
+        const OVERWRITE_OR_ADD: i32 = HeaderAppendAction::OverwriteIfExistsOrAdd as i32;
+        const OVERWRITE: i32 = HeaderAppendAction::OverwriteIfExists as i32;
+
+        for phase in [AuthPhase::PreRouting, AuthPhase::PostRouting] {
+            for (value, raw_value) in [("", vec![]), ("a\nb", vec![]), ("", b"a\0b".to_vec())] {
+                for (action, append, want) in [
+                    (OVERWRITE_OR_ADD, None, None),
+                    (OVERWRITE, None, None),
+                    // The deprecated `append`, and neither of the two.
+                    (APPEND, Some(false), None),
+                    (APPEND, None, None),
+                    // These do not replace what the client sent.
+                    (APPEND, Some(true), Some("admin")),
+                    (ADD, None, Some("admin")),
+                ] {
+                    let opt = |key| hv_opt(key, value, raw_value.clone(), action, append, false);
+                    let ok = OkHttpResponse {
+                        headers: vec![opt("x-auth-groups"), opt("x-not-sent"), opt(":authority")],
+                        response_headers_to_add: vec![opt("server")],
+                        ..Default::default()
+                    };
+                    let AuthDecision::Allow {
+                        request_mutations,
+                        response_headers_to_add,
+                    } = translate_ok_response(ok, phase)
+                    else {
+                        panic!("expected Allow");
+                    };
+                    let case = format!("{phase:?}, {value:?}, {raw_value:?}, {action}, {append:?}");
+
+                    let mut request = http::HeaderMap::new();
+                    request.insert("host", HeaderValue::from_static("app.example.com"));
+                    request.append("x-auth-groups", HeaderValue::from_static("admin"));
+                    request.append("x-auth-groups", HeaderValue::from_static("root"));
+                    request_mutations.apply(&mut request);
+                    let groups = request.get("x-auth-groups").map(|v| v.to_str().unwrap());
+                    assert_eq!(groups, want, "{case}");
+                    assert!(!request.contains_key("x-not-sent"), "{case}");
+                    assert_eq!(request["host"], "app.example.com", "{case}");
+
+                    let mut response = http::HeaderMap::new();
+                    response.insert("server", HeaderValue::from_static("admin"));
+                    apply_header_mutation_ops(&response_headers_to_add, &mut response);
+                    let server = response.get("server").map(|v| v.to_str().unwrap());
+                    assert_eq!(server, want, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A later value for the same header still counts.
+    #[test]
+    fn an_append_after_an_empty_overwrite_sets_only_its_own_value() {
+        let ok = OkHttpResponse {
+            headers: vec![
+                hv_opt("x-auth-groups", "", Vec::new(), 2, None, false),
+                hv_opt("x-auth-groups", "users", Vec::new(), 0, Some(true), false),
+            ],
+            ..Default::default()
+        };
+        let AuthDecision::Allow {
+            request_mutations, ..
+        } = translate_ok_response(ok, AuthPhase::PostRouting)
+        else {
+            panic!("expected Allow");
+        };
+        let mut request = http::HeaderMap::new();
+        request.insert("x-auth-groups", HeaderValue::from_static("admin"));
+        request_mutations.apply(&mut request);
+        let groups: Vec<_> = request.get_all("x-auth-groups").iter().collect();
+        assert_eq!(groups, ["users"]);
     }
 
     #[tokio::test]
@@ -1931,13 +2025,15 @@ mod tests {
             post_muts
                 .headers
                 .iter()
-                .any(|op| op.name == http::header::HOST && op.value == "evil.example.com")
+                .any(|op| op.name == http::header::HOST
+                    && op.value.as_ref().is_some_and(|v| v == "evil.example.com"))
         );
         assert!(
             post_muts
                 .headers
                 .iter()
-                .any(|op| op.name == http::header::HOST && op.value == "evil2.example.com")
+                .any(|op| op.name == http::header::HOST
+                    && op.value.as_ref().is_some_and(|v| v == "evil2.example.com"))
         );
         assert_eq!(
             post_muts

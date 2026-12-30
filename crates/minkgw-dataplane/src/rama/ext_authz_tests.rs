@@ -2003,6 +2003,31 @@ async fn raw_upstream_bytes_after_auth_of(
     raw
 }
 
+/// A user without groups: the authorization server overwrites the client's
+/// `X-Auth-Groups` with an empty value. The backend must not see the client's.
+#[tokio::test]
+async fn an_empty_identity_header_from_the_auth_server_replaces_the_clients() {
+    for pre_routing in [true, false] {
+        let ok = OkHttpResponse {
+            headers: vec![
+                envoy_hv("x-auth-user", "alice", Some(false)),
+                envoy_hv("x-auth-groups", "", Some(false)),
+            ],
+            ..Default::default()
+        };
+        let raw = raw_upstream_bytes_after_auth_of(
+            pre_routing,
+            ok,
+            &[("x-auth-user", "root"), ("x-auth-groups", "admin")],
+        )
+        .await;
+        let raw = String::from_utf8(raw).unwrap().to_ascii_lowercase();
+        assert!(raw.contains("x-auth-user: alice\r\n"), "{raw}");
+        assert!(!raw.contains("root"), "{raw}");
+        assert!(!raw.contains("admin"), "{raw}");
+    }
+}
+
 /// `Connection` names the client's own hop-by-hop headers. It must not reach
 /// what the authorization server set afterwards: a client could otherwise have
 /// the identity header or the exchanged credential removed from a request

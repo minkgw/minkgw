@@ -13250,6 +13250,9 @@ kinds: None,
                         tls_cert_refs: vec![],
                         tls_mode: None,
                         external_auth_filters: vec![ExternalAuthFilterState {
+                            service_namespace: "infra".to_string(),
+                            service_name: "auth".to_string(),
+                            port: 9000,
                             fail_closed_invalid: false,
                             ..ExternalAuthFilterState::fail_closed_sentinel()
                         }],
@@ -13510,6 +13513,16 @@ kinds: None,
         assert!(
             listener_names.contains(&"rejected-with-valid-auth"),
             "a rejected listener with an auth filter keeps its hostname, whatever it was rejected for"
+        );
+        let has_valid_auth = |l: &&minkgw_types::Listener| {
+            l.name == "rejected-with-valid-auth" && !l.external_auth_filters[0].fail_closed_invalid
+        };
+        assert!(cfg.listeners.iter().any(|l| has_valid_auth(&l)));
+        assert!(
+            cfg.routes
+                .iter()
+                .all(|r| r.listener_name != "rejected-with-valid-auth"),
+            "it only denies its hostname"
         );
         assert!(
             !listener_names.contains(&"conflicted-auth"),
