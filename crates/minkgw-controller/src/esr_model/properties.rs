@@ -21,6 +21,7 @@
 //! - Condition `lastTransitionTime` stays unchanged for unchanged `(scope,
 //!   type, status)` conditions and advances appropriately on transitions and
 //!   newly added conditions across every controller `/status` write.
+//! - Every Gateway `/status` write with `Programmed=True` also has an address.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +68,34 @@ pub(crate) fn check_mounted_key_kept(before: &Sim, after: &Sim) -> Result<(), St
             return Err(format!(
                 "MOUNTED KEY: Secret {}/{} is withdrawn before the rollout has finished",
                 secret.1, secret.2
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every Gateway `/status` write that leaves it `Programmed=True` also leaves it
+/// an address: who waits for the condition reads the address next (#137).
+pub(crate) fn check_programmed_has_address(
+    after: &Cluster,
+    writes: &[(ObjKey, Option<String>)],
+) -> Result<(), String> {
+    for (key, sub) in writes {
+        if key.0 != "gateways" || sub.as_deref() != Some("status") {
+            continue;
+        }
+        let Some(status) = after.objects.get(key).map(|gw| &gw["status"]) else {
+            continue;
+        };
+        let mut conditions = status["conditions"].as_array().into_iter().flatten();
+        let programmed = conditions.any(|c| c["type"] == "Programmed" && c["status"] == "True");
+        let has_address = status["addresses"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        if programmed && !has_address {
+            return Err(format!(
+                "PROGRAMMED WITHOUT ADDRESS: {}/{}/{} has status {status}",
+                key.0, key.1, key.2
             ));
         }
     }

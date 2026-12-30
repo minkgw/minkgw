@@ -11,7 +11,9 @@ use super::api_server::{
 use super::checker::{
     Outcome, Report, assert_converges, check, check_reduced, check_sim, check_sim_with_mode,
 };
-use super::explorer::{MAX_STATES, ReductionMode, budget, replay};
+use super::explorer::{
+    ExploreResult, MAX_STATES, ReductionMode, budget, explore_with_mode, replay,
+};
 use super::mutations;
 use super::scheduler::{Harness, Sim, Step, finished_rollout};
 use super::world::{
@@ -1541,6 +1543,96 @@ fn endpoint_slice_model_step_and_cache_then_wake_gateway() {
     assert!(sim.store.service_ready_pods.is_empty());
     assert!(sim.store.service_slice_endpoints.is_empty());
     assert!(sim.store.endpointslice_service.is_empty());
+}
+
+/// A settled, programmed Gateway whose data plane keeps its config, while the
+/// only EndpointSlice of its dataplane Service may be deleted. The slice comes
+/// back by `Step::Endpoints`.
+fn programmed_gateway_losing_its_endpoints(h: &Harness) -> Sim {
+    // Nothing answers a TCP probe here, and a UDP listener needs none.
+    let mut gateway = gateway_object();
+    gateway["spec"]["listeners"][0]["protocol"] = json!("UDP");
+    let mut sim = settled_world(h, &[(gw_key(), gateway)], 1);
+
+    // The API server gives the dataplane Service its IP.
+    let is_dataplane_service = |k: &&ObjKey| k.0 == "services" && k.1 == "infra";
+    let service = sim.cluster.objects.keys().find(is_dataplane_service);
+    let service = service.expect("dataplane Service").clone();
+    let mut object = (*sim.cluster.objects[&service]).clone();
+    object["spec"]["clusterIP"] = json!("10.96.0.10");
+    sim.cluster.put(service.clone(), object);
+
+    let gw = NamespacedName {
+        namespace: gw_key().1,
+        name: gw_key().2,
+    };
+    let applied = &sim.store.compiled_fingerprint;
+    applied.store(1, std::sync::atomic::Ordering::Release);
+    sim.store.set_compiled_slice(&gw, 1);
+    assert!(sim.store.record_applied("dp-0", gw, 1));
+    sim.run_to_rest(h);
+
+    let slice = format!("{}-eps", service.2);
+    sim.allowed_actions = vec![UserAction::delete((
+        "endpointslices".into(),
+        service.1,
+        slice,
+    ))];
+    sim
+}
+
+/// `Programmed` and the number of addresses in the status of Gateway `infra/gw`.
+fn programmed_and_addresses(sim: &Sim) -> (String, String, usize) {
+    let status = &sim.cluster.objects[&gw_key()]["status"];
+    let conditions = status["conditions"].as_array().expect("conditions");
+    let programmed = conditions.iter().find(|c| c["type"] == "Programmed");
+    let programmed = programmed.expect("a Programmed condition");
+    let text = |field: &str| programmed[field].as_str().expect("a string").to_string();
+    let addresses = status["addresses"].as_array().map_or(0, Vec::len);
+    (text("status"), text("reason"), addresses)
+}
+
+/// A Gateway is never `Programmed=True` without an address (#137), also when it
+/// loses its last ready endpoint, and is programmed again once that is back.
+#[test]
+fn programmed_gateway_always_has_an_address() {
+    let h = Harness::new();
+    let initial = programmed_gateway_losing_its_endpoints(&h);
+    let programmed = ("True".to_string(), "Programmed".to_string(), 1);
+    let unassigned = ("False".to_string(), "AddressNotAssigned".to_string(), 0);
+    assert_eq!(programmed_and_addresses(&initial), programmed);
+
+    let seen = std::cell::RefCell::new(BTreeSet::new());
+    let record = |sim: &Sim| {
+        seen.borrow_mut().insert(programmed_and_addresses(sim));
+        Ok(())
+    };
+    // The fresh controller of the convergence check has no data plane, so only
+    // the step properties and the end of the run are judged.
+    let explored = explore_with_mode(
+        initial.fork(),
+        &h,
+        MAX_STATES,
+        Some(&record),
+        ReductionMode::Full,
+    );
+    let ExploreResult::Complete(graph) = explored else {
+        panic!("the state cap was hit");
+    };
+    let violation = graph.invariant_violation.map(|v| v.message);
+    assert_eq!(violation, None);
+    let seen = seen.into_inner();
+    assert_eq!(
+        seen,
+        BTreeSet::from([programmed.clone(), unassigned]),
+        "both must be reached, and nothing else"
+    );
+
+    let mut sim = initial;
+    let delete = sim.allowed_actions[0].clone();
+    sim.apply(&Step::User(delete), &h);
+    sim.run_to_rest(&h);
+    assert_eq!(programmed_and_addresses(&sim), programmed);
 }
 
 /// Fast-tier controller restart check: 3-kind empty cluster with a restart
