@@ -324,9 +324,9 @@ fn an_upgrade_leads_past_no_filter() {
         "sent to 10.0.0.1 by a offering [] [] []",
         "sent to 10.0.0.2 by a offering [] [] []",
         "sent to 10.0.0.4 by b offering [] [] []",
-        r#"got 101 by a with ["a"]"#,
+        r#"got 101 by a with ["a", "a"]"#,
         "got 101 by b with []",
-        r#"got 200 by a with ["a"]"#,
+        r#"got 200 by a with ["a", "a"]"#,
         "got 200 by b with []",
         "got 503 by b with []",
         "got 403 with []",
@@ -336,9 +336,9 @@ fn an_upgrade_leads_past_no_filter() {
     }
     let http = |kind: &&String| kind.contains("h2c") || kind.contains("AAMA");
     assert_eq!(kinds.iter().filter(http).count(), 0, "{kinds:?}");
-    let reloaded_in_tunnel = found.edges().any(|(key, step, ..)| {
-        matches!(step, RequestStep::Publish) && key.to_string().contains("Switched")
-    });
+    let reloaded_in_tunnel = found
+        .edges()
+        .any(|(key, step, ..)| matches!(step, RequestStep::Publish) && key.has_open_tunnel());
     assert!(
         reloaded_in_tunnel,
         "no config changes while a tunnel is open"

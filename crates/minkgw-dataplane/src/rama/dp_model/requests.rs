@@ -76,8 +76,8 @@ const BODY: &str = "ok";
 const USER: &str = "x-auth-user";
 /// The host and the scheme that a backend is told the client used.
 const ORIGIN: [&str; 2] = ["x-forwarded-proto", "x-forwarded-host"];
-/// The header that an authorization server sets on the response to a request it
-/// allows.
+/// The header that an authorization server adds to the response to a request it
+/// allows, so that the client gets one from each filter.
 const SESSION: &str = "x-session";
 /// The headers of a request that ask for an upgrade.
 const UPGRADE: [&str; 3] = ["connection", "upgrade", "http2-settings"];
@@ -127,6 +127,13 @@ pub(super) struct Auth {
     pub(super) route: bool,
 }
 
+impl Auth {
+    /// How many filters check a request.
+    fn filters(self) -> usize {
+        usize::from(self.listener) + usize::from(self.route)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Requests {
     pub(super) name: &'static str,
@@ -159,7 +166,7 @@ pub(super) struct Requests {
     pub(super) open_wildcard: bool,
     /// The protocols that each request, in turn, asks to upgrade to, and those
     /// of them that a backend may be offered. If there are any, the
-    /// authorization servers set `x-session` on the responses to what they allow.
+    /// authorization servers add an `x-session` to the responses to what they allow.
     pub(super) offers: &'static [(&'static str, Option<&'static str>)],
 }
 
@@ -196,13 +203,12 @@ impl Requests {
         }
     }
 
-    /// How the event of a response names its sessions: that of the authorization
-    /// server of `kind`, if one has allowed the request.
-    fn session(&self, kind: Kind, allowed: bool) -> String {
+    /// How the event of a response names its sessions: one of the authorization
+    /// server of `kind` for each of the `allowed` filters that let the request pass.
+    fn session(&self, kind: Kind, allowed: usize) -> String {
         match self.offers {
             [] => String::new(),
-            _ if allowed => sessions(&[kind.name()]),
-            _ => sessions(&[]),
+            _ => sessions(&vec![kind.name(); allowed]),
         }
     }
 
@@ -425,6 +431,14 @@ pub(super) struct RequestKey {
     violated: bool,
 }
 
+impl RequestKey {
+    /// Whether a client has a tunnel to a backend.
+    pub(super) fn has_open_tunnel(&self) -> bool {
+        let mut in_flight = self.requests.iter().flatten();
+        in_flight.any(|request| matches!(request.phase, Phase::Switched { .. }))
+    }
+}
+
 impl fmt::Display for RequestKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -497,7 +511,7 @@ impl Account {
                     self.requests.push(None);
                     let n = self.requests.len() - 1;
                     let status = if refused { 400 } else { 404 };
-                    let session = world.session(kind, false);
+                    let session = world.session(kind, 0);
                     return vec![
                         format!("r{n} got {status}{session}"),
                         format!("r{n} is complete"),
@@ -523,7 +537,7 @@ impl Account {
         let name = request.kind.name();
         let auth = world.auth(request.kind);
         // Once a backend has the request, every filter has allowed it.
-        let session = world.session(request.kind, auth.listener || auth.route);
+        let session = world.session(request.kind, auth.filters());
         match answered {
             RequestStep::Arrive | RequestStep::Allow(_) => {
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
@@ -538,7 +552,7 @@ impl Account {
                 *self.in_flight(n) = None;
                 // The listener's filter has allowed what the route's denies.
                 let allowed = request.phase == Phase::RouteAuth && auth.listener;
-                let session = world.session(request.kind, allowed);
+                let session = world.session(request.kind, usize::from(allowed));
                 vec![
                     format!("r{n} got 403{session}"),
                     format!("r{n} is complete"),
@@ -629,8 +643,8 @@ impl Drop for Unfinished {
 }
 
 /// An authorization server that answers when the script says so, and sets
-/// `x-auth-user` on what it allows if the world's `names_user`, and `x-session` on
-/// the response if the world has `offers`. It reports a check that the dataplane
+/// `x-auth-user` on what it allows if the world's `names_user`, and adds an
+/// `x-session` to the response if the world has `offers`. It reports a check that the dataplane
 /// gives up.
 fn auth_server(
     kind: Kind,
@@ -655,7 +669,7 @@ fn auth_server(
             put(&answers, request, answer);
             let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
             let user = sets_user.then(|| envoy_hv(USER, "checked", Some(false)));
-            let session = sets_session.then(|| envoy_hv(SESSION, kind.name(), Some(false)));
+            let session = sets_session.then(|| envoy_hv(SESSION, kind.name(), Some(true)));
             let answer = match answered.await {
                 Ok(true) => ok_response(OkHttpResponse {
                     headers: Vec::from_iter(user),
