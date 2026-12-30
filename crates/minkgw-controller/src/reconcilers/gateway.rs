@@ -27,50 +27,29 @@ pub fn dataplane_template() -> &'static super::provisioner::DataplaneTemplate {
     TEMPLATE.get_or_init(super::provisioner::DataplaneTemplate::from_env)
 }
 
-/// Check if two hostnames overlap according to Gateway API rules.
-///
-/// - (None, _) or (_, None) => true (empty hostname = match all)
-/// - Same string => true
-/// - Wildcard: *.example.com overlaps with foo.example.com (and vice versa)
-pub fn hostnames_overlap(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (None, _) | (_, None) => true,
-        (Some(a), Some(b)) => super::hostname_matches(a, b),
-    }
-}
-
-/// Detect hostname conflicts among listeners on the same port+protocol.
+/// Detect listeners that are not distinct: those with the same port, protocol
+/// and hostname. An exact hostname and a wildcard that covers it are distinct,
+/// and the more specific one gets the request.
 ///
 /// Input: Vec of (name, port, protocol, hostname)
 /// Returns map of listener_name -> conflicted (true = has conflict)
 pub fn detect_listener_conflicts(
     listeners: &[(String, u16, String, Option<String>)],
 ) -> HashMap<String, bool> {
-    let mut results: HashMap<String, bool> = HashMap::new();
-
-    // Group by (port, protocol) → [(listener name, hostname)]
-    type Groups<'a> = HashMap<(u16, &'a str), Vec<(&'a str, Option<&'a str>)>>;
+    type Groups<'a> = HashMap<(u16, &'a str, &'a str), Vec<&'a str>>;
     let mut groups: Groups<'_> = HashMap::new();
     for (name, port, protocol, hostname) in listeners {
         groups
-            .entry((*port, protocol.as_str()))
+            .entry((*port, protocol, hostname.as_deref().unwrap_or_default()))
             .or_default()
-            .push((name.as_str(), hostname.as_deref()));
+            .push(name);
     }
-
-    // Check each group for hostname conflicts
-    for members in groups.values() {
-        for (i, (name_a, host_a)) in members.iter().enumerate() {
-            for (name_b, host_b) in members.iter().skip(i + 1) {
-                if hostnames_overlap(*host_a, *host_b) {
-                    results.insert(name_a.to_string(), true);
-                    results.insert(name_b.to_string(), true);
-                }
-            }
-        }
-    }
-
-    results
+    groups
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .flatten()
+        .map(|name| (name.to_string(), true))
+        .collect()
 }
 
 /// Evaluate a Gateway resource against its GatewayClass and listener rules.
@@ -2900,65 +2879,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 -----END PRIVATE KEY-----
 ";
 
-    // --- hostnames_overlap tests ---
-
-    #[test]
-    fn test_hostnames_overlap_same() {
-        assert!(hostnames_overlap(Some("example.com"), Some("example.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_different() {
-        assert!(!hostnames_overlap(Some("example.com"), Some("other.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_match() {
-        assert!(hostnames_overlap(
-            Some("*.example.com"),
-            Some("foo.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_reverse() {
-        assert!(hostnames_overlap(
-            Some("foo.example.com"),
-            Some("*.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_no_match() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("bar.other.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_left() {
-        assert!(hostnames_overlap(None, Some("foo.example.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_right() {
-        assert!(hostnames_overlap(Some("foo.example.com"), None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_both_none() {
-        assert!(hostnames_overlap(None, None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_does_not_match_wildcard_different_domain() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("*.other.com")
-        ));
-    }
-
     // --- detect_listener_conflicts tests ---
 
     #[test]
@@ -3002,41 +2922,33 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(conflicts.is_empty());
     }
 
+    /// Gateway API: listeners with different hostnames on a port are distinct.
     #[test]
-    fn test_conflict_wildcard_overlap() {
-        let listeners = vec![
+    fn test_no_conflict_between_hostnames_of_different_specificity() {
+        let listener = |name: &str, hostname: Option<&str>| {
             (
-                "l1".to_string(),
+                name.to_string(),
                 80,
                 "HTTP".to_string(),
-                Some("*.example.com".to_string()),
-            ),
-            (
-                "l2".to_string(),
-                80,
-                "HTTP".to_string(),
-                Some("foo.example.com".to_string()),
-            ),
+                hostname.map(str::to_string),
+            )
+        };
+        let distinct = [
+            listener("any", None),
+            listener("wildcard", Some("*.example.com")),
+            listener("narrow-wildcard", Some("*.foo.example.com")),
+            listener("exact", Some("a.foo.example.com")),
         ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
-    }
+        assert!(detect_listener_conflicts(&distinct).is_empty());
 
-    #[test]
-    fn test_conflict_none_hostname_with_specific() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), None),
-            (
-                "l2".to_string(),
-                80,
-                "HTTP".to_string(),
-                Some("example.com".to_string()),
-            ),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
+        // No hostname and an empty one are the same.
+        let conflicts = detect_listener_conflicts(&[
+            listener("any", None),
+            listener("empty", Some("")),
+            listener("exact", Some("a.foo.example.com")),
+        ]);
+        assert_eq!(conflicts.len(), 2);
+        assert!(conflicts["any"] && conflicts["empty"]);
     }
 
     #[test]
@@ -3331,6 +3243,133 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let conflict_cond = conds_l1.iter().find(|c| c.type_ == "Conflicted").unwrap();
         assert_eq!(conflict_cond.status, "True");
         assert_eq!(conflict_cond.reason, "HostnameConflict");
+    }
+
+    /// A listener whose `ExternalAuth` filter is rejected keeps its hostname
+    /// from a less specific listener of the port, which has no such filter.
+    #[test]
+    fn a_rejected_auth_listener_is_not_bypassed_through_a_wildcard_listener() {
+        use crate::reconcilers::http_route::bind_to_parents;
+        use minkgw_dataplane_core::config_receiver::build_listener_buckets_from_proto_with_listeners;
+        use minkgw_dataplane_core::router::select_listener_bucket;
+
+        for (protocol, filter_accepted) in [("GRPC", true), ("HTTP", false)] {
+            for wildcard in [Some("*.example.com"), None] {
+                let store = make_store_with_class();
+                store.service_port_map.insert(
+                    crate::store::ServiceKey {
+                        namespace: "default".into(),
+                        name: "auth".into(),
+                        port: 9000,
+                    },
+                    9000,
+                );
+                let mut admin = make_listener_spec("admin", 80, "HTTP", Some("admin.example.com"));
+                admin.filters = serde_json::from_value(serde_json::json!({
+                    "requests": [{
+                        "type": "ExternalAuth",
+                        "externalAuth": {
+                            "protocol": protocol,
+                            "backendRef": {"name": "auth", "port": 9000}
+                        }
+                    }]
+                }))
+                .unwrap();
+                let listeners = [admin, make_listener_spec("shared", 80, "HTTP", wildcard)];
+                let (state, conditions, _) = evaluate_gateway(
+                    "gw",
+                    "default",
+                    1,
+                    "my-class",
+                    &listeners,
+                    &GatewayTlsState::default(),
+                    None,
+                    None,
+                    &store,
+                );
+                assert_eq!(state.listeners[0].accepted, filter_accepted);
+                assert!(state.listeners[1].accepted);
+                for (name, conditions, _) in &conditions {
+                    let conflicted = conditions.iter().find(|c| c.type_ == "Conflicted");
+                    assert_eq!(conflicted.unwrap().status, "False", "{name}");
+                }
+                store.gateways.insert(
+                    NamespacedName {
+                        namespace: "default".into(),
+                        name: "gw".into(),
+                    },
+                    state,
+                );
+
+                let route = |host: &str, backend: &str| crate::store::HTTPRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec![host.into()],
+                    parent_refs: bind_to_parents(
+                        RouteKind::Http,
+                        &[serde_json::from_value(serde_json::json!({"name": "gw"})).unwrap()],
+                        "default",
+                        None,
+                        &[host.to_string()],
+                        &store,
+                    ),
+                    rules: vec![crate::store::HTTPRouteRuleState {
+                        matches: vec![crate::store::HTTPRouteMatchState {
+                            path: Some(("/".into(), "Prefix".into())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![crate::store::BackendRefState {
+                            namespace: "default".into(),
+                            name: backend.into(),
+                            port: 80,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                };
+                for name in ["admin", "open"] {
+                    store.http_routes.insert(
+                        NamespacedName {
+                            namespace: "default".into(),
+                            name: name.into(),
+                        },
+                        route(&format!("{name}.example.com"), name),
+                    );
+                }
+
+                let config = crate::compiler::compile_config(&store);
+                let (by_port, _) = build_listener_buckets_from_proto_with_listeners(
+                    &config.routes,
+                    &config.listeners,
+                );
+                let served = |host: &str| {
+                    let bucket = select_listener_bucket(host, &by_port[&80]).unwrap();
+                    let route =
+                        bucket.match_request(host, "/", "GET", &http::HeaderMap::new(), None);
+                    (
+                        bucket.external_auth_filters.len(),
+                        route.map(|r| r.service_name.to_string()),
+                    )
+                };
+                let case = format!("{protocol} next to {wildcard:?}");
+                let (filters, backend) = served("admin.example.com");
+                assert_eq!(filters, 1, "{case}: served without the auth filter");
+                assert_eq!(backend.is_some(), filter_accepted, "{case}");
+                // The other hostnames of the port are served as before.
+                assert_eq!(
+                    served("open.example.com"),
+                    (0, Some("open".into())),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]

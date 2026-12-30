@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **A less specific listener served the hostname of a rejected listener without its `ExternalAuth` filter:** if a listener with such a filter was rejected, for example because the filter names a protocol that is not supported, and another listener of the port covered its hostname with a wildcard or without a hostname, requests for the hostname went to the routes of that listener, without authorization. The rejected listener now keeps its hostname, and answers with an error. This also applies to a `ListenerSet` listener whose filter is valid and that was rejected for another reason, such as a certificate that it may not use.
+
+### Fixed
+
+- Listeners of a Gateway that share a port no longer report `Conflicted=True` if one has a more specific hostname than the other, such as `admin.example.com` next to `*.example.com` or next to no hostname. Only listeners with the same port, protocol and hostname conflict.
+
 ## [0.9.0] - 2026-12-30
 
 > **Upgrade notes:** the config stream schema is unchanged from `0.8.0`, and no chart value was removed or has a new default. Upgrade in place with `helm upgrade`. Fixes are in both images: if your values pin `controller.image.tag` or `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove both. From `0.8.2` or earlier, also follow the upgrade notes of the releases in between.

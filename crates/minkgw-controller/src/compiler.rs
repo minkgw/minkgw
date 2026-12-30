@@ -742,13 +742,13 @@ fn compile_parents(
     {
         {
             let listener = &listener;
-            let has_fail_closed_auth = !listener.conflicted
+            // A rejected listener with auth filters is sent too. It gets no
+            // routes, but keeps its hostname from a less specific listener of
+            // the port, which would serve it without those filters.
+            let denies_its_hostname = !listener.conflicted
                 && matches!(listener.protocol.as_str(), "HTTP" | "HTTPS")
-                && listener
-                    .external_auth_filters
-                    .iter()
-                    .any(|f| f.fail_closed_invalid);
-            if listener.accepted || has_fail_closed_auth {
+                && !listener.external_auth_filters.is_empty();
+            if listener.accepted || denies_its_hostname {
                 // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
                 // unless active TLS policy enforce blocks the leaf/chain SPKI.
                 let cert = if !listener.tls_cert_blocked
@@ -13233,6 +13233,28 @@ kinds: None,
                         external_auth_filters: vec![ExternalAuthFilterState::fail_closed_sentinel()],
                         tls_cert_blocked: false,
                     },
+                    // Rejected for another reason than its auth filter.
+                    ListenerState {
+                        name: "rejected-with-valid-auth".to_string(),
+                        port: 80,
+                        protocol: "HTTP".to_string(),
+                        hostname: Some("other.example.com".to_string()),
+                        accepted: false,
+                        conflicted: false,
+                        resolved_refs: false,
+                        allowed_routes: AllowedRoutesState {
+                            namespaces_from: "Same".to_string(),
+                            namespace_selector: None,
+                            kinds: None,
+                        },
+                        tls_cert_refs: vec![],
+                        tls_mode: None,
+                        external_auth_filters: vec![ExternalAuthFilterState {
+                            fail_closed_invalid: false,
+                            ..ExternalAuthFilterState::fail_closed_sentinel()
+                        }],
+                        tls_cert_blocked: false,
+                    },
                     ListenerState {
                         name: "conflicted-auth".to_string(),
                         port: 80,
@@ -13484,6 +13506,10 @@ kinds: None,
         assert!(
             listener_names.contains(&"bad-auth"),
             "non-conflicted fail-closed Gateway listener must compile to block wildcard fallthrough"
+        );
+        assert!(
+            listener_names.contains(&"rejected-with-valid-auth"),
+            "a rejected listener with an auth filter keeps its hostname, whatever it was rejected for"
         );
         assert!(
             !listener_names.contains(&"conflicted-auth"),
