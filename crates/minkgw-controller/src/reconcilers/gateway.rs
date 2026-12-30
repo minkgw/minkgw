@@ -166,7 +166,7 @@ fn gateway_programmed_condition(
         (
             false,
             "AddressNotAssigned",
-            "No address assigned: no data plane is reachable through the Gateway's Service yet"
+            "No address assigned: the Gateway's Service has no IP or no reachable data plane yet"
                 .to_string(),
         )
     } else {
@@ -1827,7 +1827,9 @@ pub(crate) fn reconcile_gateway_post(
                 });
             store.refresh_policy_pending_pods();
             TLS_POLICY_METRICS.remove_pending_pods(namespace, name);
-            // A Gateway that is not accepted gets no dataplane and therefore no address.
+            // A Gateway that is not accepted gets no dataplane and therefore no
+            // address. One from before may still run and report its config.
+            programmed_failure = Some(("Invalid", prepared.gw_message.clone()));
             Vec::new()
         }
         ProvisioningOutcome::StaticAddressUnusable(msg) => {
@@ -8784,6 +8786,38 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             status_of(&running_gw, &svc, ProbeOutcome::WaitingForEndpoints).0,
             unassigned
         );
+
+        // An edit makes it invalid while its data plane still has a config: it
+        // does not wait for an address.
+        let mut invalid_gw = serde_json::to_value(&running_gw).unwrap();
+        invalid_gw["spec"]["addresses"] = json!([{"type": "example.com/custom", "value": "a"}]);
+        let invalid_gw: Gateway = serde_json::from_value(invalid_gw).unwrap();
+        let rejected = match reconcile_gateway_pre(&invalid_gw, &store, DeploymentLookup::NotNeeded)
+            .unwrap()
+        {
+            GatewayPreReconcile::Continue(p) => p,
+            _ => panic!("expected Continue"),
+        };
+        assert!(!rejected.gw_accepted);
+        assert!(store.is_programmed_for(&key));
+        let post = reconcile_gateway_post(
+            &invalid_gw,
+            &store,
+            &rejected,
+            &tpl,
+            ProvisioningOutcome::NotAccepted,
+            ProbeOutcome::NoProbeRequired,
+        );
+        let programmed = post
+            .gateway_conditions
+            .iter()
+            .find(|c| c.type_ == "Programmed");
+        let programmed = programmed.unwrap();
+        assert_eq!(
+            (programmed.status.as_str(), programmed.reason.as_str()),
+            ("False", "Invalid")
+        );
+        assert_eq!(programmed.message, rejected.gw_message);
 
         // Without a data plane, that is what the Gateway waits for first.
         store.forget_data_plane("dp-0");
