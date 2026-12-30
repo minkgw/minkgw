@@ -1837,6 +1837,10 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
             }
             "HTTPS" => {
                 l4.https_ports.insert(port);
+                l4.https_hostnames
+                    .entry(port)
+                    .or_default()
+                    .push(listener.hostname.clone());
             }
             "TLS" => {
                 l4.tls_ports.insert(port);
@@ -9899,6 +9903,74 @@ mod tests {
                 assert_eq!(service, "tls-oldest");
             }
             other => panic!("expected Passthrough, got {other:?}"),
+        }
+    }
+
+    /// The most specific listener of a port gets a name, whether it is an HTTPS
+    /// or a TLS listener. At the same specificity it is the TLS listener.
+    #[test]
+    fn a_tls_listener_does_not_take_names_of_more_specific_https_listeners() {
+        use crate::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+
+        let listener = |protocol: &str, port: u32, hostname: &str| minkgw_types::Listener {
+            name: format!("{protocol}-{port}-{hostname}"),
+            port,
+            protocol: protocol.into(),
+            hostname: hostname.into(),
+            ..Default::default()
+        };
+        let decide = |https: &[&str], tls: &str, routed: bool, sni: &str| {
+            let mut listeners = vec![
+                listener("TLS", 443, tls),
+                // Another port has no say.
+                listener("HTTPS", 8443, sni),
+            ];
+            listeners.extend(https.iter().map(|h| listener("HTTPS", 443, h)));
+            let route = minkgw_types::TlsPassthroughRoute {
+                sni_hostnames: vec![tls.into()],
+                route_hostnames: vec![tls.into()],
+                backend_namespace: "tenant".into(),
+                backend_service: "tenant".into(),
+                backend_port: 443,
+                listener_name: "tls".into(),
+                listener_hostname: tls.into(),
+                tls_mode: "Passthrough".into(),
+                listener_port: 443,
+                ..Default::default()
+            };
+            let config = minkgw_types::CompiledConfig {
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                version: 1,
+                listeners,
+                tls_passthrough_listener_hostnames: vec![tls.into()],
+                tls_passthrough_routes: if routed { vec![route] } else { vec![] },
+                ..Default::default()
+            };
+            let l4 = build_l4_config_from_proto(&config).unwrap();
+            match sni_mux_decision_for_port(&l4, Some(sni), 443) {
+                MuxDecision::Terminate => "https",
+                MuxDecision::Passthrough { .. } | MuxDecision::Reject => "tls",
+                other => panic!("{other:?}"),
+            }
+        };
+        let shop = "shop.example.com";
+        for routed in [true, false] {
+            for (https, tls, expected) in [
+                (&[shop][..], "*.example.com", "https"),
+                (&["*.example.com", shop], "*.example.com", "https"),
+                (&["*.example.com"], "*.com", "https"),
+                (&["*.example.com"], "*.example.com", "tls"),
+                (&["*.example.com"], shop, "tls"),
+                (&["other.example.com"], "*.example.com", "tls"),
+                (&[""], "*.example.com", "tls"),
+                (&[shop], shop, "tls"),
+            ] {
+                assert_eq!(
+                    decide(https, tls, routed, shop),
+                    expected,
+                    "HTTPS {https:?}, TLS {tls:?}, routed: {routed}"
+                );
+            }
         }
     }
 

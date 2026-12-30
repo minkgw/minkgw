@@ -259,12 +259,12 @@ flowchart TD
 The decision logic in `sni_mux_decision()`:
 
 1. If no SNI is present, hand the connection to the HTTPS service (Terminate).
-2. Find the most specific TLS listener whose hostname matches the SNI. Specificity scoring: exact hostname = 1000, wildcard = (number of dots + 2), empty (match-all) = 1.
+2. Find the most specific TLS listener whose hostname matches the SNI. Specificity scoring: exact hostname = 1000, wildcard = (number of dots + 2), empty (match-all) = 1. If an HTTPS listener of the port matches with a higher score, it gets the connection (Terminate).
 3. If a listener matches, look up a route within that listener's scope (exact hostname first, then wildcard).
 4. If route found on a Passthrough listener: proxy bidirectionally to the backend. The TLS is never decrypted.
 5. If route found on a Terminate listener: perform TLS termination using the listener's certificate (from the Gateway's Secret reference), then forward to the backend — originating upstream TLS with CA, hostname, and SAN verification (plus any Gateway backend client certificate) when a valid `BackendTLSPolicy` targets the backend, failing closed without plaintext fallback when the policy is invalid, or proxying plaintext TCP when no policy applies. This is for TLSRoute with mode=Terminate.
 6. If a listener matches but no route exists: reject (drop the connection). This prevents TLS passthrough listeners from leaking traffic to the HTTPS handler.
-7. If no listener matches at all: hand the connection to the HTTPS service. This handles HTTPS traffic for HTTPRoutes and GRPCRoutes.
+7. If no TLS listener matches at all: hand the connection to the HTTPS service. This handles HTTPS traffic for HTTPRoutes and GRPCRoutes.
 
 ### HTTPS hand-off (no loopback hop)
 

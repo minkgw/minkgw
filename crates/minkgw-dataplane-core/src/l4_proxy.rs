@@ -446,6 +446,9 @@ pub struct L4Config {
     /// Ports with at least one HTTPS Gateway listener. Connections go through
     /// the SNI decision (TLS passthrough / TLSRoute terminate / HTTPS hand-off).
     pub https_ports: std::collections::BTreeSet<u16>,
+    /// Port -> hostnames of its HTTPS Gateway listeners. A TLS listener of the
+    /// port gets only the names that none of them claims more specifically.
+    pub https_hostnames: HashMap<u16, Vec<String>>,
     /// Ports with at least one TLS (TLSRoute) Gateway listener, bound even
     /// before any TLSRoute attaches so the listener is reachable the moment the
     /// Gateway is programmed (SNI decision; no matching route => drop).
@@ -750,11 +753,13 @@ pub enum MuxDecision {
 /// 5. If no listener matches → Terminate (forward to the network stack for HTTPS)
 #[cfg(test)]
 pub fn sni_mux_decision(cfg: &L4Config, sni: Option<&str>) -> MuxDecision {
-    sni_mux_decision_over(cfg.tls_listeners.iter(), sni)
+    let https_hostnames = cfg.https_hostnames.values().flatten();
+    sni_mux_decision_over(cfg.tls_listeners.iter(), https_hostnames, sni)
 }
 
 fn sni_mux_decision_over<'a>(
     listeners: impl IntoIterator<Item = &'a TlsPassthroughListener>,
+    https_hostnames: impl IntoIterator<Item = &'a String>,
     sni: Option<&str>,
 ) -> MuxDecision {
     // `a.example.com.` names the same host as `a.example.com`.
@@ -765,8 +770,16 @@ fn sni_mux_decision_over<'a>(
 
     // Find the most specific matching listener.
     // Specificity: exact > *.subdomain > *.tld > empty (match-all).
-    // More dots in a wildcard = more specific.
-    let best_listener = find_best_matching_listener(hostname, listeners);
+    // More dots in a wildcard = more specific. A more specific HTTPS listener
+    // keeps the name from it.
+    let specificity = |listener_hostname: &str| {
+        let (matches, specificity) = listener_matches_sni(listener_hostname, hostname);
+        matches.then_some(specificity)
+    };
+    let best_listener = find_best_matching_listener(hostname, listeners).filter(|tls| {
+        let tls = specificity(&tls.hostname);
+        !https_hostnames.into_iter().any(|h| specificity(h) > tls)
+    });
 
     match best_listener {
         Some(listener) => {
@@ -803,7 +816,7 @@ fn sni_mux_decision_over<'a>(
             }
         }
         None => {
-            // No TLS listener matches → forward to the network stack for HTTPS
+            // No TLS listener gets the name → forward to the network stack for HTTPS
             MuxDecision::Terminate
         }
     }
@@ -1820,7 +1833,8 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
         .tls_listeners
         .iter()
         .filter(|l| l.listener_port == port || l.listener_port == 0);
-    sni_mux_decision_over(on_port, sni)
+    let https_hostnames = cfg.https_hostnames.get(&port).into_iter().flatten();
+    sni_mux_decision_over(on_port, https_hostnames, sni)
 }
 
 /// If `sni` on `port` matches a `TLSRoute` `Terminate` listener whose
