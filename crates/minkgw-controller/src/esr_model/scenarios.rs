@@ -1603,19 +1603,18 @@ fn programmed_gateway_always_has_an_address() {
     assert_eq!(programmed_and_addresses(&initial), programmed);
 
     let seen = std::cell::RefCell::new(BTreeSet::new());
+    let without_address = std::cell::RefCell::new(Vec::new());
     let record = |sim: &Sim| {
-        seen.borrow_mut().insert(programmed_and_addresses(sim));
+        let answer = programmed_and_addresses(sim);
+        if answer == unassigned {
+            without_address.borrow_mut().push(sim.fork());
+        }
+        seen.borrow_mut().insert(answer);
         Ok(())
     };
     // The fresh controller of the convergence check has no data plane, so only
-    // the step properties and the end of the run are judged.
-    let explored = explore_with_mode(
-        initial.fork(),
-        &h,
-        MAX_STATES,
-        Some(&record),
-        ReductionMode::Full,
-    );
+    // the step properties and the recovery below are judged.
+    let explored = explore_with_mode(initial, &h, MAX_STATES, Some(&record), ReductionMode::Full);
     let ExploreResult::Complete(graph) = explored else {
         panic!("the state cap was hit");
     };
@@ -1624,15 +1623,16 @@ fn programmed_gateway_always_has_an_address() {
     let seen = seen.into_inner();
     assert_eq!(
         seen,
-        BTreeSet::from([programmed.clone(), unassigned]),
+        BTreeSet::from([programmed.clone(), unassigned.clone()]),
         "both must be reached, and nothing else"
     );
 
-    let mut sim = initial;
-    let delete = sim.allowed_actions[0].clone();
-    sim.apply(&Step::User(delete), &h);
-    sim.run_to_rest(&h);
-    assert_eq!(programmed_and_addresses(&sim), programmed);
+    // The cluster says that the Gateway has no address: it must recover from
+    // each such state.
+    for mut sim in without_address.into_inner() {
+        sim.run_to_rest(&h);
+        assert_eq!(programmed_and_addresses(&sim), programmed);
+    }
 }
 
 /// Fast-tier controller restart check: 3-kind empty cluster with a restart
