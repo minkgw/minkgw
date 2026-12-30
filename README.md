@@ -21,6 +21,11 @@ A minimalist Kubernetes Gateway API implementation in Rust, serving traffic on [
   straight into a protobuf `CompiledConfig`, and streams each Gateway's slice to its dedicated
   dataplane pods over gRPC with TLS. A pod proves which Gateway it serves with a ServiceAccount
   token.
+- **Crypto agility.** One [TLS policy](docs/deployment.md#cryptographic-agility-gatewayclass-tls-policy)
+  per `GatewayClass` sets the TLS versions, key exchange groups, cipher suites, and key and
+  signature algorithms of all its Gateways, toward clients and backends. Audit a stricter policy on
+  live traffic before you enforce it, retire an algorithm, or prefer post-quantum key exchange
+  (`X25519MLKEM768`), all without restarting a pod.
 - **Lock-free reloads on a stack-independent core.** Everything minkgw decides lives in
   `minkgw-dataplane-core`; config updates swap atomically via `ArcSwap` so reloads never drop
   connections. `minkgw-dataplane` serves that core on [Rama](https://github.com/plabayo/rama) with
@@ -36,7 +41,7 @@ kubectl apply --server-side --force-conflicts \
   -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/experimental-install.yaml
 
 # minkgw: controller, GatewayClass `minkgw`, TLS certificate for the config stream
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.9.0 \
   --namespace minkgw --create-namespace
 ```
 
@@ -132,7 +137,7 @@ See [`docs/`](docs/) for detailed design and operational guides:
 ### Helm Values
 
 ```bash
-helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
+helm upgrade --install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.9.0 \
   --namespace minkgw --create-namespace \
   --set dataplane.replicasPerGateway=3
 ```

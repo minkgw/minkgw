@@ -26,7 +26,7 @@ On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundl
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.8.3 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.9.0 \
   --namespace minkgw --create-namespace
 ```
 
@@ -97,7 +97,7 @@ Leave the Gateways in place, and install minkgw in the new namespace with the sa
 - In between, the dataplanes keep serving their last config, without endpoint, route or certificate updates, and new pods do not become ready. If `dataplane.staleConfigGraceSeconds` is above `0`, it should be longer than the move takes.
 - What your values refer to must also exist in the new namespace, for example the Secret of `grpcTls.secretName`. Its certificate must be valid for the controller Service there.
 
-The old release can be `0.8.3` or older, but the new one must be newer than `0.8.3`. Otherwise, remove the old release first and wait until it is gone.
+The old release can be `0.8.3` or older, but the new one must be `0.9.0` or later. Otherwise, remove the old release first and wait until it is gone.
 
 **Changing `targetNamespace` while `0.8.3` or older is installed** leaves the old controller's Deployment, Service, ServiceAccount and Secrets behind, although Flux reports a successful uninstall. Flux looks for them in the new namespace, because the charts up to `0.8.3` do not name the namespace of these objects. The new install works, and the old controller has no permissions any more. To avoid this, first upgrade in the old namespace and move with a second commit, or replace the HelmRelease with one in another namespace. To clean up afterwards, first list what Helm installed in the old namespace:
 

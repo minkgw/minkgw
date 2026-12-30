@@ -31,7 +31,7 @@ body:
     attributes:
       label: minkgw version
       description: The chart version from `helm list -n minkgw`, or the image tag.
-      placeholder: 0.8.3
+      placeholder: 0.9.0
     validations:
       required: true
   - type: input

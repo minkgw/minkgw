@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
+> **Upgrade notes:** the config stream schema is unchanged from `0.8.0`, and no chart value was removed or has a new default. Upgrade in place with `helm upgrade`. Fixes are in both images: if your values pin `controller.image.tag` or `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove both. From `0.8.2` or earlier, also follow the upgrade notes of the releases in between.
+>
+> - **Permissions:** the upgrade replaces the controller's ClusterRole and ClusterRoleBinding by ones whose names end with the namespace, and the ClusterRole has new permissions, listed below. Whoever runs `helm upgrade` must be allowed to grant them.
+> - **Alerts:** a Gateway without a ready dataplane pod now reports `Programmed=False`, so alerts on that condition can fire where they did not before. Clients that send a malformed or cut-off body now show up as `400` and no longer as `502`.
+> - **Two installs in one cluster:** if both have the same `controllerName`, only one of them is active after the upgrade. See [Several installs in one cluster](docs/deployment.md#several-installs-in-one-cluster) first.
+
 > **Upgrade notes (TLS policy):** When upgrading from `0.8.x`, upgrade the controller and all dataplane images first, wait for both rollouts to finish, and only then set `enforce:` in `tlsPolicy.yaml`. Before rolling back to `0.8.x`, remove `enforce:` first and confirm `GatewayClass` reports `Accepted=True` / `minkgw.dev/ParametersValid=True`, the class key in `minkgw-tls-policy-lkg` no longer carries `enforce:`, `minkgw_controller_dataplane_policy_pending_pods == 0`, and every active dataplane pod reports `enforce_digest="default"` before changing images; rolling back images while `enforce:` is still stored leaves the `0.8.x` rollout stuck. See [`docs/deployment.md`](docs/deployment.md#cryptographic-agility-gatewayclass-tls-policy).
 
 ### Added
@@ -20,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - Moving minkgw to another namespace no longer breaks it when the new release is installed before the old one is removed, for example by one commit with Flux. Uninstalling the old release could delete the GatewayClass, ClusterRole and ClusterRoleBinding of the new one. The names of the ClusterRole and its binding now end with the namespace, and the controller creates the chart's GatewayClass again if it is missing. For this it may now create GatewayClasses, and patch the one of the chart.
-- Changing `targetNamespace` of a Flux HelmRelease no longer leaves the old controller, its Service and its Secret behind. The chart did not name the namespace of these objects, and Flux looked for them in the new one. This works once a release newer than `0.8.3` is installed; [how to move from an older one](docs/deployment.md#moving-to-another-namespace).
+- Changing `targetNamespace` of a Flux HelmRelease no longer leaves the old controller, its Service and its Secret behind. The chart did not name the namespace of these objects, and Flux looked for them in the new one. This works once `0.9.0` or later is installed; [how to move from an older one](docs/deployment.md#moving-to-another-namespace).
 - The controller no longer writes the status of a `ListenerSet` whose parent Gateway belongs to another controller. It reported `parent Gateway not found`, and overwrote the status from the Gateway's own controller. It also no longer adds a status entry to the routes of such a `ListenerSet`.
 - The dataplane accepts IPv6 clients. Its listeners and its health and metrics ports listened on `0.0.0.0` only, so it could not work in IPv6-only clusters ([#133](https://github.com/minkgw/minkgw/issues/133)).
 - A malformed or cut-off request body is answered with `400` instead of `502`, so it no longer counts as a backend error. A streamed body over the size limit is answered with `413` also if the backend speaks HTTP/2, where it was `502` ([#133](https://github.com/minkgw/minkgw/issues/133)).

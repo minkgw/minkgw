@@ -27,7 +27,7 @@ Only the latest release receives security updates. We do not backport fixes to o
 
 ## Verifying a Release
 
-Releases after `0.8.3` are signed. The release workflow signs the two images and the Helm chart with [cosign](https://github.com/sigstore/cosign), without a long-lived key: the certificate names the workflow and the release tag. Verify an image with cosign 3:
+Releases from `0.9.0` on are signed. The release workflow signs the two images and the Helm chart with [cosign](https://github.com/sigstore/cosign), without a long-lived key: the certificate names the workflow and the release tag. Verify an image with cosign 3:
 
 ```bash
 VERSION=X.Y.Z
