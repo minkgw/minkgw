@@ -38,6 +38,7 @@ use tonic::transport::{Channel, Endpoint};
 
 use crate::clock;
 use crate::metrics::ProxyMetrics;
+use crate::outlier::{OutlierConfig, Outliers};
 use crate::plan::{HeaderSink, Reply, is_proxy_owned_header};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, ProxySnapshot, RequestHeaders,
@@ -47,6 +48,8 @@ use crate::router::{
 const DEFAULT_EXT_AUTHZ_TIMEOUT_MS: u64 = 5000;
 const CHANNEL_IDLE_TTL: Duration = Duration::from_secs(300);
 const CHANNEL_PRUNE_THRESHOLD: usize = 64;
+/// How often one check asks an authorization server at most.
+const MAX_CALLS: usize = 3;
 
 /// Evaluation phase for an `ExternalAuth` filter chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +287,78 @@ struct CachedChannel {
     policy_key: u64,
 }
 
+/// The authorization server of a filter, and how to call its endpoints.
+struct AuthServer<'a> {
+    filter: &'a ExternalAuthFilter,
+    tls_info: Option<&'a BackendTlsInfo>,
+    client_identity: Option<&'a ClientIdentity>,
+    snap: &'a ProxySnapshot,
+    tls_fingerprint: u64,
+}
+
+impl std::fmt::Display for AuthServer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let filter = self.filter;
+        write!(
+            f,
+            "{}/{}:{}",
+            filter.service_namespace, filter.service_name, filter.port
+        )
+    }
+}
+
+/// Why a call to an endpoint brought no decision.
+#[derive(Debug)]
+enum CallError {
+    /// Our own TLS settings do not allow a connection to any endpoint.
+    Config(String),
+    /// The endpoint cannot be connected to.
+    Connect(String),
+    /// A connection that was already open broke.
+    Broken(tonic::Status),
+    /// The endpoint answered with an error.
+    Status(tonic::Status),
+    Timeout(&'static str),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(why) | Self::Connect(why) => write!(f, "no connection: {why}"),
+            Self::Broken(status) => write!(f, "connection lost: {}", status.message()),
+            Self::Status(status) => write!(f, "[{:?}] {}", status.code(), status.message()),
+            Self::Timeout(during) => write!(f, "timeout during the {during}"),
+        }
+    }
+}
+
+impl CallError {
+    /// Whether another endpoint, or a new connection, can do better.
+    fn is_worth_another_call(&self) -> bool {
+        match self {
+            Self::Connect(_) | Self::Broken(_) => true,
+            Self::Status(status) => status.code() == tonic::Code::Unavailable,
+            Self::Config(_) | Self::Timeout(_) => false,
+        }
+    }
+}
+
+/// Whether an answer with `code` says that the server is broken. A client can
+/// cause the other errors with its request, `ResourceExhausted` for example with
+/// a body over the limit of the server.
+fn is_server_fault(code: tonic::Code) -> bool {
+    use tonic::Code::{DataLoss, Internal, Unavailable, Unimplemented, Unknown};
+    matches!(
+        code,
+        Unknown | Unimplemented | Internal | Unavailable | DataLoss
+    )
+}
+
 /// Persistent, TLS-aware gRPC client for Envoy `ext_authz` v3 `Authorization`.
 pub struct ExtAuthzClient {
     channels: DashMap<(SocketAddr, u64), CachedChannel>,
+    /// Takes failing endpoints of the authorization servers out of rotation.
+    outliers: Outliers,
     default_timeout: Duration,
     active_policy_key: std::sync::atomic::AtomicU64,
     active_policy_generation: std::sync::atomic::AtomicU64,
@@ -312,6 +384,7 @@ impl ExtAuthzClient {
     pub fn with_timeout(default_timeout: Duration) -> Self {
         Self {
             channels: DashMap::new(),
+            outliers: Outliers::new(OutlierConfig::default()),
             default_timeout: default_timeout.max(Duration::from_millis(1)),
             active_policy_key: std::sync::atomic::AtomicU64::new(0),
             active_policy_generation: std::sync::atomic::AtomicU64::new(0),
@@ -443,7 +516,7 @@ impl ExtAuthzClient {
             );
             return ("error", AuthDecision::Deny(Reply::empty(500)));
         };
-        let Some(addr) = pool.select() else {
+        let Some(mut addr) = pool.select() else {
             warn!(
                 "ext_authz backend {}/{}:{} has no ready endpoints; failing closed with 500",
                 filter.service_namespace, filter.service_name, filter.port
@@ -490,14 +563,6 @@ impl ExtAuthzClient {
         } else {
             None
         };
-        let enforce = snap
-            .tls_policy
-            .as_deref()
-            .and_then(|p| p.enforce_backend.as_ref());
-        let audit = snap
-            .tls_policy
-            .as_deref()
-            .and_then(|p| p.audit_backend.as_ref());
         let enforce_digest = snap
             .tls_policy
             .as_deref()
@@ -520,138 +585,116 @@ impl ExtAuthzClient {
             return ("timeout", AuthDecision::Deny(Reply::empty(504)));
         }
         let default_dl = now + self.default_timeout;
-        let deadline = match overall_deadline {
-            Some(dl) => dl.min(default_dl),
-            None => default_dl,
-        };
-        let remaining = deadline.saturating_duration_since(now);
-        let tokio_deadline = tokio::time::Instant::from_std(deadline);
-
-        let cache_key = (
-            addr,
-            tls_fingerprint(
+        // A deadline of the request can be too short for any endpoint, so only our
+        // own limit counts against one.
+        let own_limit = overall_deadline.is_none_or(|dl| dl >= default_dl);
+        let deadline = overall_deadline.map_or(default_dl, |dl| dl.min(default_dl));
+        let server = AuthServer {
+            filter,
+            tls_info: tls_info.as_deref(),
+            client_identity,
+            snap,
+            tls_fingerprint: tls_fingerprint(
                 tls_info.as_deref(),
                 client_identity,
                 enforce_digest,
                 audit_digest,
                 snap.backend_client_cert_blocked,
             ),
-        );
-        let channel = if let Some(ch) = self.lookup_cached_channel(cache_key, policy_key) {
-            ch
-        } else {
-            let tls_phase = tls_info
-                .is_some()
-                .then(crate::tls_compliance::TlsHandshakePhase::new);
-            match tokio::time::timeout_at(
-                tokio_deadline,
-                self.get_or_connect_channel(
-                    addr,
-                    cache_key,
-                    policy_key,
-                    &filter.service_name,
-                    filter.port,
-                    tls_info.as_deref(),
-                    client_identity,
-                    enforce,
-                    audit,
-                    snap.backend_enforce_epoch.clone(),
-                    Arc::clone(&metrics.tls_compliance),
-                    tls_phase.clone(),
-                ),
-            )
-            .await
+        };
+        // A check only asks, so it can be sent again. A dial that takes half of
+        // the time is given up if another endpoint can be asked instead.
+        let several = pool.endpoints().len() > 1;
+        let dial_limit = self.default_timeout / if several { 2 } else { 1 };
+        let mut asked = Vec::new();
+        loop {
+            let error = match self
+                .call(&server, addr, input, metrics, dial_limit, deadline)
+                .await
             {
-                Ok(Ok(ch)) => ch,
-                Ok(Err(why)) => {
-                    warn!(
-                        "ext_authz connect/TLS setup failed for {}/{}:{} ({addr}): {why}",
-                        filter.service_namespace, filter.service_name, filter.port
-                    );
-                    self.channels.remove(&cache_key);
-                    return ("error", AuthDecision::Deny(Reply::empty(502)));
+                Ok(response) => {
+                    self.outliers.responded(&pool, &addr, 200);
+                    return translate_check_response(response, phase);
                 }
-                Err(_) => {
-                    if let Some(phase) = tls_phase.as_ref() {
+                Err(error) => error,
+            };
+            let ejected = match &error {
+                CallError::Connect(_) => self.outliers.connect_failed(&pool, &addr),
+                CallError::Status(status) => {
+                    let failed = is_server_fault(status.code());
+                    let status = if failed { 503 } else { 200 };
+                    self.outliers.responded(&pool, &addr, status)
+                }
+                CallError::Timeout(_) if own_limit => self.outliers.responded(&pool, &addr, 504),
+                // A new connection to the endpoint tells more.
+                CallError::Broken(_) | CallError::Timeout(_) | CallError::Config(_) => None,
+            };
+            warn!("ext_authz check failed at {server} ({addr}): {error}");
+            if let Some(time) = ejected {
+                metrics
+                    .upstream_ejections_total
+                    .with_label_values(&[filter.service_name.as_ref()])
+                    .inc();
+                warn!("ejected {addr} from {server} for {time:?}");
+            }
+            asked.push(addr);
+            if error.is_worth_another_call() && asked.len() < MAX_CALLS && clock::now() < deadline {
+                // The endpoint of a broken connection may be fine on a new one.
+                let same = matches!(error, CallError::Broken(_)).then_some(addr);
+                if let Some(next) = pool.select_other(&asked).or(same) {
+                    addr = next;
+                    continue;
+                }
+            }
+            return match error {
+                CallError::Timeout(_) => ("timeout", AuthDecision::Deny(Reply::empty(504))),
+                _ => ("error", AuthDecision::Deny(Reply::empty(502))),
+            };
+        }
+    }
+
+    /// Ask one endpoint of an authorization server. If that brings no answer,
+    /// its connection is not used again.
+    async fn call<H: RequestHeaders + ?Sized>(
+        &self,
+        server: &AuthServer<'_>,
+        addr: SocketAddr,
+        input: &AuthCheckInput<'_, H>,
+        metrics: &ProxyMetrics,
+        dial_limit: Duration,
+        deadline: Instant,
+    ) -> Result<CheckResponse, CallError> {
+        let cache_key = (addr, server.tls_fingerprint);
+        let policy_key = server.snap.backend_tls_policy_key();
+        let result = match self.lookup_cached_channel(cache_key, policy_key) {
+            Some(channel) => send_check(channel, server.filter, input, deadline).await,
+            None => {
+                let phase = server
+                    .tls_info
+                    .map(|_| crate::tls_compliance::TlsHandshakePhase::new());
+                let dial = self.dial(server, addr, cache_key, policy_key, metrics, phase.clone());
+                let limit = clock::now() + dial_limit;
+                let end = tokio::time::Instant::from_std(limit.min(deadline));
+                let channel = tokio::time::timeout_at(end, dial).await.map_err(|_| {
+                    if let Some(phase) = phase {
                         phase.record_timeout_if_in_flight(&metrics.tls_compliance);
                     }
-                    warn!(
-                        "ext_authz connect timed out after {:?} for {}/{}:{} ({addr})",
-                        remaining, filter.service_namespace, filter.service_name, filter.port
-                    );
-                    self.channels.remove(&cache_key);
-                    return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+                    if limit < deadline {
+                        CallError::Connect(format!("no answer within {dial_limit:?}"))
+                    } else {
+                        CallError::Timeout("connect")
+                    }
+                });
+                match channel.flatten() {
+                    Ok(channel) => send_check(channel, server.filter, input, deadline).await,
+                    Err(error) => Err(error),
                 }
             }
         };
-
-        let rpc_remaining = deadline.saturating_duration_since(clock::now());
-        if rpc_remaining.is_zero() {
-            warn!(
-                "ext_authz deadline expired right after connect for {}/{}:{} ({addr})",
-                filter.service_namespace, filter.service_name, filter.port
-            );
-            return ("timeout", AuthDecision::Deny(Reply::empty(504)));
+        if result.is_err() {
+            self.channels.remove(&cache_key);
         }
-
-        let check_req = build_check_request(filter, input);
-        let mut tonic_req = tonic::Request::new(check_req);
-        tonic_req.set_timeout(rpc_remaining);
-        if let Some(tp) = input.traceparent {
-            match MetadataValue::try_from(tp) {
-                Ok(val) => {
-                    tonic_req.metadata_mut().insert("traceparent", val);
-                }
-                Err(e) => {
-                    debug!("skipping invalid outgoing traceparent metadata {tp:?}: {e}");
-                }
-            }
-        }
-
-        let mut client = AuthorizationClient::new(channel);
-        let rpc_res = match tokio::time::timeout_at(tokio_deadline, client.check(tonic_req)).await {
-            Ok(res) => res,
-            Err(_) => {
-                warn!(
-                    "ext_authz Check RPC timed out for {}/{}:{} ({addr})",
-                    filter.service_namespace, filter.service_name, filter.port
-                );
-                self.channels.remove(&cache_key);
-                return ("timeout", AuthDecision::Deny(Reply::empty(504)));
-            }
-        };
-
-        match rpc_res {
-            Ok(resp) => translate_check_response(resp.into_inner(), phase),
-            Err(status) => {
-                self.channels.remove(&cache_key);
-                let is_timeout = status.code() == tonic::Code::DeadlineExceeded
-                    || (status.code() == tonic::Code::Cancelled
-                        && (status.message().eq_ignore_ascii_case("timeout expired")
-                            || clock::now() >= deadline));
-                if is_timeout {
-                    warn!(
-                        "ext_authz Check RPC timed out ({:?}) from {}/{}:{} ({addr}): {}",
-                        status.code(),
-                        filter.service_namespace,
-                        filter.service_name,
-                        filter.port,
-                        status.message()
-                    );
-                    ("timeout", AuthDecision::Deny(Reply::empty(504)))
-                } else {
-                    warn!(
-                        "ext_authz Check RPC failed from {}/{}:{} ({addr}) [{:?}]: {}",
-                        filter.service_namespace,
-                        filter.service_name,
-                        filter.port,
-                        status.code(),
-                        status.message()
-                    );
-                    ("error", AuthDecision::Deny(Reply::empty(502)))
-                }
-            }
-        }
+        result
     }
 
     fn lookup_cached_channel(
@@ -671,25 +714,28 @@ impl ExtAuthzClient {
         None
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn get_or_connect_channel(
+    /// Open a channel to `addr` and keep it for later checks.
+    async fn dial(
         &self,
+        server: &AuthServer<'_>,
         addr: SocketAddr,
         cache_key: (SocketAddr, u64),
         policy_key: u64,
-        service_name: &str,
-        backend_port: u16,
-        tls_info: Option<&BackendTlsInfo>,
-        client_identity: Option<&ClientIdentity>,
-        enforce: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
-        audit: Option<&Arc<crate::tls_policy::CompiledRuleSet>>,
-        enforce_epoch: Option<Arc<crate::tls_compliance::StalePolicyEpoch>>,
-        recorder: Arc<crate::tls_compliance::TlsComplianceRecorder>,
+        metrics: &ProxyMetrics,
         tls_phase: Option<crate::tls_compliance::TlsHandshakePhase>,
-    ) -> Result<Channel, String> {
-        if let Some(ch) = self.lookup_cached_channel(cache_key, policy_key) {
-            return Ok(ch);
-        }
+    ) -> Result<Channel, CallError> {
+        let &AuthServer {
+            filter,
+            tls_info,
+            client_identity,
+            snap,
+            ..
+        } = server;
+        let policy = snap.tls_policy.as_deref();
+        let enforce = policy.and_then(|p| p.enforce_backend.as_ref());
+        let audit = policy.and_then(|p| p.audit_backend.as_ref());
+        let recorder = Arc::clone(&metrics.tls_compliance);
+        let backend_port = filter.port;
         let now = tokio::time::Instant::now();
         if self.channels.len() > CHANNEL_PRUNE_THRESHOLD {
             // Policy eviction is owned solely by `evict_superseded_policy_at`
@@ -715,21 +761,24 @@ impl ExtAuthzClient {
                             crate::tls_compliance::record_backend_config_build_failure(
                                 &recorder,
                                 &e,
-                                Some(service_name),
+                                Some(&filter.service_name),
                                 Some(backend_port),
                                 Some(info.hostname.as_ref()),
                             );
-                            return Err(e.to_string());
+                            return Err(CallError::Config(e.to_string()));
                         }
                     };
                 let sni_str = info.hostname.to_string();
                 let server_name = ServerName::try_from(sni_str.clone()).map_err(|e| {
-                    format!("invalid BackendTLSPolicy hostname {:?}: {e}", info.hostname)
+                    let hostname = &info.hostname;
+                    CallError::Config(format!(
+                        "invalid BackendTLSPolicy hostname {hostname:?}: {e}"
+                    ))
                 })?;
                 let enforce_owned = enforce.cloned();
                 let audit_owned = audit.cloned();
-                let enforce_epoch_owned = enforce_epoch;
-                let service_owned = service_name.to_string();
+                let enforce_epoch_owned = snap.backend_enforce_epoch.clone();
+                let service_owned = filter.service_name.to_string();
                 let client_id_info = client_identity.and_then(|id| id.cert_info.clone());
                 let client_id_leaf_der =
                     client_identity.and_then(|id| id.cert_chain_der.first().cloned());
@@ -739,7 +788,9 @@ impl ExtAuthzClient {
                 let origin = format!("http://{}:{}", info.hostname, addr.port());
                 let endpoint = Endpoint::from_shared(origin)
                     .or_else(|_| Endpoint::from_shared(format!("http://{addr}")))
-                    .map_err(|e| format!("invalid gRPC TLS endpoint URI: {e}"))?;
+                    .map_err(|e| {
+                        CallError::Config(format!("invalid gRPC TLS endpoint URI: {e}"))
+                    })?;
                 endpoint
                     .connect_with_connector(tower::service_fn(
                         move |_uri: tonic::transport::Uri| {
@@ -838,13 +889,13 @@ impl ExtAuthzClient {
                         },
                     ))
                     .await
-                    .map_err(|e| format!("gRPC TLS connect error: {e}"))?
+                    .map_err(|e| connect_error("gRPC TLS", &e))?
             }
             None => Endpoint::from_shared(format!("http://{addr}"))
-                .map_err(|e| format!("invalid gRPC plaintext URI: {e}"))?
+                .map_err(|e| CallError::Config(format!("invalid gRPC plaintext URI: {e}")))?
                 .connect()
                 .await
-                .map_err(|e| format!("gRPC plaintext connect error: {e}"))?,
+                .map_err(|e| connect_error("gRPC plaintext", &e))?,
         };
 
         // Do not cache a TLS channel whose policy key was superseded while the
@@ -885,6 +936,65 @@ impl ExtAuthzClient {
         }
         Ok(channel)
     }
+}
+
+fn connect_error(kind: &str, error: &tonic::transport::Error) -> CallError {
+    let mut why = format!("{kind} connect error: {error}");
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        why.push_str(&format!(": {cause}"));
+        // Our own policy forbids the certificate that the server asked for.
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            return CallError::Config(why);
+        }
+        source = cause.source();
+    }
+    CallError::Connect(why)
+}
+
+async fn send_check<H: RequestHeaders + ?Sized>(
+    channel: Channel,
+    filter: &ExternalAuthFilter,
+    input: &AuthCheckInput<'_, H>,
+    deadline: Instant,
+) -> Result<CheckResponse, CallError> {
+    let remaining = deadline.saturating_duration_since(clock::now());
+    if remaining.is_zero() {
+        return Err(CallError::Timeout("connect"));
+    }
+    let mut request = tonic::Request::new(build_check_request(filter, input));
+    request.set_timeout(remaining);
+    if let Some(traceparent) = input.traceparent {
+        match MetadataValue::try_from(traceparent) {
+            Ok(value) => {
+                request.metadata_mut().insert("traceparent", value);
+            }
+            Err(e) => {
+                debug!("skipping invalid outgoing traceparent metadata {traceparent:?}: {e}");
+            }
+        }
+    }
+    let mut client = AuthorizationClient::new(channel);
+    let end = tokio::time::Instant::from_std(deadline);
+    let status = match tokio::time::timeout_at(end, client.check(request)).await {
+        Ok(Ok(response)) => return Ok(response.into_inner()),
+        Ok(Err(status)) => status,
+        Err(_) => return Err(CallError::Timeout("check")),
+    };
+    let timed_out = status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled
+            && (status.message().eq_ignore_ascii_case("timeout expired")
+                || clock::now() >= deadline));
+    Err(if timed_out {
+        CallError::Timeout("check")
+    } else if std::error::Error::source(&status).is_some() {
+        // Only a failure on our side has a cause.
+        CallError::Broken(status)
+    } else {
+        CallError::Status(status)
+    })
 }
 
 fn tls_fingerprint(
@@ -1381,6 +1491,20 @@ mod tests {
 
     fn test_metrics() -> &'static ProxyMetrics {
         crate::metrics::shared_metrics()
+    }
+
+    fn auth_server<'a>(
+        filter: &'a ExternalAuthFilter,
+        tls_info: Option<&'a BackendTlsInfo>,
+        snap: &'a ProxySnapshot,
+    ) -> AuthServer<'a> {
+        AuthServer {
+            filter,
+            tls_info,
+            client_identity: None,
+            snap,
+            tls_fingerprint: 0,
+        }
     }
 
     fn grpc_filter(ns: &str, name: &str, port: u16, allowed: &[&str]) -> ExternalAuthFilter {
@@ -2568,6 +2692,189 @@ mod tests {
         );
     }
 
+    /// An authorization server with a gRPC status, and how often it was asked.
+    async fn answering(code: tonic::Code, allow: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let addr = spawn_plaintext_auth_server(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if code != tonic::Code::Ok {
+                    return Err(tonic::Status::new(code, "of the server"));
+                }
+                Ok(tonic::Response::new(CheckResponse {
+                    status: Some(RpcStatus {
+                        code: if allow { 0 } else { 7 },
+                        ..RpcStatus::default()
+                    }),
+                    ..CheckResponse::default()
+                }))
+            })
+        }))
+        .await;
+        (addr, calls)
+    }
+
+    fn snapshot_with_pool(addrs: &[SocketAddr]) -> (ProxySnapshot, Arc<crate::pool::Pool>) {
+        let mut snap = snapshot_with_backend("ns", "authz", 9001, None, None);
+        let pool = Arc::new(crate::pool::Pool::new(addrs.to_vec()));
+        let key = (Arc::from("ns"), Arc::from("authz"), 9001);
+        snap.namespaced_lbs.insert(key, Arc::clone(&pool));
+        (snap, pool)
+    }
+
+    /// The status of each denied check, `None` for an allowed one.
+    async fn checks(client: &ExtAuthzClient, snap: &ProxySnapshot, n: usize) -> Vec<Option<u16>> {
+        let mut outcomes = Vec::new();
+        for _ in 0..n {
+            let (outcome, _) = timed_check(client, snap, SystemTime::UNIX_EPOCH, None).await;
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    /// An address that refuses connections while the socket is held.
+    fn refusing() -> (SocketAddr, tokio::net::TcpSocket) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        (socket.local_addr().unwrap(), socket)
+    }
+
+    #[tokio::test]
+    async fn a_check_asks_another_endpoint_if_one_cannot_be_reached() {
+        let (allows, calls) = answering(tonic::Code::Ok, true).await;
+        let (refuses, _held) = refusing();
+        let silent = crate::connect::tests::Unreachable::start();
+        for broken in [refuses, silent.addr] {
+            calls.store(0, Ordering::SeqCst);
+            let client = ExtAuthzClient::with_timeout(Duration::from_millis(400));
+            let (snap, pool) = snapshot_with_pool(&[broken, allows]);
+            assert_eq!(checks(&client, &snap, 4).await, [None; 4]);
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert!(!pool.ready(&broken), "later checks do not try it");
+            assert!(pool.ready(&allows));
+        }
+
+        // Nobody else can be asked.
+        let client = ExtAuthzClient::with_timeout(Duration::from_millis(400));
+        let (snap, _) = snapshot_with_pool(&[refuses]);
+        assert_eq!(checks(&client, &snap, 1).await, [Some(502)]);
+        let (snap, _) = snapshot_with_pool(&[silent.addr]);
+        assert_eq!(checks(&client, &snap, 1).await, [Some(504)]);
+    }
+
+    #[tokio::test]
+    async fn only_a_check_without_an_answer_is_repeated() {
+        for (code, allow, own, asked) in [
+            (tonic::Code::Unavailable, true, None, 1),
+            // The answers of the server stand, also those that are errors.
+            (tonic::Code::Internal, true, Some(502), 0),
+            (tonic::Code::Ok, false, Some(403), 0),
+        ] {
+            let (first, first_calls) = answering(code, allow).await;
+            let (second, second_calls) = answering(tonic::Code::Ok, true).await;
+            let client = ExtAuthzClient::with_timeout(Duration::from_secs(5));
+            let (snap, pool) = snapshot_with_pool(&[first, second]);
+            // The pool sorts its endpoints by address, and the ports are random.
+            while pool.select() != Some(second) {}
+            assert_eq!(checks(&client, &snap, 1).await, [own], "{code:?}");
+            assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(second_calls.load(Ordering::SeqCst), asked, "{code:?}");
+        }
+    }
+
+    /// Other checks use the pool while one waits for its answer, so the endpoint
+    /// whose turn it is can be the one that has just failed.
+    #[tokio::test]
+    async fn a_check_is_repeated_only_at_an_endpoint_that_it_has_not_asked() {
+        let in_use: Arc<std::sync::OnceLock<Arc<crate::pool::Pool>>> = Arc::default();
+        let others = Arc::clone(&in_use);
+        let fails = spawn_plaintext_auth_server(Arc::new(move |_| {
+            others.get().unwrap().select();
+            Box::pin(async { Err(tonic::Status::unavailable("busy")) })
+        }))
+        .await;
+        let (allows, _) = answering(tonic::Code::Ok, true).await;
+        let client = ExtAuthzClient::with_timeout(Duration::from_secs(5));
+        let (snap, pool) = snapshot_with_pool(&[fails, allows]);
+        while pool.select() != Some(allows) {}
+        in_use.set(Arc::clone(&pool)).unwrap();
+        assert_eq!(checks(&client, &snap, 1).await, [None]);
+
+        let (first, first_calls) = answering(tonic::Code::Unavailable, true).await;
+        let (second, second_calls) = answering(tonic::Code::Unavailable, true).await;
+        let (snap, _) = snapshot_with_pool(&[first, second]);
+        assert_eq!(checks(&client, &snap, 1).await, [Some(502)]);
+        assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// An endpoint that accepts connections and gives no usable answer leaves
+    /// the rotation after five in a row, unless the request had less time than
+    /// a check may take.
+    #[tokio::test]
+    async fn an_endpoint_that_keeps_failing_is_taken_out_of_rotation() {
+        let hangs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hangs = hangs.local_addr().map(|addr| (addr, hangs)).unwrap();
+        let (fails, _) = answering(tonic::Code::Internal, true).await;
+        let (allows, _) = answering(tonic::Code::Ok, true).await;
+        for (bad, status) in [(hangs.0, 504), (fails, 502)] {
+            let client = ExtAuthzClient::with_timeout(Duration::from_millis(100));
+            let (snap, pool) = snapshot_with_pool(&[bad, allows]);
+            let outcomes = checks(&client, &snap, 14).await;
+            let failed = outcomes.iter().filter(|o| **o == Some(status)).count();
+            assert_eq!(failed, 5, "{outcomes:?}");
+            assert_eq!(outcomes[10..], [None; 4]);
+            assert!(!pool.ready(&bad));
+        }
+
+        // A client can cause these errors, and must not be able to eject a server.
+        for code in [
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::PermissionDenied,
+            tonic::Code::NotFound,
+            tonic::Code::ResourceExhausted,
+        ] {
+            let (refuses, _) = answering(code, true).await;
+            let client = ExtAuthzClient::with_timeout(Duration::from_secs(5));
+            let (snap, pool) = snapshot_with_pool(&[refuses, allows]);
+            checks(&client, &snap, 14).await;
+            assert!(pool.ready(&refuses), "{code:?}");
+        }
+
+        let client = ExtAuthzClient::with_timeout(Duration::from_secs(5));
+        let (snap, pool) = snapshot_with_pool(&[hangs.0, allows]);
+        for _ in 0..12 {
+            let deadline = Some(clock::now() + Duration::from_millis(20));
+            timed_check(&client, &snap, SystemTime::UNIX_EPOCH, deadline).await;
+        }
+        assert!(pool.ready(&hangs.0));
+    }
+
+    /// The connection of an earlier check says nothing about an endpoint that
+    /// has restarted since.
+    #[tokio::test]
+    async fn a_check_on_a_lost_connection_is_sent_again_on_a_new_one() {
+        let client = ExtAuthzClient::with_timeout(Duration::from_secs(5));
+        let (addr, calls) = answering(tonic::Code::Ok, true).await;
+        let (near, far) = tokio::io::duplex(1 << 16);
+        drop(far);
+        let mut near = Some(near);
+        let lost = Endpoint::from_static("http://auth").connect_with_connector_lazy(
+            tower::service_fn(move |_: tonic::transport::Uri| {
+                let near = near.take().map(TokioIo::new);
+                let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+                std::future::ready(near.ok_or_else(refused))
+            }),
+        );
+        let client = client.with_channel(addr, lost);
+        let (snap, pool) = snapshot_with_pool(&[addr]);
+        assert_eq!(checks(&client, &snap, 2).await, [None; 2]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(pool.ready(&addr));
+    }
+
     /// A client with an open channel to an in-process server, so that no real
     /// socket moves the paused clock. The server answers after `delays`, in turn.
     async fn scripted_auth(
@@ -2714,22 +3021,10 @@ mod tests {
         refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = refusing.local_addr().unwrap();
         let (test_metrics, _reg) = ProxyMetrics::isolated();
-        let connect = || {
-            client.get_or_connect_channel(
-                addr,
-                (addr, 0),
-                0,
-                "auth",
-                addr.port(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Arc::clone(&test_metrics.tls_compliance),
-                None,
-            )
-        };
+        let filter = grpc_filter("auth", "auth", addr.port(), &[]);
+        let snap = ProxySnapshot::default();
+        let server = auth_server(&filter, None, &snap);
+        let connect = || client.dial(&server, addr, (addr, 0), 0, &test_metrics, None);
 
         tokio::time::advance(CHANNEL_IDLE_TTL - Duration::from_secs(1)).await;
         assert!(connect().await.is_err());
@@ -3171,26 +3466,16 @@ mod tests {
         );
         let dial_client = Arc::clone(&race_client);
         let dial_btls = Arc::clone(&btls);
-        let dial_pol_a = Arc::clone(&pol_a);
+        let dial_snap = ProxySnapshot {
+            tls_policy: Some(Arc::clone(&pol_a)),
+            ..ProxySnapshot::default()
+        };
         let (dial_metrics, _dial_reg) = ProxyMetrics::isolated();
-        let dial_recorder = Arc::clone(&dial_metrics.tls_compliance);
         let dial_task = tokio::spawn(async move {
-            dial_client
-                .get_or_connect_channel(
-                    tls_addr,
-                    cache_a,
-                    key_a,
-                    "auth",
-                    tls_addr.port(),
-                    Some(&dial_btls),
-                    None,
-                    dial_pol_a.enforce_backend.as_ref(),
-                    None,
-                    None,
-                    dial_recorder,
-                    None,
-                )
-                .await
+            let filter = grpc_filter("auth", "auth", tls_addr.port(), &[]);
+            let server = auth_server(&filter, Some(&dial_btls), &dial_snap);
+            let dial = dial_client.dial(&server, tls_addr, cache_a, key_a, &dial_metrics, None);
+            dial.await
         });
 
         accepted.notified().await;
@@ -3264,22 +3549,12 @@ mod tests {
             l.local_addr().unwrap()
         };
         let (test_metrics, _reg) = ProxyMetrics::isolated();
-        let _ = client
-            .get_or_connect_channel(
-                closed_addr,
-                (closed_addr, key_a),
-                key_a,
-                "auth",
-                closed_addr.port(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Arc::clone(&test_metrics.tls_compliance),
-                None,
-            )
-            .await;
+        let filter = grpc_filter("auth", "auth", closed_addr.port(), &[]);
+        let snap = ProxySnapshot::default();
+        let server = auth_server(&filter, None, &snap);
+        let cache_key = (closed_addr, key_a);
+        let dial = client.dial(&server, closed_addr, cache_key, key_a, &test_metrics, None);
+        assert!(dial.await.is_err());
 
         assert!(
             !client.channels.contains_key(&expired_key),

@@ -472,7 +472,7 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 | `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied with validation warnings) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | Unix timestamp at which the first listener certificate expires; `0` without certificates |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
-| `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
+| `proxy_upstream_ejections_total` | Counter | `service` | Endpoints of backends and authorization servers passively ejected after failures |
 | `proxy_mirror_failures_total` | Counter | `service`, `reason` | Mirrored requests not sent completely, by mirror Service. Reasons: `invalid_tls`, `no_endpoint`, `busy` (128 in flight, or 64 with a streaming body), `connect`, `write`, `timeout`, `idle` (client paused its upload for 5 s), `closed` (target closed before the end of the body), `overflow` (over 1 MiB behind the primary), `aborted` (request body ended early) |
 | `proxy_upstream_pool_events_total` | Counter | `event` | Decisions of the upstream connection pool, for example `dial`, `reuse`, `h2_reuse`, `returned`, `idle_expired` |
 | `minkgw_ext_authz_requests_total` | Counter | `phase`, `protocol`, `decision` | ExternalAuth checks. Phases: `pre_routing`, `post_routing`. Decisions: `allow`, `deny`, `timeout`, `error`, `body_too_large` |
