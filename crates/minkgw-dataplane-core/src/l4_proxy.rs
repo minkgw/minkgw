@@ -27,7 +27,7 @@ static L4_CONNECTION_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>>
 /// Pause after a failed accept that is not the fault of one connection. At the
 /// limit of open files the waiting connection stays in the queue, so the next
 /// accept would fail at once, and the loop would take a CPU and fill the log.
-const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Default idle timeout for an L4 session. A session is closed only when
 /// *neither* direction has carried bytes for this long, so long-lived protocols
@@ -800,6 +800,8 @@ fn sni_mux_decision_over<'a>(
     };
     let best_listener = find_best_matching_listener(hostname, listeners).filter(|tls| {
         let tls = specificity(&tls.hostname);
+        #[cfg(all(test, not(coverage)))]
+        let tls = tls.filter(|_| !Mutation::HttpsListenersFirst.is_active());
         !https_hostnames.into_iter().any(|h| specificity(h) > tls)
     });
 
@@ -1464,28 +1466,8 @@ pub(crate) async fn accept_loop(
     recorder: Option<Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) {
     let _hold = drain.hold();
-    let mut draining = std::pin::pin!(drain.started());
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            () = &mut draining => return,
-            accepted = listener.accept() => accepted,
-        };
-        let (stream, peer) = match accepted {
-            Ok((stream, peer)) => (stream, crate::listen::canonical(peer)),
-            Err(e) => {
-                warn!("L4 proxy: accept error on port {}: {}", port, e);
-                if !is_connection_error(&e) {
-                    tokio::select! {
-                        biased;
-                        () = &mut draining => return,
-                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
-                    }
-                }
-                continue;
-            }
-        };
-
+    let serve = |stream, peer| {
+        let peer = crate::listen::canonical(peer);
         let permit = match L4_CONNECTION_SEMAPHORE.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
@@ -1494,7 +1476,7 @@ pub(crate) async fn accept_loop(
                     peer
                 );
                 drop(stream);
-                continue;
+                return;
             }
         };
 
@@ -1509,6 +1491,53 @@ pub(crate) async fn accept_loop(
                 handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs, recorder.as_ref());
             serve_connection(permit, peer, port, connection).await;
         });
+    };
+    accept_until_drained(port, &drain, || listener.accept(), serve).await;
+}
+
+/// Pass every connection that `accept` returns to `serve`, until the drain
+/// starts.
+pub(crate) async fn accept_until_drained<S, F>(
+    port: u16,
+    drain: &Drain,
+    accept: impl Fn() -> F,
+    serve: impl Fn(S, std::net::SocketAddr),
+) where
+    F: std::future::Future<Output = std::io::Result<(S, std::net::SocketAddr)>>,
+{
+    let mut draining = std::pin::pin!(drain.started());
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut draining => return,
+            accepted = accept() => accepted,
+        };
+        match accepted {
+            #[cfg(all(test, not(coverage)))]
+            Ok(_) if Mutation::DropAccepted.is_active() => {}
+            Ok((stream, peer)) => serve(stream, peer),
+            Err(e) => {
+                warn!("L4 proxy: accept error on port {}: {}", port, e);
+                let pause = !is_connection_error(&e);
+                #[cfg(all(test, not(coverage)))]
+                let pause = match Mutation::active() {
+                    Some(Mutation::RetryAcceptAtOnce) => false,
+                    Some(Mutation::PauseAfterEveryAcceptError) => true,
+                    _ => pause,
+                };
+                if pause {
+                    #[cfg(all(test, not(coverage)))]
+                    if Mutation::PauseOutlivesDrain.is_active() {
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut draining => return,
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1873,6 +1902,12 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
         .iter()
         .filter(|l| l.listener_port == port || l.listener_port == 0);
     let https_hostnames = cfg.https_hostnames.get(&port).into_iter().flatten();
+    #[cfg(all(test, not(coverage)))]
+    let https_hostnames: Vec<_> = match Mutation::active() {
+        Some(Mutation::TlsListenersFirst) => Vec::new(),
+        Some(Mutation::OtherPortsTakeNames) => cfg.https_hostnames.values().flatten().collect(),
+        _ => https_hostnames.collect(),
+    };
     sni_mux_decision_over(on_port, https_hostnames, sni)
 }
 

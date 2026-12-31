@@ -1,6 +1,6 @@
 //! Bounded model check of the dataplane's listener manager, config receiver,
-//! startup gate, request mirrors, L4 sessions, selection inputs, L4 selection and
-//! ejections (MIP-0004 §2 to §4.1, §4.3 to §4.5 and §5.1).
+//! startup gate, request mirrors, L4 sessions, selection inputs, L4 selection,
+//! TLS names, accepts and ejections (MIP-0004 §2 to §4.1, §4.3 to §4.7 and §5.1).
 //!
 //! [`explore`] searches every order of a bounded set of events. [`world`]
 //! drives the production [`ListenerManager::tick`] with scripted sockets.
@@ -9,16 +9,21 @@
 //! between a scripted client and target. [`idle`] runs an L4 session between two
 //! scripted peers. [`selection`] plans requests with scripted choices.
 //! [`l4_selection`] chooses TCP and UDP backends while configs change.
+//! [`tls_names`] asks for names while HTTPS and TLS listeners come and go.
+//! [`accept`] runs an accept loop that runs out of files.
 //! [`ejection`] ejects endpoints from several worker threads. [`verdict`]
 //! then checks that, from every reachable state, the
 //! dataplane settles in a good one once the events stop. [`scenarios`],
 //! [`startup_scenarios`], [`mirror_scenarios`], [`idle_scenarios`],
-//! [`selection_scenarios`], [`l4_selection_scenarios`] and [`ejection_scenarios`] hold the named worlds.
+//! [`selection_scenarios`], [`l4_selection_scenarios`], [`tls_names_scenarios`],
+//! [`accept_scenarios`] and [`ejection_scenarios`] hold the named worlds.
 //!
 //! [`ListenerManager::tick`]: crate::listener_manager::ListenerManager::tick
 //! [`receive_configs`]: crate::config_receiver::receive_configs
 //! [`StartupGate`]: crate::bootstrap::StartupGate
 
+mod accept;
+mod accept_scenarios;
 mod ejection;
 mod ejection_scenarios;
 mod explore;
@@ -34,6 +39,8 @@ mod selection;
 mod selection_scenarios;
 mod startup;
 mod startup_scenarios;
+mod tls_names;
+mod tls_names_scenarios;
 mod verdict;
 mod world;
 
@@ -177,6 +184,20 @@ pub(crate) enum Mutation {
     QualifiedNameOnlyFallback,
     /// Give each weighted backend the first position of the next one.
     InclusiveInterval,
+    /// Give a TLS listener every name that it matches, as before §4.6.
+    TlsListenersFirst,
+    /// Give an HTTPS listener every name that it matches.
+    HttpsListenersFirst,
+    /// Let the HTTPS listeners of other ports take names too.
+    OtherPortsTakeNames,
+    /// Accept again at once when no more files can be opened, as before §4.7.
+    RetryAcceptAtOnce,
+    /// Pause also when the client of one connection has closed it.
+    PauseAfterEveryAcceptError,
+    /// Finish the pause although the drain has started.
+    PauseOutlivesDrain,
+    /// Take a connection from the queue and serve nobody.
+    DropAccepted,
     /// Roll for mirrors that get all requests, or none.
     RollForCertainMirror,
     /// Eject without checking again, under the lock, that another endpoint is

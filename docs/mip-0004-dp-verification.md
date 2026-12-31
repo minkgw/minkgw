@@ -434,6 +434,18 @@ Give `a/db` and `b/db` the same port and distinct peers. Route to each in turn a
 
 For each transport, start at zero with weights `[1, 1]`. Open four sequential TCP connections or four new UDP sessions. Publish an unrelated HTTP change between each pair of selections. Require `A, B, A, B` with and without the updates. An extra datagram on a live session between selections keeps its backend and consumes no position. Also check a weight change and a zero-total list, for which `L4RouteTarget::select` returns `None`.
 
+### 4.6 Which listener gets a TLS name
+
+HTTPS and TLS listeners can share a port. The most specific hostname gets the connection, whichever protocol its listener has. At the same hostname it is the TLS listener. Up to 0.9.0 a TLS listener got every name that it matches, so a TLSRoute on `*.example.com` took over the connections of an HTTPS listener for `shop.example.com`.
+
+The model adds and removes nine listeners in every order. The production `apply_config` installs each config on top of the one before, and clients ask for three names. Two of the listeners are on another port and must never have a say. Which listener gets a name stands in a table of the scenario, so the harness does not repeat the comparison of the [mux](../crates/minkgw-dataplane-core/src/l4_proxy.rs).
+
+### 4.7 An accept loop without files
+
+An accept that fails because the process has no file left leaves the connection in the queue. The next one would fail at once, so the loop waits for 250 ms. It does not wait if only the client of one connection has gone, and the drain ends the wait.
+
+The model runs the production `accept_until_drained` over a scripted listening socket. Like Linux, the socket needs a file before it looks at its queue. Clients connect, some of them close the connection before it is accepted, files run out and become free, and the drain starts. After every step, each client that has not closed its connection must be served or still wait, in the order of arrival. The model cannot reach how the limit of open files is raised at the start, because that is a property of the process. A [test](../crates/minkgw-dataplane/tests/open_files.rs) starts the binary with a low limit instead.
+
 ## 5. Concurrent workers and connection lifetimes
 
 ### 5.1 Two small schedules worth testing
