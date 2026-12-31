@@ -24,3 +24,8 @@ reason = "Every path is checked for encoded characters and doubled slashes, so t
 scenario = "plan_request_prefix_scan"
 max_increase_percent = 9.0
 reason = "The same check. How the compiler builds its loop differs between machines: +1% on one and +7% in CI."
+
+[[accepted]]
+scenario = "plan_request_no_match"
+max_increase_percent = 9.0
+reason = "The same check, for a request that matches no route: about 220 instructions more."
