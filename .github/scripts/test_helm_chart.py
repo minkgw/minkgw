@@ -554,6 +554,21 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         own = self._template_controller_env("--set", "grpcTls.secretName=own")
         self.assertEqual(own["MINKGW_GRPC_TLS_SECRET"], "own")
 
+    def test_controller_pod_meets_the_restricted_pod_security_standard(self) -> None:
+        # A namespace with the Pod Security level "restricted" refuses other pods.
+        deployment = self._template_controller_raw()
+        for line in (
+            "runAsNonRoot: true",
+            "runAsUser: 1000",
+            "seccompProfile:\n          type: RuntimeDefault",
+            "allowPrivilegeEscalation: false",
+            "drop:\n              - ALL",
+        ):
+            self.assertIn(f"{line}\n", deployment)
+        self.assertNotRegex(deployment, r"hostNetwork|hostPID|hostIPC|hostPort|hostPath|privileged")
+        volumes = deployment.split("\n      volumes:\n")[1]
+        self.assertEqual(re.findall(r"^          (\w+):$", volumes, re.M), ["secret"])
+
     def test_controller_network_policy_is_opt_in(self) -> None:
         name = "controller-networkpolicy.yaml"
         self.assertIsNone(_find_doc_by_source(self._template_full_docs(), name))

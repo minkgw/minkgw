@@ -1847,7 +1847,7 @@ mod tests {
 
         // 4. Initial create uses SERVICE_CREATE_FIELD_MANAGER, RV-guarded SSA PATCH with FIELD_MANAGER (cluster_ip == None),
         //    and RV-guarded merge patch dropping SERVICE_CREATE_FIELD_MANAGER from managedFields.
-        let svc = apply(&client, &g, &t).await.unwrap();
+        let svc = apply(&client, &g, &t).await.unwrap().service;
         assert_eq!(
             svc.spec.as_ref().unwrap().cluster_ip.as_deref(),
             Some("10.43.250.10")
@@ -2085,7 +2085,7 @@ mod tests {
         state.lock().unwrap().service_actions.clear();
 
         // 9. Once conflict clears, changing static ClusterIP runs preflight, deletes owned Service with UID+RV, and recreates on 10.43.250.11.
-        let recreated = apply(&client, &g, &t).await.unwrap();
+        let recreated = apply(&client, &g, &t).await.unwrap().service;
         assert_eq!(
             recreated.spec.unwrap().cluster_ip.as_deref(),
             Some("10.43.250.11")
@@ -2271,7 +2271,7 @@ mod tests {
         // 12c. Dynamic mode when Service is absent uses create-only POST -> RV-guarded SSA PATCH -> MERGE;
         // and a POST 409 race with a concurrent foreign Service returns ServiceNotOwned cleanly.
         state.lock().unwrap().live_svc = None;
-        let dyn_created = apply(&client, &g, &t).await.unwrap();
+        let dyn_created = apply(&client, &g, &t).await.unwrap().service;
         assert!(!has_service_create_manager(&dyn_created.metadata));
         assert!(has_apply_manager(&dyn_created.metadata, FIELD_MANAGER));
         {
@@ -2333,7 +2333,7 @@ mod tests {
             },
             "spec": { "clusterIP": "10.43.250.11" }
         }));
-        let recovered = apply(&client, &g, &t).await.unwrap();
+        let recovered = apply(&client, &g, &t).await.unwrap().service;
         assert!(!has_service_create_manager(&recovered.metadata));
         assert!(has_apply_manager(&recovered.metadata, FIELD_MANAGER));
         state.lock().unwrap().service_actions.clear();
@@ -2341,7 +2341,7 @@ mod tests {
 
         // 14. Static -> dynamic transition checks ownership via GET, preserves ClusterIP, and completes with RV-guarded SSA PATCH.
         g.static_addresses.clear();
-        let dyn_svc = apply(&client, &g, &t).await.unwrap();
+        let dyn_svc = apply(&client, &g, &t).await.unwrap().service;
         assert_eq!(
             dyn_svc.spec.unwrap().cluster_ip.as_deref(),
             Some("10.43.250.11")
@@ -2856,7 +2856,7 @@ mod tests {
         let client = kube::Client::new(svc_fn, "infra");
 
         // 1. Initial NodePort create allocates 31956 (port 80) and 31957 (port 82).
-        let init = apply(&client, &g, &t).await.unwrap();
+        let init = apply(&client, &g, &t).await.unwrap().service;
         let init_nps: Vec<(i32, Option<i32>)> = init
             .spec
             .as_ref()
@@ -2875,7 +2875,7 @@ mod tests {
             value: "10.43.250.31".into(),
             ip: "10.43.250.31".parse().unwrap(),
         }];
-        let swapped = apply(&client, &g, &t).await.unwrap();
+        let swapped = apply(&client, &g, &t).await.unwrap().service;
         assert_eq!(
             swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
             Some("10.43.250.31")
@@ -2930,7 +2930,7 @@ mod tests {
 
         // 4. If a concurrent Service grabs a preserved nodePort (422 mentioning nodePort), fallback retries cleanly without explicit nodePorts.
         state.lock().unwrap().reject_explicit_node_port_once = true;
-        let fallback = apply(&client, &g, &t).await.unwrap();
+        let fallback = apply(&client, &g, &t).await.unwrap().service;
         let fallback_nps: Vec<(i32, Option<i32>)> = fallback
             .spec
             .as_ref()
@@ -3229,7 +3229,7 @@ mod tests {
         let client = kube::Client::new(svc_fn, "infra");
 
         // 1. Provision initial Service on 10.43.250.10 with ports [80, 81] and old annotation.
-        let init = apply(&client, &g, &t).await.unwrap();
+        let init = apply(&client, &g, &t).await.unwrap().service;
         assert_eq!(
             init.spec.as_ref().unwrap().cluster_ip.as_deref(),
             Some("10.43.250.10")
@@ -4115,7 +4115,10 @@ mod tests {
         let store = crate::store::ConfigStore::new();
 
         // 1. Initial apply creates svc-uid-wl-1 on 10.43.250.10 [80, 81].
-        let init = apply_with_store(&client, &store, &g, &t).await.unwrap();
+        let init = apply_with_store(&client, &store, &g, &t)
+            .await
+            .unwrap()
+            .service;
         assert_eq!(init.metadata.uid.as_deref(), Some("svc-uid-wl-1"));
 
         // 2. Request 10.43.250.11 + port 82 -> real POST 403, rollback restores .10 [80, 81] as svc-uid-wl-2
@@ -4193,7 +4196,10 @@ mod tests {
             port: 80,
             protocol: L4Protocol::Tcp,
         }];
-        let fixed = apply_with_store(&client, &store, &g, &t).await.unwrap();
+        let fixed = apply_with_store(&client, &store, &g, &t)
+            .await
+            .unwrap()
+            .service;
         assert_eq!(
             fixed.spec.as_ref().unwrap().cluster_ip.as_deref(),
             Some("10.43.250.11")

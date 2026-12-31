@@ -545,6 +545,17 @@ kubectl logs -n minkgw deploy/minkgw-controller | grep -E 'PANIC|BUG|compilation
 
 If you see the BUG message, the controller needs a restart. File a bug with the preceding panic backtrace.
 
+### Dataplane Pods Do Not Start
+
+**Symptom**: A Gateway stays `Programmed=False` with reason `NoResources` and `The data plane pods do not start: ...`.
+
+**What to check**: The rest of the message is what Kubernetes reports on the Deployment of the Gateway. An admission rule or a quota of the namespace refuses the pods, or they were not ready within ten minutes, for example because the image cannot be pulled. The pods meet the Pod Security level `restricted`, but not every rule of other admission controllers.
+
+```bash
+kubectl describe gateway -n <gateway-namespace> <gateway>
+kubectl get events -n <gateway-namespace> --field-selector type=Warning
+```
+
 ### gRPC Stream Disconnects
 
 **Symptom**: `grpc_stream_connected` flapping between 0 and 1, or stuck at 0. Dataplane logs show stream errors.

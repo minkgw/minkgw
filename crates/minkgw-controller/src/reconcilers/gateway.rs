@@ -1596,6 +1596,8 @@ pub(crate) enum ProvisioningOutcome {
     MissingGatewayRef,
     Provisioned {
         service: Box<k8s_openapi::api::core::v1::Service>,
+        /// Why its pods do not start, if Kubernetes says so.
+        pod_problem: Option<String>,
         static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
         uid: String,
     },
@@ -1832,9 +1834,15 @@ pub(crate) fn reconcile_gateway_post(
         ProvisioningOutcome::MissingGatewayRef => Vec::new(),
         ProvisioningOutcome::Provisioned {
             service: svc,
+            pod_problem,
             static_addrs,
             uid,
         } => {
+            // Pods from before a rollout may still serve the Gateway.
+            if let Some(problem) = pod_problem.filter(|_| !is_programmed) {
+                log::warn!("Gateway {namespace}/{name}: {problem}");
+                programmed_failure = Some(("NoResources", problem));
+            }
             let svc_name = svc
                 .metadata
                 .name
@@ -2401,15 +2409,16 @@ pub(crate) fn plan_gateway_provisioning(
 }
 
 pub(crate) fn map_provision_result(
-    result: Result<k8s_openapi::api::core::v1::Service, super::provisioner::ProvisionError>,
+    result: Result<super::provisioner::Provisioned, super::provisioner::ProvisionError>,
     static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
     uid: String,
     namespace: &str,
     name: &str,
 ) -> Result<ProvisioningOutcome, ReconcileError> {
     match result {
-        Ok(svc) => Ok(ProvisioningOutcome::Provisioned {
-            service: Box::new(svc),
+        Ok(applied) => Ok(ProvisioningOutcome::Provisioned {
+            service: Box::new(applied.service),
+            pod_problem: applied.pod_problem,
             static_addrs,
             uid,
         }),
@@ -6453,7 +6462,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             gw2_ref.static_addresses =
                 provisioner::resolve_static_addresses(&gw2_created.spec.addresses, &tpl).unwrap();
 
-            let svc2 = provisioner::apply(&client, &gw2_ref, &tpl).await.unwrap();
+            let svc2 = provisioner::apply(&client, &gw2_ref, &tpl)
+                .await
+                .unwrap()
+                .service;
             let svc2_name = svc2.metadata.name.clone().unwrap();
             let managers2: Vec<&str> = svc2
                 .metadata
@@ -6835,7 +6847,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         .unwrap();
         gw4_ref.static_addresses =
             provisioner::resolve_static_addresses(&gw4.spec.addresses, &tpl).unwrap();
-        let svc4_orig = provisioner::apply(&client, &gw4_ref, &tpl).await.unwrap();
+        let svc4_orig = provisioner::apply(&client, &gw4_ref, &tpl).await.unwrap().service;
         let svc4_orig_uid = svc4_orig.metadata.uid.clone().unwrap();
         assert_eq!(
             svc4_orig.spec.as_ref().unwrap().cluster_ip.as_deref(),
@@ -6932,7 +6944,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
             let svc5_init = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_eq!(
                 svc5_init.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.42")
@@ -6956,7 +6969,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc5_swapped = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_eq!(
                 svc5_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.44")
@@ -6984,7 +6998,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc5_pruned = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             let pruned_ports = svc5_pruned.spec.as_ref().unwrap().ports.as_ref().unwrap();
             assert_eq!(pruned_ports.len(), 1);
             assert_eq!(pruned_ports[0].port, 80);
@@ -7308,7 +7323,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 value: "10.96.0.42".into(),
                 ip: "10.96.0.42".parse().unwrap(),
             }];
-            let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7)
+                .await
+                .unwrap()
+                .service;
             let svc7_init_uid = svc7_init.metadata.uid.clone().unwrap();
             let init7_ports = svc7_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
             let np7_80 = init7_ports
@@ -7361,7 +7379,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 value: "10.96.0.44".into(),
                 ip: "10.96.0.44".parse().unwrap(),
             }];
-            let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7)
+                .await
+                .unwrap()
+                .service;
             releaser.await.unwrap();
 
             assert_ne!(
@@ -7444,7 +7465,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc8_init = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             let svc8_init_uid = svc8_init.metadata.uid.clone().unwrap();
             let init8_ports = svc8_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
             let np8_80 = init8_ports
@@ -7518,7 +7540,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
             let svc8_swapped = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_ne!(
                 svc8_swapped.metadata.uid.as_deref(),
                 Some(svc8_init_uid.as_str())
@@ -7553,6 +7576,104 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             let _ = gws_api.delete("gw-np-xrec", &DeleteParams::default()).await;
         })
         .await;
+    }
+
+    /// Kubernetes reports on the Deployment why it cannot start pods. Whoever made
+    /// the Gateway looks at its status, and may not know of the Deployment.
+    #[tokio::test]
+    async fn a_gateway_without_a_data_plane_says_why_its_pods_do_not_start() {
+        use kube::client::Body;
+        use std::sync::Mutex;
+
+        let forbidden = r#"pods "gw-1" is forbidden: violates PodSecurity "restricted:latest""#;
+        let refused = json!([
+            { "type": "Progressing", "status": "True", "reason": "NewReplicaSetCreated" },
+            {
+                "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
+                "message": forbidden
+            },
+        ]);
+        let late = json!([
+            { "type": "Available", "status": "False", "message": "no minimum availability" },
+            {
+                "type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded",
+                "message": "ReplicaSet \"gw-1\" has timed out progressing."
+            },
+        ]);
+        let starting = json!([
+            { "type": "Available", "status": "False", "message": "no minimum availability" },
+            { "type": "Progressing", "status": "True", "message": "is progressing" },
+        ]);
+        let waiting = "Waiting for a data plane to apply the current configuration";
+        for (conditions, reason, message) in [
+            (refused, "NoResources", forbidden),
+            (late, "NoResources", "has timed out progressing"),
+            (starting, "Pending", waiting),
+            (json!(null), "Pending", waiting),
+        ] {
+            let statuses = Arc::new(Mutex::new(Vec::new()));
+            let written = Arc::clone(&statuses);
+            let api = tower::service_fn(move |req: http::Request<Body>| {
+                let (written, conditions) = (Arc::clone(&written), conditions.clone());
+                async move {
+                    let path = req.uri().path().to_string();
+                    let is_get = req.method() == http::Method::GET;
+                    let body = req.into_body().collect_bytes().await.unwrap();
+                    let mut object: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    if path.ends_with("/status") {
+                        written.lock().unwrap().push(object["status"].clone());
+                        object["spec"] = json!({ "gatewayClassName": "minkgw", "listeners": [] });
+                    } else if path.contains("/deployments") {
+                        object["status"] = json!({ "conditions": conditions });
+                    } else if path.contains("/services") {
+                        object["spec"]["clusterIP"] = json!("10.96.1.10");
+                    }
+                    if is_get {
+                        object = json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "NotFound", "code": 404
+                        });
+                    } else {
+                        object["metadata"]["uid"] = json!("uid-of-it");
+                        object["metadata"]["resourceVersion"] = json!("1");
+                    }
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(if is_get { 404 } else { 200 })
+                            .body(Body::from(object.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let store = Arc::new(ConfigStore::new());
+            store.gateway_classes.insert(
+                "minkgw".into(),
+                crate::store::GatewayClassState {
+                    accepted: true,
+                    ..Default::default()
+                },
+            );
+            let ctx = Arc::new(ReconcileContext {
+                store,
+                client: kube::Client::new(api, "default"),
+            });
+            let mut template = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+            template.grpc_tls_secret = None;
+            let gw = Arc::new(make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false));
+            reconcile_gateway_with_template(gw, ctx, &template)
+                .await
+                .unwrap();
+
+            let statuses = statuses.lock().unwrap();
+            let conditions = statuses.last().unwrap()["conditions"].as_array().unwrap();
+            let programmed = conditions.iter().find(|c| c["type"] == "Programmed");
+            let programmed = programmed.unwrap();
+            assert_eq!(programmed["status"], "False");
+            assert_eq!(programmed["reason"], reason);
+            let text = programmed["message"].as_str().unwrap();
+            assert!(text.contains(message), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -8743,6 +8864,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let status_of = |gw: &Gateway, svc: &k8s_openapi::api::core::v1::Service, probe| {
             let outcome = ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             };
@@ -8874,6 +8996,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8897,6 +9020,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8919,6 +9043,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8930,6 +9055,29 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
         assert_eq!(post_ok.action, Action::await_change());
         assert!(store.provisioned_gateways.contains_key(&key));
+
+        // While a data plane serves the config, new pods that do not start
+        // leave the Gateway programmed.
+        store.compiled_fingerprint.store(1, Ordering::Release);
+        store.set_compiled_slice(&key, 1);
+        assert!(store.record_applied("infra/old-pod", key.clone(), 1));
+        let post_rollout = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                pod_problem: Some("quota".into()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::Probed(true),
+        );
+        let conditions = &post_rollout.desired_status["status"]["conditions"];
+        let mut conditions = conditions.as_array().unwrap().iter();
+        assert!(conditions.any(|c| c["type"] == "Programmed" && c["status"] == "True"));
+        store.forget_data_plane("infra/old-pod");
         assert!(store.gateway_dataplane_service.contains_key(&key));
 
         // Unchanged status diff (including attached route & ListenerSet counts).
@@ -8956,6 +9104,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8979,6 +9128,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },

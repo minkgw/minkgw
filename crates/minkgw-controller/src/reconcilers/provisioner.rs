@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{
-    Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
+    Deployment, DeploymentCondition, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::autoscaling::v2::{
     CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec,
@@ -26,9 +26,9 @@ use k8s_openapi::api::autoscaling::v2::{
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, HTTPGetAction, Lifecycle,
     LifecycleHandler, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
-    ResourceRequirements, Secret, SecretKeySelector, SecretVolumeSource, SecurityContext, Service,
-    ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction, Toleration,
-    TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
+    ResourceRequirements, SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource,
+    SecurityContext, Service, ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction,
+    Toleration, TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -1369,6 +1369,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         run_as_non_root: Some(true),
                         run_as_user: Some(1000),
                         fs_group: Some(1000),
+                        seccomp_profile: Some(SeccompProfile {
+                            type_: "RuntimeDefault".into(),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     topology_spread_constraints,
@@ -1786,6 +1790,31 @@ async fn apply_deployment(
     unreachable!("apply_deployment loop returns on success or final error")
 }
 
+/// What the status of a Gateway takes from its generated objects, as the API
+/// server now has them.
+#[derive(Debug)]
+pub struct Provisioned {
+    pub service: Service,
+    /// See [`pod_problem`].
+    pub pod_problem: Option<String>,
+}
+
+/// Why the Deployment has no working pods, if Kubernetes says so: an admission
+/// rule or a quota refuses new ones, or they do not become ready.
+fn pod_problem(deployment: &Deployment) -> Option<String> {
+    let conditions = deployment.status.as_ref()?.conditions.as_ref()?;
+    let find = |type_: &str, status: &str| {
+        let is_it = |c: &&DeploymentCondition| c.type_ == type_ && c.status == status;
+        conditions.iter().find(is_it)
+    };
+    let condition = find("ReplicaFailure", "True").or_else(|| find("Progressing", "False"))?;
+    let message = condition
+        .message
+        .as_deref()
+        .or(condition.reason.as_deref())?;
+    Some(format!("The data plane pods do not start: {message}"))
+}
+
 /// Server-side-apply the generated objects for a Gateway using controller store
 /// replacement tracking so failed replacements suppress thrashing watch loops and
 /// terminating `NodePort` deletions preserve ports across reconciles.
@@ -1794,7 +1823,7 @@ pub async fn apply_with_store(
     store: &crate::store::ConfigStore,
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         Some(&store.service_replacements),
@@ -1816,7 +1845,7 @@ pub(crate) async fn apply_with_store_delete_wait(
     tpl: &DataplaneTemplate,
     delete_wait_timeout: std::time::Duration,
     delete_poll_interval: std::time::Duration,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         Some(&store.service_replacements),
@@ -1830,8 +1859,7 @@ pub(crate) async fn apply_with_store_delete_wait(
     .await
 }
 
-/// Server-side-apply the generated objects for a Gateway and return the
-/// Service as the API server now has it (for address reporting). The Service is
+/// Server-side-apply the generated objects for a Gateway. The Service is
 /// applied first so an unusable static ClusterIP fails fast without creating
 /// unused dataplane workloads, and the CA Secret is written before the
 /// Deployment so the pods never start against a missing volume.
@@ -1839,7 +1867,7 @@ pub async fn apply(
     client: &kube::Client,
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         None,
@@ -1859,14 +1887,14 @@ async fn apply_inner(
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
     delete_wait: service_lifecycle::DeleteWaitConfig,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
-    let svc = Box::pin(service_lifecycle::apply_service_with_delete_wait(
+    let service = Box::pin(service_lifecycle::apply_service_with_delete_wait(
         client,
         &services,
         ns,
@@ -1924,7 +1952,10 @@ async fn apply_inner(
         cleanup_owned_resource(&hpas, ns, &name, gw).await?;
     }
 
-    Ok(svc)
+    Ok(Provisioned {
+        service,
+        pod_problem: pod_problem(&deployment),
+    })
 }
 
 const MAX_CLEANUP_ATTEMPTS: usize = 3;
@@ -2200,6 +2231,36 @@ pub(super) mod tests {
         let ports = svc.spec.unwrap().ports.unwrap();
         assert_eq!(ports.len(), 1);
         assert_eq!(ports[0].port, 65535);
+    }
+
+    /// A namespace with the Pod Security level `restricted` refuses other pods.
+    /// The rules: <https://kubernetes.io/docs/concepts/security/pod-security-standards/>
+    #[test]
+    fn dataplane_pods_meet_the_restricted_pod_security_standard() {
+        let pod = desired_deployment(&gw(), &tpl()).spec.unwrap().template;
+        let pod = serde_json::to_value(pod.spec.unwrap()).unwrap();
+        let security = &pod["securityContext"];
+        assert_eq!(security["runAsNonRoot"], true);
+        assert_ne!(security["runAsUser"], 0);
+        assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+        for host in ["hostNetwork", "hostPID", "hostIPC"] {
+            assert!(pod[host].is_null(), "{host}");
+        }
+        for volume in pod["volumes"].as_array().unwrap() {
+            let allowed = ["projected", "secret"].iter().any(|t| !volume[t].is_null());
+            assert!(allowed, "{volume}");
+        }
+        for container in pod["containers"].as_array().unwrap() {
+            let security = &container["securityContext"];
+            assert_eq!(security["allowPrivilegeEscalation"], false);
+            assert_eq!(security["capabilities"]["drop"], serde_json::json!(["ALL"]));
+            assert_eq!(
+                security["capabilities"]["add"],
+                serde_json::json!(["NET_BIND_SERVICE"])
+            );
+            let ports = container["ports"].as_array().unwrap();
+            assert!(ports.iter().all(|port| port["hostPort"].is_null()));
+        }
     }
 
     #[test]
