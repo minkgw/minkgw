@@ -591,6 +591,8 @@ pub struct L4RouteTarget {
     pub listener: L4Listener,
     pub backends: Vec<L4Backend>,
     total_weight: u64,
+    /// How far apart in the list of weights two connections in a row are.
+    stride: u64,
     counter: std::sync::atomic::AtomicU64,
 }
 
@@ -601,6 +603,7 @@ impl L4RouteTarget {
             listener,
             backends,
             total_weight,
+            stride: rotation_stride(total_weight),
             counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -619,7 +622,9 @@ impl L4RouteTarget {
 
     /// Weighted round-robin choice. Deterministic: over `total_weight`
     /// consecutive connections each backend is chosen exactly `weight` times,
-    /// which keeps the conformance suite's ±5% tolerance trivially.
+    /// which keeps the conformance suite's ±5% tolerance trivially. The choices
+    /// of a backend are spread over the rotation, so that each has about its
+    /// share after a few connections too.
     pub fn select(&self) -> Option<&L4Backend> {
         self.select_at(&mut &self.counter)
     }
@@ -636,7 +641,8 @@ impl L4RouteTarget {
             }
             return None;
         }
-        let n = positions.position() % self.total_weight;
+        let n = u128::from(positions.position()) * u128::from(self.stride);
+        let n = (n % u128::from(self.total_weight)) as u64;
         let mut cumulative = 0u64;
         self.backends.iter().find(|b| {
             cumulative += b.weight as u64;
@@ -652,6 +658,21 @@ impl L4RouteTarget {
     pub(crate) fn position(&self) -> u64 {
         self.counter.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// A stride that visits all places of a rotation of `total` before it comes to
+/// one again, and spreads the first ones evenly: the golden section of `total`,
+/// or the next number without a common divisor.
+fn rotation_stride(total: u64) -> u64 {
+    fn divisor(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { divisor(b, a % b) }
+    }
+    // 2^64 divided by the golden ratio.
+    const GOLDEN: u128 = 0x9E37_79B9_7F4A_7C15;
+    let section = ((u128::from(total) * GOLDEN) >> 64) as u64;
+    (section.max(1)..total)
+        .find(|stride| divisor(total, *stride) == 1)
+        .unwrap_or(1)
 }
 
 /// TLS mode for a TLS listener.
@@ -2369,6 +2390,45 @@ mod tests {
         assert_eq!(counts.get("v3"), None, "weight 0 must never be selected");
     }
 
+    /// A dataplane may get only a few connections before it is replaced, so the
+    /// backends must have about their share after any number of them.
+    #[test]
+    fn l4_backends_have_their_share_long_before_the_rotation_ends() {
+        for weights in [
+            &[1, 1][..],
+            &[100, 100],
+            &[500_000, 500_001],
+            &[999_983, 1_000_000],
+            &[1_000_000, 0, 1_000_000, 1_000_000],
+            &[70, 30],
+            &[1, 99],
+            &[1, 999_999],
+            &[u32::MAX, u32::MAX],
+        ] {
+            let names = ["a", "b", "c", "d"];
+            let list: Vec<_> = names
+                .iter()
+                .zip(weights)
+                .map(|(n, w)| (*n, 1, *w))
+                .collect();
+            let target = tcp_target(&list);
+            let total: f64 = weights.iter().map(|w| f64::from(*w)).sum();
+            let mut counts = [0u32; 4];
+            for connections in 1..=20_000 {
+                let selected = target.select().unwrap();
+                counts[names.iter().position(|n| *n == selected.service).unwrap()] += 1;
+                for (count, weight) in counts.iter().zip(weights) {
+                    let share = f64::from(connections) * f64::from(*weight) / total;
+                    assert!(
+                        (f64::from(*count) - share).abs() < 5.0,
+                        "{weights:?}: {counts:?} after {connections}"
+                    );
+                    assert!(*weight > 0 || *count == 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_tcp_target_invalid_backend_keeps_its_share_without_an_address() {
         let target = tcp_target(&[("", 0, 80), ("ok", 3000, 20)]);
@@ -2398,6 +2458,7 @@ mod tests {
             (&[1, 1][..], &["0", "1"][..]),
             (&[0, 1], &["1"]),
             (&[2, 0, 1], &["0", "0", "2"]),
+            (&[4, 2], &["0", "1", "1", "0", "0", "0"]),
         ] {
             let backends = weights.iter().enumerate();
             let names: Vec<_> = backends.map(|(n, w)| (n.to_string(), *w)).collect();
