@@ -143,8 +143,8 @@ dataplane:
   tolerations: []
   priorityClassName: ""
   # Proxy worker threads per dataplane pod. Empty: sized from the pod's cgroup
-  # CPU limit if one is set, else the node's CPU count (the pods have no CPU
-  # limit by default, so they can use spare cores under load).
+  # CPU limit if one is set, else the node's CPU count (the chart gives the pods
+  # no CPU limit, so they can use spare cores under load).
   threads: ""
   # OpenTelemetry tracing: one span per forwarded request, exported over
   # OTLP/gRPC. Off while endpoint is empty. The span continues the client's W3C

@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 > - **Paths with dot segments or encoded letters:** the backend gets `/public/../admin` as `/admin` and `/%7Euser` as `/~user`. Nothing else in a path is changed for the backend: `//`, `%2F` and `%2B` stay as sent.
 > - **Regular expressions for paths** are matched against the path with repeated slashes joined and characters such as `%40` (`@`) decoded. An expression that looks for `//` or `%40` no longer matches.
 > - **Encoded slashes:** a request with `%2F`, `%5C` or `\` in its path is answered with `400` if it would get another route, or none, with a plain slash in that place, or if that makes a `.` or `..` a segment of its own, as in `/public%2F..%2Fadmin`. This can affect routes like `/files/[^/]+/raw` that expect `%2F` in a parameter. A request that gets the same route either way, such as `/projects/group%2Fname` with a route for `/projects`, is forwarded as before.
+> - **Helm values:** `helm upgrade` refuses values that the chart does not know, or that have the wrong type. They had no effect before, or a wrong one, so remove or correct them. The chart still accepts every value that an older chart had.
 
 ### Security
 
@@ -50,6 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Pod Security `restricted` refused both pods:** they had no `seccompProfile`. Both now have `RuntimeDefault`. If you set `controller.securityContext` in your values, it is merged with the default, so the controller gets it too.
 - **A Gateway did not say why its pods do not start:** if an admission rule or a quota refuses the dataplane pods, or they do not become ready in time, the Gateway now has `Programmed=False` with reason `NoResources` and the message of the Deployment.
 - **A new certificate for the config stream needed a restart of the controller:** until then, dataplanes that connected again with the new CA were refused. This happened with each sync of Argo CD, because `helm template` renders a new CA each time. The controller now loads a new certificate itself. The deployment guide says how to keep one certificate with Argo CD.
+- **Typos in Helm values were accepted silently:** `controller.replcas` or `grpcTls.enable` had no effect and gave no error. Helm now refuses every value that the chart does not know, and values of the wrong type.
 - The troubleshooting guide looked for the logs of the dataplane in the namespace of the controller. They are in the namespace of the Gateway.
 
 ## [0.9.0] - 2026-12-30

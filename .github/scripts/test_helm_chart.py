@@ -142,11 +142,9 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertTrue(VALUES_SCHEMA.is_file(), "missing deploy/helm/values.schema.json")
         schema = json.loads(VALUES_SCHEMA.read_text(encoding="utf-8"))
         self.assertEqual(schema.get("type"), "object")
-        self.assertNotIn("additionalProperties", schema)
         self.assertNotIn("required", schema)
 
         ctrl_props = schema["properties"]["controller"]["properties"]
-        self.assertNotIn("replicas", ctrl_props)
         self.assertIs(ctrl_props["leaderSelector"].get("additionalProperties"), False)
         self.assertEqual(
             ctrl_props["leaderSelector"]["properties"]["enabled"],
@@ -195,8 +193,6 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertEqual(ctrl_props["priorityClassName"], {"type": "string"})
 
         dp_props = schema["properties"]["dataplane"]["properties"]
-        self.assertNotIn("replicasPerGateway", dp_props)
-        self.assertNotIn("staleConfigGraceSeconds", dp_props)
         self.assertEqual(dp_props["manageReplicas"], {"type": "boolean"})
         self.assertIs(dp_props["autoscaling"].get("additionalProperties"), False)
         hpa_props = dp_props["autoscaling"]["properties"]
@@ -244,11 +240,40 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertEqual(dp_props["tolerations"], {"type": "array", "items": {"type": "object"}})
         self.assertEqual(dp_props["priorityClassName"], {"type": "string"})
         self.assertEqual(
-            dp_props["service"],
-            {
-                "type": "object",
-                "properties": {"loadBalancerIpAnnotation": {"type": "string"}},
-            },
+            dp_props["service"]["properties"]["loadBalancerIpAnnotation"], {"type": "string"}
+        )
+
+    def test_values_schema_knows_every_key(self) -> None:
+        """An unknown key is a mistake, except in values that Kubernetes defines.
+
+        Helm checks values.yaml itself too, so a new value needs an entry here.
+        """
+        open_objects = []
+
+        def visit(node: dict, path: str) -> None:
+            if node.get("type") != "object":
+                return
+            if "properties" not in node:
+                open_objects.append(path)
+                return
+            self.assertIs(node.get("additionalProperties"), False, path)
+            for name, child in node["properties"].items():
+                visit(child, f"{path}.{name}".lstrip("."))
+
+        visit(json.loads(VALUES_SCHEMA.read_text(encoding="utf-8")), "")
+        self.assertEqual(
+            open_objects,
+            [
+                "global",
+                "controller.securityContext",
+                "controller.containerSecurityContext",
+                "controller.resources",
+                "controller.affinity",
+                "controller.nodeSelector",
+                "dataplane.nodeSelector",
+                "dataplane.service.annotations",
+                "serviceAccount.annotations",
+            ],
         )
 
     def test_controller_templates_preserve_zero_false_and_helpers(self) -> None:
@@ -1052,6 +1077,26 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "1")
 
+    def test_values_that_only_other_charts_or_kubernetes_know_are_accepted(self) -> None:
+        env = self._template_controller_env(
+            # From a parent chart that has minkgw as a dependency.
+            *("--set", "global.region=eu", "--set", "enabled=true"),
+            *("--set", "controller.resources.limits.cpu=1"),
+            *("--set", "controller.securityContext.fsGroupChangePolicy=OnRootMismatch"),
+            *("--set", "dataplane.service.annotations.internal=true"),
+            *("--set", "dataplane.resources.requests.cpu=0.5"),
+            *("--set", "dataplane.tracing.endpoint=http://otel:4317"),
+            *("--set", "dataplane.tracing.samplerArg=0.1"),
+            *("--set-string", "dataplane.threads=4,dataplane.accessLog=true"),
+            *("--set-string", "controller.grpcPort=443,serviceAccount.annotations.a=1"),
+        )
+        self.assertEqual(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"], "internal=true,")
+        self.assertEqual(env["MINKGW_DATAPLANE_CPU_REQUEST"], "0.5")
+        self.assertEqual(env["MINKGW_DATAPLANE_TRACES_SAMPLER_ARG"], "0.1")
+        self.assertEqual(env["MINKGW_DATAPLANE_THREADS"], "4")
+        self.assertEqual(env["MINKGW_DATAPLANE_ACCESS_LOG"], "true")
+        self.assertRegex(env["MINKGW_CONTROLLER_ADDR"], ":443$")
+
     def test_custom_overrides_and_json_serialization(self) -> None:
         custom = self._template_controller_env(
             "--set",
@@ -1306,6 +1351,27 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "dataplane.autoscaling.bogus=1"),
             ("--set", "controller.pdb.bogus=1"),
             ("--set", "controller.leaderSelector.bogus=true"),
+            ("--set", "dataplan.replicasPerGateway=3"),
+            ("--set", "controller.replcas=2"),
+            ("--set", "dataplane.replicaPerGateway=3"),
+            ("--set", "dataplane.pdb.minAvailable=1"),
+            ("--set", "dataplane.service.loadBalancerIP=192.0.2.1"),
+            ("--set", "dataplane.topologySpread.enable=false"),
+            ("--set", "dataplane.tracing.endpont=http://otel:4317"),
+            # The data plane pods never get a CPU limit.
+            ("--set", "dataplane.resources.limits.cpu=1"),
+            ("--set", "grpcTls.enable=false"),
+            ("--set", "serviceAccount.annotation.a=b"),
+            # Any string would switch these on.
+            ("--set-string", "grpcTls.enabled=false"),
+            ("--set-string", "serviceAccount.create=false"),
+            # A number would end up as "%!s(int64=1234567)" in the image.
+            ("--set", "controller.image.tag=1234567"),
+            ("--set", "dataplane.image.pullPolicy=never"),
+            ("--set", "dataplane.service.type=Loadbalancer"),
+            # These were replaced by the default.
+            ("--set", "dataplane.replicasPerGateway=0"),
+            ("--set", "dataplane.threads=many"),
         )
         for bad_args in schema_only_bad_cases:
             with self.subTest(args=bad_args, schema_validation=True):

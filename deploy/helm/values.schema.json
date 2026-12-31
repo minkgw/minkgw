@@ -2,10 +2,92 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "minkgw Helm chart values",
   "type": "object",
+  "additionalProperties": false,
   "properties": {
+    "global": {
+      "description": "Set by Helm if minkgw is a dependency of another chart.",
+      "type": "object"
+    },
+    "enabled": {
+      "description": "Not used here. A parent chart can have it in the condition of its dependency.",
+      "type": "boolean"
+    },
+    "nameOverride": {
+      "type": "string"
+    },
+    "fullnameOverride": {
+      "type": "string"
+    },
     "controller": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "",
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "replicas": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            }
+          ]
+        },
+        "securityContext": {
+          "type": "object"
+        },
+        "containerSecurityContext": {
+          "type": "object"
+        },
+        "resources": {
+          "type": "object"
+        },
+        "grpcPort": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          ]
+        },
+        "logLevel": {
+          "type": "string"
+        },
+        "gatewayClassName": {
+          "type": "string"
+        },
+        "controllerName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+$"
+        },
         "parametersRef": {
           "type": "object",
           "additionalProperties": false,
@@ -24,11 +106,6 @@
             }
           }
         },
-        "controllerName": {
-          "type": "string",
-          "maxLength": 253,
-          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+$"
-        },
         "leaderSelector": {
           "type": "object",
           "additionalProperties": false,
@@ -45,15 +122,6 @@
             "RollingUpdate",
             "Recreate"
           ]
-        },
-        "networkPolicy": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": {
-              "type": "boolean"
-            }
-          }
         },
         "pdb": {
           "type": "object",
@@ -97,6 +165,15 @@
             }
           }
         },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "topologySpreadConstraints": {
           "type": "array",
           "items": {
@@ -125,7 +202,20 @@
     },
     "dataplane": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
+        "replicasPerGateway": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            }
+          ]
+        },
         "manageReplicas": {
           "type": "boolean"
         },
@@ -170,6 +260,92 @@
             }
           }
         },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            },
+            "pullPolicy": {
+              "type": "string",
+              "enum": [
+                "",
+                "Always",
+                "IfNotPresent",
+                "Never"
+              ]
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                },
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "memory": {
+                  "type": [
+                    "string",
+                    "number"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "logLevel": {
+          "type": "string"
+        },
+        "accessLog": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
+          ]
+        },
+        "staleConfigGraceSeconds": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          ]
+        },
         "preStopSeconds": {
           "type": "integer",
           "minimum": 0
@@ -202,16 +378,9 @@
           "type": "integer",
           "minimum": 0
         },
-        "tracing": {
-          "type": "object",
-          "properties": {
-            "headersSecret": {
-              "type": "string"
-            }
-          }
-        },
         "pdb": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -232,6 +401,7 @@
         },
         "topologySpread": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean"
@@ -266,13 +436,81 @@
         "priorityClassName": {
           "type": "string"
         },
+        "threads": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9]*$"
+            }
+          ]
+        },
+        "tracing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": {
+              "type": "string"
+            },
+            "sampler": {
+              "type": "string"
+            },
+            "samplerArg": {
+              "type": [
+                "string",
+                "number"
+              ]
+            },
+            "headersSecret": {
+              "type": "string"
+            }
+          }
+        },
+        "controllerUrl": {
+          "type": "string"
+        },
         "service": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "",
+                "ClusterIP",
+                "NodePort",
+                "LoadBalancer"
+              ]
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              }
+            },
             "loadBalancerIpAnnotation": {
               "type": "string"
             }
           }
+        }
+      }
+    },
+    "grpcTls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "secretName": {
+          "type": "string"
         }
       }
     },
@@ -288,6 +526,24 @@
         },
         "yaml": {
           "type": "string"
+        }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       }
     }
