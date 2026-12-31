@@ -40,6 +40,15 @@ pub fn controller_name() -> &'static str {
 }
 pub const FIELD_MANAGER: &str = "minkgw";
 
+/// Whether the data plane can use a regular expression. It has no look-around and
+/// no backreferences, and a limit on the compiled size.
+pub(crate) fn is_supported_regex(pattern: &str) -> bool {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(64 * 1024)
+        .build()
+        .is_ok()
+}
+
 /// True when the parent a route names is one of ours: a Gateway (or ListenerSet)
 /// this controller has accepted into the store. Routes get a `status.parents`
 /// entry only for those; a parent that belongs to another implementation, or

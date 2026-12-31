@@ -170,6 +170,41 @@ fn parse_match_type(match_type: &str, path: &str) -> Option<PathMatchType> {
     }
 }
 
+/// The match of a gRPC call by a regular expression, or by its method alone. The
+/// names are matched one by one, because a regular expression can have anchors.
+fn parse_grpc_names(grpc: &minkgw_types::GrpcRouteMatch) -> Option<PathMatchType> {
+    let whole = |name: &str| {
+        let pattern = match (name, grpc.match_type.as_str()) {
+            ("", _) => return Ok(None),
+            (_, "RegularExpression") => minkgw_types::whole_name_pattern(name),
+            _ => minkgw_types::whole_name_pattern(&regex::escape(name)),
+        };
+        regex::RegexBuilder::new(&pattern)
+            .size_limit(64 * 1024)
+            .build()
+            .map(Some)
+    };
+    match (whole(&grpc.service), whole(&grpc.method)) {
+        (Ok(service), Ok(method)) => Some(PathMatchType::GrpcNames { service, method }),
+        (Err(e), _) | (_, Err(e)) => {
+            warn!("invalid regex in a gRPC match: {e}, skipping route");
+            None
+        }
+    }
+}
+
+/// How specific the path of a route is. The Gateway API orders gRPC matches by
+/// their service first and then by their method.
+fn path_precedence(
+    grpc: Option<&minkgw_types::GrpcRouteMatch>,
+    route: &PathRoute,
+) -> (usize, usize) {
+    match grpc {
+        Some(grpc) => ("/".len() + grpc.service.len(), grpc.method.len()),
+        None => (route.precedence_path_len(), 0),
+    }
+}
+
 fn parse_protocol(s: &str) -> BackendProtocol {
     match s {
         "GRPC" | "grpc" => BackendProtocol::Grpc,
@@ -488,7 +523,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
 
     for ((port, lh, host), specs) in by_group {
         let mut exact_rules: Vec<PathRoute> = Vec::new();
-        let mut prefix_rules: Vec<PathRoute> = Vec::new();
+        let mut prefix_rules: Vec<((usize, usize), PathRoute)> = Vec::new();
         let catch_all: Option<PathRoute> = None;
 
         for spec in specs {
@@ -761,10 +796,18 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                 // No explicit path: treat as prefix "/" rule (not catch-all) so
                 // multiple header-only or method-only rules can coexist under the
                 // same host without overwriting each other.
-                prefix_rules.push(make_route(Arc::from("/"), PathMatchType::Prefix));
+                let route = make_route(Arc::from("/"), PathMatchType::Prefix);
+                prefix_rules.push((path_precedence(None, &route), route));
             } else {
                 for pr in &spec.paths {
-                    let mt = match parse_match_type(&pr.match_type, &pr.path) {
+                    let grpc = spec.grpc_match.as_ref();
+                    let match_type = match grpc {
+                        Some(grpc) if pr.match_type == "RegularExpression" => {
+                            parse_grpc_names(grpc)
+                        }
+                        _ => parse_match_type(&pr.match_type, &pr.path),
+                    };
+                    let mt = match match_type {
                         Some(mt) => mt,
                         None => continue, // skip routes with invalid regex
                     };
@@ -772,13 +815,14 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                         PathMatchType::Exact | PathMatchType::Prefix => {
                             crate::request_path::matching_path(&pr.path)
                         }
-                        PathMatchType::RegularExpression(_) => pr.path.as_str().into(),
+                        PathMatchType::RegularExpression(_) | PathMatchType::GrpcNames { .. } => {
+                            pr.path.as_str().into()
+                        }
                     };
                     let route = make_route(Arc::from(path), mt);
                     match route.match_type {
                         PathMatchType::Exact => exact_rules.push(route),
-                        PathMatchType::Prefix => prefix_rules.push(route),
-                        PathMatchType::RegularExpression(_) => prefix_rules.push(route),
+                        _ => prefix_rules.push((path_precedence(grpc, &route), route)),
                     }
                 }
             }
@@ -807,10 +851,10 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                         .cmp(&a.query_param_matches.len())
                 })
         };
-        prefix_rules.sort_by(|a, b| {
+        prefix_rules.sort_by(|(a_path, a), (b_path, b)| {
             b.route_hostname_specificity
                 .cmp(&a.route_hostname_specificity)
-                .then_with(|| b.precedence_path_len().cmp(&a.precedence_path_len()))
+                .then_with(|| b_path.cmp(a_path))
                 .then_with(|| specificity_cmp(a, b))
         });
 
@@ -832,7 +876,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
 
         let host_routes = HostRoutes {
             exact_map,
-            rules: prefix_rules,
+            rules: prefix_rules.into_iter().map(|(_, route)| route).collect(),
             catch_all,
         };
 

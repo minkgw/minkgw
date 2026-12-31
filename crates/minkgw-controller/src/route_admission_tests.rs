@@ -290,10 +290,12 @@ fn check_kind(parent: &'static str, kind: &'static str) {
     let case = Case::new(parent, kind, protocol);
     case.reconcile_parent(First::Only(other));
     let bound = case.reconcile_route(Some("first"));
-    // A GRPCRoute on a Gateway gets this reason when it has none of its own.
     let reason = bound.reject_reason.as_deref();
-    let reason = reason.unwrap_or("NotAllowedByListeners");
-    assert_eq!(reason, "NotAllowedByListeners", "{kind} on a {parent}");
+    assert_eq!(
+        reason,
+        Some("NotAllowedByListeners"),
+        "{kind} on a {parent}"
+    );
     case.check_only_second_serves_the_route(First::Only(other));
 }
 

@@ -466,7 +466,7 @@ fn denial_of(route: RouteConfig) -> RouteConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::compiler::{compile_config, scope_config};
     use crate::reconcilers::ReconcileContext;
@@ -489,7 +489,7 @@ mod tests {
 
     /// A Gateway with listeners on two ports, and a client that collects the
     /// status patches.
-    fn setup() -> (Arc<ReconcileContext>, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) fn setup() -> (Arc<ReconcileContext>, Arc<Mutex<Vec<Value>>>) {
         let store = Arc::new(ConfigStore::new());
         let listener = |name: &str, port| ListenerState {
             name: name.into(),

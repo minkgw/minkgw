@@ -388,7 +388,9 @@ impl PathRoute {
     pub fn precedence_path_len(&self) -> usize {
         match self.match_type {
             PathMatchType::Prefix => normalize_path_prefix(self.path.as_ref()).len(),
-            PathMatchType::Exact | PathMatchType::RegularExpression(_) => self.path.len(),
+            PathMatchType::Exact
+            | PathMatchType::RegularExpression(_)
+            | PathMatchType::GrpcNames { .. } => self.path.len(),
         }
     }
 
@@ -540,6 +542,21 @@ impl HostRoutes {
                 }
             }
             PathMatchType::RegularExpression(ref re) => re.is_match(request_path),
+            PathMatchType::GrpcNames {
+                ref service,
+                ref method,
+            } => {
+                let names = request_path
+                    .strip_prefix('/')
+                    .and_then(|names| names.split_once('/'))
+                    .filter(|(service, method)| {
+                        !service.is_empty() && !method.is_empty() && !method.contains('/')
+                    });
+                names.is_some_and(|names| {
+                    service.as_ref().is_none_or(|re| re.is_match(names.0))
+                        && method.as_ref().is_none_or(|re| re.is_match(names.1))
+                })
+            }
         }
     }
 
@@ -1412,7 +1429,9 @@ pub fn build_route_map(
                     match route.match_type {
                         PathMatchType::Exact => exact_rules.push(route),
                         PathMatchType::Prefix => prefix_rules.push(route),
-                        PathMatchType::RegularExpression(_) => prefix_rules.push(route),
+                        PathMatchType::RegularExpression(_) | PathMatchType::GrpcNames { .. } => {
+                            prefix_rules.push(route)
+                        }
                     }
                 }
             }

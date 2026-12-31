@@ -25,11 +25,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Request smuggling through several `Content-Length` headers:** an HTTP/2 request with different `Content-Length` lines was accepted, and an HTTP/1 backend got all of them. A backend that does not reject such a request could take a part of the body for another request. Such a request, or one whose length is not a number, is now answered with `400`.
 - **A URL rewrite could be skipped:** if the rewritten URI was longer than 64 KiB, the backend got the path that the client had sent. Such a request is now answered with `414`.
 - **A client could hold a request before authorization without a time limit:** if an `ExternalAuth` filter forwards the body, the dataplane reads it first, and a listener filter has no timeout of a route. After 60 seconds the client now gets a `408`.
+- **A `GRPCRoute` match on a method alone matched every request:** the rule got all requests for its hostname, whatever their method. A match with `type: RegularExpression` never matched, because the expression was compared as plain text. Both now select the requests that they name; an expression must match the whole service or method name. A match that cannot be evaluated is left out, and a rule that has no other is dropped. The status says so with `PartiallyInvalid`, or `Accepted=False` if no rule is left.
 
 ### Fixed
 
 - Listeners of a Gateway that share a port no longer report `Conflicted=True` if one has a more specific hostname than the other, such as `admin.example.com` next to `*.example.com` or next to no hostname. Only listeners with the same port, protocol and hostname conflict.
 - If a request has several `X-Forwarded-For` lines, the backend now gets the addresses of all of them. It got only those of the first line.
+- **`GRPCRoute` status on a Gateway:** a route that no listener takes because of its namespace, hostname or `port` said `Accepted=True` and counted in `attachedRoutes`, although it got no traffic. It now gets the same conditions as an `HTTPRoute`. A filter of an unknown type is reported and its requests get an error, and the status of a route with `RequestMirror` says that no copies are sent.
 
 ## [0.9.0] - 2026-12-30
 

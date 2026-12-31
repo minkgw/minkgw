@@ -1265,21 +1265,16 @@ fn compile_parents(
                             match_type: m.match_type.clone(),
                         });
 
-                        let paths = if let Some(ref gm) = grpc_match {
-                            let path = if !gm.service.is_empty() && !gm.method.is_empty() {
-                                format!("/{}/{}", gm.service, gm.method)
-                            } else if !gm.service.is_empty() {
-                                format!("/{}", gm.service)
-                            } else {
-                                "/".to_string()
-                            };
-                            vec![PathRule {
-                                path,
-                                match_type: "Prefix".to_string(),
-                            }]
-                        } else {
-                            vec![]
-                        };
+                        let paths: Vec<PathRule> = match_entry
+                            .map(|m| {
+                                let (path, match_type) = m.path();
+                                PathRule {
+                                    path,
+                                    match_type: match_type.to_string(),
+                                }
+                            })
+                            .into_iter()
+                            .collect();
 
                         let header_matches: Vec<HeaderMatch> = match_entry
                             .map(|m| {

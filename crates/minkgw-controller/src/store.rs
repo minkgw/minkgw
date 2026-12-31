@@ -3497,6 +3497,28 @@ pub struct GRPCRouteMatchState {
     pub headers: Vec<(String, String, String)>,
 }
 
+impl GRPCRouteMatchState {
+    /// The path of the requests that have the service and the method, and the
+    /// type of the path match. For a regular expression, data planes do not use
+    /// this path but match both names, each as a whole, as other implementations
+    /// do.
+    pub fn path(&self) -> (String, &'static str) {
+        const REGEX: &str = "RegularExpression";
+        const ANY_NAME: &str = "[^/]+";
+        match (&self.service, &self.method) {
+            (None, None) => ("/".to_string(), "Prefix"),
+            _ if self.match_type == REGEX => {
+                let name = |name: &Option<String>| name.clone().unwrap_or(ANY_NAME.into());
+                let (service, method) = (name(&self.service), name(&self.method));
+                (format!("^/(?:{service})/(?:{method})$"), REGEX)
+            }
+            (Some(service), Some(method)) => (format!("/{service}/{method}"), "Prefix"),
+            (Some(service), None) => (format!("/{service}"), "Prefix"),
+            (None, Some(method)) => (format!("^/{ANY_NAME}/{}$", regex::escape(method)), REGEX),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TLSRouteState {
     pub namespace: String,

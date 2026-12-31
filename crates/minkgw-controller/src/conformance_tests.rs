@@ -7419,7 +7419,8 @@ mod tests {
         };
 
         let reason = reconcile_grpc_route_inner(&route, &store)
-            .expect("reconcile should store route with ResolvedRefs=False");
+            .expect("reconcile should store route with ResolvedRefs=False")
+            .resolved_reason;
         assert_eq!(reason, "InvalidKind");
         let stored = store
             .grpc_routes
@@ -7557,7 +7558,8 @@ mod tests {
         };
 
         let reason = reconcile_grpc_route_inner(&invalid_kind_route, &store)
-            .expect("reconcile should store InvalidKind split route");
+            .expect("reconcile should store InvalidKind split route")
+            .resolved_reason;
         assert_eq!(reason, "InvalidKind");
         let key = NamespacedName {
             namespace: ns.to_string(),
@@ -7647,7 +7649,8 @@ mod tests {
         };
 
         let reason = reconcile_grpc_route_inner(&missing_grant_route, &store)
-            .expect("reconcile should store RefNotPermitted split route");
+            .expect("reconcile should store RefNotPermitted split route")
+            .resolved_reason;
         assert_eq!(reason, "RefNotPermitted");
         let missing_key = NamespacedName {
             namespace: ns.to_string(),
@@ -7716,7 +7719,8 @@ mod tests {
             status: None,
         };
         let reason3 = reconcile_grpc_route_inner(&single_invalid_route, &store)
-            .expect("reconcile single invalid backend succeeds");
+            .expect("reconcile single invalid backend succeeds")
+            .resolved_reason;
         assert_eq!(reason3, "InvalidKind");
         let config3 = compile_config(&store);
         assert_eq!(config3.routes.len(), 1);
