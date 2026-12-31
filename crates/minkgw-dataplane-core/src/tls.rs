@@ -2422,7 +2422,7 @@ pub(crate) mod port_config_tests {
         ca_params
             .distinguished_name
             .push(DnType::CommonName, format!("{cn} CA"));
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_pem = ca_cert.pem();
         let issuer = Issuer::new(ca_params, ca_key);
@@ -2435,7 +2435,7 @@ pub(crate) mod port_config_tests {
         } else {
             ExtendedKeyUsagePurpose::ServerAuth
         }];
-        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
         (ca_pem, leaf_cert.pem(), leaf_key.serialize_pem())
     }
@@ -2894,7 +2894,9 @@ pub(crate) mod port_config_tests {
         }
         acceptor.read_tls(&mut hello.as_slice()).unwrap();
         let accepted = acceptor.accept().unwrap().unwrap();
-        assert_eq!(accepted.client_hello().server_name(), sni);
+        // rustls-pki-types drops the dot when it parses the name since 1.16.0.
+        let host = |name: Option<&str>| name.map(|n| n.trim_end_matches('.').to_string());
+        assert_eq!(host(accepted.client_hello().server_name()), host(sni));
         let key = config.cert_resolver.resolve(accepted.client_hello())?;
         Some(key.cert[0].to_vec())
     }
@@ -3852,12 +3854,12 @@ pub(crate) mod port_config_tests {
         let (server_ca, cert, key) = ca_signed_pair("localhost", false);
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let client_ca = ca.self_signed(&ca_key).unwrap().pem();
         let mut leaf = CertificateParams::new(vec!["alice".to_string()]).unwrap();
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         leaf.not_after = (SystemTime::now() + Duration::from_secs(600)).into();
-        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf = leaf.signed_by(&leaf_key, &Issuer::new(ca, ca_key)).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         for ca in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {

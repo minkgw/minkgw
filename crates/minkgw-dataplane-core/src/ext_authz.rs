@@ -2264,7 +2264,7 @@ mod tests {
         // Generate CA + leaf cert for bridge.auth.local
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
         let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
@@ -2272,13 +2272,13 @@ mod tests {
             rcgen::CertificateParams::new(vec!["bridge.auth.local".to_string()]).unwrap();
         leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
         leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
         // Also generate an untrusted CA to verify mismatch fails closed with 502.
         let mut other_ca_params = rcgen::CertificateParams::default();
         other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let other_ca_key = rcgen::KeyPair::generate().unwrap();
+        let other_ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let other_ca_cert = other_ca_params.self_signed(&other_ca_key).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

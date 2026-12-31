@@ -42,7 +42,7 @@ fn as_v1(cert: &[u8], issuer: &rcgen::KeyPair) -> Vec<u8> {
     let to_be_signed = der(0x30, &cert[start..end]);
     let signature = issuer.sign(&to_be_signed).unwrap();
 
-    // ecdsa-with-SHA256, rcgen's default.
+    // ecdsa-with-SHA256, which goes with the P-256 key of the CA.
     let algorithm = der(0x30, &der(6, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]));
     let signature = der(3, &[&[0], &signature[..]].concat());
     der(0x30, &[to_be_signed, algorithm, signature].concat())
@@ -50,7 +50,7 @@ fn as_v1(cert: &[u8], issuer: &rcgen::KeyPair) -> Vec<u8> {
 
 /// The two leaves for `localhost`, each with the CA that signed it.
 fn legacy_leaves() -> [(&'static str, Issued); 2] {
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca = rcgen::CertificateParams::new(Vec::new()).unwrap();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca.distinguished_name
@@ -65,7 +65,7 @@ fn legacy_leaves() -> [(&'static str, Issued); 2] {
     policies.set_criticality(true);
 
     let issue = |names: Vec<String>, extensions| {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut params = rcgen::CertificateParams::new(names).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params

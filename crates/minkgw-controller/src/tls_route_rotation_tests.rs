@@ -57,8 +57,7 @@ fn infra(name: &str) -> NamespacedName {
 
 /// A new certificate and key for B, in PEM.
 fn b_pair() -> (String, String) {
-    let pair = rcgen::generate_simple_self_signed(vec![B_HOST.into()]).unwrap();
-    (pair.cert.pem(), pair.signing_key.serialize_pem())
+    crate::test_support::p256_pair(B_HOST)
 }
 
 fn leaf(cert_pem: &str) -> CertificateDer<'static> {

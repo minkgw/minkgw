@@ -1734,7 +1734,7 @@ mod tests {
             params
                 .distinguished_name
                 .push(rcgen::DnType::CommonName, cn);
-            let key = KeyPair::generate().unwrap();
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             params.self_signed(&key).unwrap().pem()
         };
         let ca_a = make_ca_pem("ns-a-ca");
@@ -2021,13 +2021,13 @@ mod tests {
         // Build CA + leaf certificate for `mirror.internal`.
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let mut leaf_params = CertificateParams::new(vec!["mirror.internal".to_string()]).unwrap();
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
         let server_tls_cfg = rustls::ServerConfig::builder_with_provider(
@@ -2240,7 +2240,7 @@ mod tests {
 
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
         // Stalled backend: accepts TCP connection and never completes TLS handshake.
@@ -2341,7 +2341,7 @@ mod tests {
 
         let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
 
         let config = CompiledConfig {

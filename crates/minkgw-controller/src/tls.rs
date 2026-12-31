@@ -325,11 +325,11 @@ mod tests {
 
     /// What the chart generates: a CA, and a certificate of it for the controller.
     fn generated_files() -> Files {
-        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut ca = rcgen::CertificateParams::default();
         ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = rcgen::CertificateParams::new(vec!["controller".to_string()])
             .unwrap()
             .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
@@ -663,7 +663,7 @@ Ri5PHQpSK6UhHoZzH9+k14qdwQHe
         policies.set_criticality(true);
         let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         params.custom_extensions = vec![policies];
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let cert = params.self_signed(&key).unwrap().pem();
         let key = key.serialize_pem();
         validate_server_pair(&cert, &key).unwrap();
