@@ -19,10 +19,11 @@ use crate::dp_model::Mutation;
 use crate::drain::Drain;
 use crate::listener_manager::{ListenerManager, SocketBinder};
 use crate::router::ServiceLbMap;
+use crate::share::{Place, Places};
 
-/// Global semaphore limiting concurrent L4 connections to prevent unbounded resource consumption.
-static L4_CONNECTION_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(10_000)));
+/// Places for connections, which all ports share. An HTTP or HTTPS connection
+/// needs one until the network stack has taken it.
+const MAX_L4_CONNECTIONS: usize = 10_000;
 
 /// Pause after a failed accept that is not the fault of one connection. At the
 /// limit of open files the waiting connection stays in the queue, so the next
@@ -1456,9 +1457,11 @@ pub fn desired_udp_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
 
 /// Accept loop for one listener port. Runs until the drain starts or it is
 /// aborted; the connections it accepted go on and hold the drain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     port: u16,
+    places: Arc<Places>,
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
     handoffs: Handoffs,
@@ -1468,14 +1471,13 @@ pub(crate) async fn accept_loop(
     let _hold = drain.hold();
     let serve = |stream, peer| {
         let peer = crate::listen::canonical(peer);
-        let permit = match L4_CONNECTION_SEMAPHORE.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
+        let place = match places.take(port) {
+            Ok(place) => place,
+            Err(held) => {
                 warn!(
-                    "L4 connection limit reached (10000), dropping connection from {}",
-                    peer
+                    "L4 proxy: connection limit reached on port {port}, which has {held} \
+                     connections; dropping connection from {peer}"
                 );
-                drop(stream);
                 return;
             }
         };
@@ -1489,7 +1491,7 @@ pub(crate) async fn accept_loop(
             let _hold = hold;
             let connection =
                 handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs, recorder.as_ref());
-            serve_connection(permit, peer, port, connection).await;
+            serve_connection(place, peer, port, connection).await;
         });
     };
     accept_until_drained(port, &drain, || listener.accept(), serve).await;
@@ -1553,7 +1555,7 @@ fn is_connection_error(e: &std::io::Error) -> bool {
 
 /// Run one connection, which counts against the limit until it has ended.
 async fn serve_connection(
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _place: Place,
     peer: std::net::SocketAddr,
     port: u16,
     connection: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
@@ -1585,6 +1587,7 @@ pub async fn run_l4_proxy_with_recorder(
     let hold = drain.hold();
     let mut manager = ListenerManager::new();
     let mut binder = SocketBinder {
+        places: Places::new(MAX_L4_CONNECTIONS),
         l4_config: l4_config.clone(),
         lbs,
         handoffs,

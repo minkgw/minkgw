@@ -422,6 +422,15 @@ The provisioner sets these from the `dataplane.*` values. The chart has no value
 | `MINKGW_MAX_REQUEST_BODY_BYTES` | `10485760` | Largest request body that is forwarded (`0` = no limit). Bodies are streamed, so a higher limit does not cost memory, except for those sent to an `ExternalAuth` server, which `forwardBody.maxSize` limits too. Set from `dataplane.maxRequestBodyBytes`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
+A dataplane pod also has two fixed limits. Nobody can take the last places, so that a full port or a busy client does not lock out the others:
+
+| Limit | Shared by | One alone gets at most |
+|---|---|---|
+| 10,000 connections to `TLSRoute` and `TCPRoute` backends. An HTTP or HTTPS connection counts only until its listener is known | all TCP ports | 9,000 |
+| 65,536 `UDPRoute` clients per port | the clients' IPv4 addresses and IPv6 `/64` networks | 58,983 |
+
+At a limit, new connections are closed and datagrams of new clients are dropped, with a warning in the log. If a load balancer or a node replaces the clients' addresses, many clients count as one.
+
 The dataplane listens on `[::]`, for IPv4 and IPv6 clients, or on `0.0.0.0` on a node whose kernel has no IPv6. Backends, authorization servers and access logs see IPv4 clients under their IPv4 address.
 
 ## Health Checks

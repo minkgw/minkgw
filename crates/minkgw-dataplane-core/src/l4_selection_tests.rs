@@ -183,8 +183,8 @@ impl Front {
                     http: tokio::sync::mpsc::channel(1).0,
                     https: tokio::sync::mpsc::channel(1).0,
                 };
-                let serve =
-                    accept_loop(listener, PORT, slot, lbs, handoffs, Drain::default(), None);
+                let (places, drain) = (Places::new(10), Drain::default());
+                let serve = accept_loop(listener, PORT, places, slot, lbs, handoffs, drain, None);
                 (addr, tokio::spawn(serve))
             }
             L4::Udp => {
@@ -501,6 +501,7 @@ fn accept_pauses_at_the_limit_of_open_files() {
         tokio::spawn(accept_loop(
             listener,
             80,
+            Places::new(1),
             Arc::new(ArcSwap::from_pointee(cfg)),
             Arc::new(ArcSwap::from_pointee(HashMap::new())),
             handoffs,
@@ -518,6 +519,72 @@ fn accept_pauses_at_the_limit_of_open_files() {
             .expect("accepted once the limit allows it")
             .expect("the loop still runs");
     });
+}
+
+/// Held connections of a TCPRoute's port must not cost the other ports theirs.
+#[tokio::test]
+async fn a_full_port_leaves_places_for_the_connections_of_another() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refs = vec![backend_ref("a", "db", 1)];
+    let groups = vec![group("a", "db", backend.local_addr().unwrap())];
+    let state = state();
+    apply_config(on(L4::Tcp, refs, groups), &state).unwrap();
+    let mut http_only = L4Config::default();
+    http_only.http_ports.insert(80);
+
+    let (http, mut accepted) = tokio::sync::mpsc::channel(1);
+    let handoffs = Handoffs {
+        http,
+        https: tokio::sync::mpsc::channel(1).0,
+    };
+    let places = Places::new(10);
+    let start = async |port, slot| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (places, lbs) = (Arc::clone(&places), Arc::clone(&state.lbs));
+        let (handoffs, drain) = (handoffs.clone(), Drain::default());
+        let serve = accept_loop(listener, port, places, slot, lbs, handoffs, drain, None);
+        (addr, tokio::spawn(serve))
+    };
+    let (tcp, accepting) = start(PORT, Arc::clone(&state.l4_config)).await;
+    let (http, _) = start(80, Arc::new(ArcSwap::from_pointee(http_only))).await;
+
+    let mut held = Vec::new();
+    for _ in 0..9 {
+        let client = TcpStream::connect(tcp).await.unwrap();
+        let served = tokio::time::timeout(LIMIT, backend.accept()).await;
+        held.push((client, served.expect("a place").unwrap()));
+    }
+    let is_refused = async |port_addr| {
+        let mut client = TcpStream::connect(port_addr).await.unwrap();
+        let read = tokio::time::timeout(LIMIT, client.read(&mut [0])).await;
+        assert!(matches!(read.expect("closed"), Ok(0) | Err(_)));
+    };
+    is_refused(tcp).await;
+
+    // The listener is removed and comes back. Its connections have stayed.
+    accepting.abort();
+    let (tcp, _) = start(PORT, Arc::clone(&state.l4_config)).await;
+    is_refused(tcp).await;
+
+    for _ in 0..3 {
+        let _client = TcpStream::connect(http).await.unwrap();
+        let served = tokio::time::timeout(LIMIT, accepted.recv()).await;
+        served.expect("a place for the other port").unwrap();
+    }
+
+    // A connection that ends gives its place back to its port.
+    held.pop();
+    let served = async {
+        loop {
+            let _client = TcpStream::connect(tcp).await.unwrap();
+            let served = tokio::time::timeout(Duration::from_millis(50), backend.accept());
+            if served.await.is_ok() {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(LIMIT, served).await.expect("a place");
 }
 
 /// A ClientHello of 16 KiB is announced, and 2,700 records of one byte arrive.

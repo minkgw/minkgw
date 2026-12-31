@@ -36,6 +36,7 @@ pub mod readiness;
 pub mod request_path;
 pub mod router;
 pub mod runtime;
+mod share;
 pub mod stack;
 pub mod stop;
 pub mod tls;

@@ -21,6 +21,7 @@ use crate::l4_proxy::{
 };
 use crate::listen;
 use crate::router::ServiceLbMap;
+use crate::share::Places;
 use crate::udp_proxy::udp_listener_loop;
 
 /// Transport of a listener port. The same port number may be bound on both.
@@ -69,6 +70,7 @@ pub(crate) trait ListenerBinder {
 
 /// Production binder: OS sockets served by Tokio tasks.
 pub(crate) struct SocketBinder {
+    pub(crate) places: Arc<Places>,
     pub(crate) l4_config: L4ConfigSlot,
     pub(crate) lbs: ServiceLbMap,
     pub(crate) handoffs: Handoffs,
@@ -84,6 +86,7 @@ impl ListenerBinder for SocketBinder {
             Transport::Tcp => tokio::spawn(accept_loop(
                 listen::tcp(port)?,
                 port,
+                Arc::clone(&self.places),
                 self.l4_config.clone(),
                 self.lbs.clone(),
                 self.handoffs.clone(),
@@ -547,6 +550,7 @@ pub(crate) mod tests {
             Udp => cfg.udp_ports.insert(wanted.1),
         };
         let binder = SocketBinder {
+            places: Places::new(1),
             l4_config: Arc::new(ArcSwap::from_pointee(cfg)),
             lbs: ServiceLbMap::default(),
             handoffs: Handoffs { http, https },

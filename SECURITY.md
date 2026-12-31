@@ -88,6 +88,8 @@ minkgw has three trust domains with different threat exposure:
 
 **Cross-namespace isolation** relies on Gateway API ReferenceGrants. Routes in one namespace cannot reference Services or Secrets in another namespace unless a ReferenceGrant in the target namespace explicitly allows it.
 
+**EndpointSlices are trusted as they are.** The dataplane connects to every address that the EndpointSlices of a Service name. Whoever can write EndpointSlices or Endpoints in a namespace can give a Service there the address of a pod in another namespace. A route then reaches it without a ReferenceGrant, and a NetworkPolicy for that pod sees a connection from the dataplane (CVE-2021-25740). ReferenceGrants separate tenants only if tenants cannot write these objects.
+
 
 ## Deployment Hardening Checklist
 
@@ -96,6 +98,7 @@ minkgw has three trust domains with different threat exposure:
 - **Never set `GRPC_TLS_INSECURE=true` in production.** With this flag the dataplane connects without TLS, so its token, the config and the private keys in it cross the network in plaintext. It exists for local development only.
 - **Never run with `RUST_LOG=trace` in production.** The HTTP stack's trace-level logs include request headers, which can include `Authorization` headers and other credentials.
 - **Restrict access to controller port 50051.** Set `controller.networkPolicy.enabled=true` if your network plugin enforces NetworkPolicies.
+- **Do not let tenants write EndpointSlices or Endpoints.** The roles `admin` and `edit` of a cluster that was created before Kubernetes 1.22 allow it, also after an upgrade. Check with `kubectl auth can-i create endpointslices.discovery.k8s.io --as <user> -n <namespace>`, and the same for `endpoints`.
 - **Use ReferenceGrants for cross-namespace references.** Do not rely on namespace boundaries alone -- create explicit ReferenceGrant resources to control which routes can reference which backends and secrets.
 - **Enforce cryptographic policy via `GatewayClass.spec.parametersRef`.** Stage stricter TLS policies (such as deprecating `P-256`, raising `minTlsVersion: "1.3"`, or preferring `X25519MLKEM768`) under `audit:` before promoting to `enforce:`. Before declaring a policy cutover complete, confirm `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` and matching `minkgw_tls_policy_applied_info` digests on every dataplane pod's `:9090/metrics`.
 - **Monitor `proxy_tls_cert_expiry_seconds`.** It is the Unix timestamp at which the first of a dataplane's listener certificates expires, or `0` if it has none. Alert before that, for example two weeks ahead with `proxy_tls_cert_expiry_seconds > 0 and proxy_tls_cert_expiry_seconds - time() < 14 * 86400`.
