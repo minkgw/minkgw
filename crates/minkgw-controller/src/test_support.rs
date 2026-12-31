@@ -36,6 +36,17 @@ y03/D7taJRgPzBnE/7uQIJckktB7oXAc2ZRjoifAFrlrr07q5gK0l2L9
 -----END PRIVATE KEY-----
 ";
 
+/// A new self-signed certificate for `host` with an ECDSA P-256 key, and the
+/// key, in PEM.
+pub(crate) fn p256_pair(host: &str) -> (String, String) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![host.to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    (cert.pem(), key.serialize_pem())
+}
+
 /// State of a Secret holding `TEST_CERT_PEM` and its key.
 pub(crate) fn server_pair_secret() -> crate::store::SecretState {
     use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};

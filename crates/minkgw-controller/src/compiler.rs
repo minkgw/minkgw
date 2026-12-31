@@ -9932,14 +9932,13 @@ mod tests {
         for (created, expected) in [([3, 2, 1], 2), ([2, 1, 2], 1), ([1, 1, 1], 0)] {
             let store = tls_gateway_store();
             let certs = names.map(|(namespace, name)| {
-                let pair = rcgen::generate_simple_self_signed(vec!["a.test".into()]).unwrap();
-                let cert = pair.cert.pem();
+                let (cert, tls_key) = crate::test_support::p256_pair("a.test");
                 store.secrets.insert(
                     key(namespace, name),
                     SecretState::from_secret(
                         HashMap::from([
                             ("tls.crt".to_string(), cert.clone()),
-                            ("tls.key".to_string(), pair.signing_key.serialize_pem()),
+                            ("tls.key".to_string(), tls_key),
                         ]),
                         None,
                     ),
@@ -14444,11 +14443,8 @@ kinds: None,
         use serde_json::json;
 
         fn pair() -> Pair {
-            let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            Pair {
-                cert: generated.cert.pem(),
-                key: generated.signing_key.serialize_pem(),
-            }
+            let (cert, key) = crate::test_support::p256_pair("localhost");
+            Pair { cert, key }
         }
 
         fn fixture(owner: Owner) -> Fixture {

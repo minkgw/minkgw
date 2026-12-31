@@ -52,12 +52,12 @@ pub(super) fn issue(name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Issued
     ca_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, format!("{name} CA"));
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca = ca_params.self_signed(&ca_key).unwrap().pem();
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
     params.extended_key_usages = vec![usage];
-    let key = rcgen::KeyPair::generate().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = params.signed_by(&key, &issuer).unwrap().pem();
     Issued {
         ca,

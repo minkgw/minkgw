@@ -5101,14 +5101,14 @@ mod tests {
 
         let mut ca_params = rcgen::CertificateParams::default();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca_kp = rcgen::KeyPair::generate().unwrap();
+        let ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.self_signed(&ca_kp).unwrap();
         let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
 
         let mut client_params =
             rcgen::CertificateParams::new(vec!["client.example.com".into()]).unwrap();
         client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let client_kp = rcgen::KeyPair::generate().unwrap();
+        let client_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let client_cert = client_params.signed_by(&client_kp, &ca_issuer).unwrap();
         let client_cert_der = client_cert.der().clone();
         let client_key_der = PrivateKeyDer::Pkcs8(client_kp.serialize_der().into());

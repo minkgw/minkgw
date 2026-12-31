@@ -5359,9 +5359,7 @@ fn converges_policy_gateway_class_enforce_transitions_and_lkg_cas() {
     let secret_key = ("secrets".into(), "infra".into(), "gw-tls".into());
 
     // Self-signed ECDSA P-256 cert on an HTTPS listener.
-    let pair = rcgen::generate_simple_self_signed(vec!["enforce.example.com".into()]).unwrap();
-    let cert_pem = pair.cert.pem();
-    let key_pem = pair.signing_key.serialize_pem();
+    let (cert_pem, key_pem) = crate::test_support::p256_pair("enforce.example.com");
     let https_gw = json!({
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "Gateway",

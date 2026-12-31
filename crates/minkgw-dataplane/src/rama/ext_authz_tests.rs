@@ -1277,7 +1277,7 @@ async fn scenario_09_namespaced_backend_disambiguation() {
 
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
     let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
@@ -1285,7 +1285,7 @@ async fn scenario_09_namespaced_backend_disambiguation() {
         rcgen::CertificateParams::new(vec!["bridge-a.auth.local".to_string()]).unwrap();
     leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
     // ns-a speaks verified TLS; ns-b uses plaintext — proves policy lookup is namespaced too.
@@ -1397,7 +1397,7 @@ async fn scenario_10_backend_tls_policy_three_state_matrix() {
 
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_cert = ca_params.clone().self_signed(&ca_key).unwrap();
     let ca_issuer = rcgen::Issuer::new(ca_params, &ca_key);
 
@@ -1405,7 +1405,7 @@ async fn scenario_10_backend_tls_policy_three_state_matrix() {
         rcgen::CertificateParams::new(vec!["bridge.auth.local".to_string()]).unwrap();
     leaf_params.is_ca = rcgen::IsCa::ExplicitNoCa;
     leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_key = rcgen::KeyPair::generate().unwrap();
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
 
     let (plain_addr, plain_hits) = spawn_auth_grpc(Arc::new(|_| {
@@ -1595,24 +1595,28 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Server cert for localhost
-    let srv_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let srv_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let srv_cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&srv_key)
+        .unwrap();
     let srv_root = {
         let mut store = RootCertStore::empty();
-        store.add(srv_cert.cert.der().clone()).unwrap();
+        store.add(srv_cert.der().clone()).unwrap();
         store
     };
 
     // Client CA & leaf cert for mTLS
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_kp = rcgen::KeyPair::generate().unwrap();
+    let ca_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let ca_cert = ca_params.clone().self_signed(&ca_kp).unwrap();
     let ca_issuer = rcgen::Issuer::new(ca_params, ca_kp);
 
     let mut client_params =
         rcgen::CertificateParams::new(vec!["client.example.com".to_string()]).unwrap();
     client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-    let client_kp = rcgen::KeyPair::generate().unwrap();
+    let client_kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let client_cert = client_params.signed_by(&client_kp, &ca_issuer).unwrap();
     let client_cert_der = client_cert.der().clone();
     let client_key_der = PrivateKeyDer::Pkcs8(client_kp.serialize_der().into());
@@ -1739,7 +1743,7 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
     );
 
     let tls_table = tls_table_443(
-        (&srv_cert.cert.pem(), &srv_cert.signing_key.serialize_pem()),
+        (&srv_cert.pem(), &srv_key.serialize_pem()),
         Some(&ca_cert.pem()),
     );
     let slot = SnapshotSlot::default();

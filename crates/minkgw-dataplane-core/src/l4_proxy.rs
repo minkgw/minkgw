@@ -4478,7 +4478,7 @@ mod tests {
         ca_params
             .distinguished_name
             .push(DnType::CommonName, format!("{} CA", dns_names[0]));
-        let ca_key = KeyPair::generate().unwrap();
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_der = ca_cert.der().to_vec();
         let ca_pem = ca_cert.pem();
@@ -4498,7 +4498,7 @@ mod tests {
         leaf.distinguished_name
             .push(DnType::CommonName, dns_names[0].to_string());
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let leaf_cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
         (ca_der, ca_pem, leaf_cert.pem(), leaf_key.serialize_pem())
     }

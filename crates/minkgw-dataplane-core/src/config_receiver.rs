@@ -9117,7 +9117,7 @@ mod tests {
             let mut params = rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap();
             params.not_after = rcgen::date_time_ymd(year, 1, 1);
             let expiry = params.not_after.unix_timestamp() as f64;
-            let key = rcgen::KeyPair::generate().unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let cert_pem = params.self_signed(&key).unwrap().pem();
             let key_pem = key.serialize_pem();
             (TlsCertRef { cert_pem, key_pem }, expiry)
