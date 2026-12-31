@@ -4924,6 +4924,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-b".into(),
@@ -4939,6 +4940,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()

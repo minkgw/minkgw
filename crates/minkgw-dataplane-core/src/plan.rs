@@ -339,7 +339,8 @@ fn appended_value<'a>(
 pub struct Forward {
     pub service_name: Arc<str>,
     pub port: u16,
-    /// The endpoint pool for the chosen backend, if it has endpoints.
+    /// The endpoint pool for the chosen backend. It is empty while the Service
+    /// has no ready endpoint, and `None` if there is no such Service or port.
     pub pool: Option<Arc<Pool>>,
     /// BackendTLSPolicy for the chosen backend; overrides `upstream_tls`.
     pub backend_tls: Option<Arc<BackendTlsInfo>>,
@@ -643,8 +644,7 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
     });
 
     if let Some(redirect) = &pr.redirect {
-        let location =
-            redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
+        let location = redirect_location(pr, redirect, &facts, original_scheme, local_port);
         return respond_after_auth(
             pr,
             Reply::empty(redirect.status_code)
@@ -954,20 +954,21 @@ fn header_value(s: &str) -> HeaderValue {
     HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// `Location` for an HTTPRoute RequestRedirect filter.
-fn redirect_location(
+/// `Location` for an HTTPRoute RequestRedirect filter. The query of the request
+/// is kept, unless the path of the filter has a query or a fragment of its own.
+fn redirect_location<H: RequestHeaders + ?Sized>(
     pr: &PathRoute,
     redirect: &crate::router::RedirectConfig,
-    host: &str,
-    path: &str,
+    request: &RequestFacts<'_, H>,
     original_scheme: &str,
     original_port: u16,
 ) -> String {
+    let path = request.path;
     let mut location = String::new();
     let effective_scheme = redirect.scheme.as_deref().unwrap_or(original_scheme);
     location.push_str(effective_scheme);
     location.push_str("://");
-    location.push_str(redirect.hostname.as_deref().unwrap_or(host));
+    location.push_str(redirect.hostname.as_deref().unwrap_or(request.host));
 
     // Port: explicit wins; a scheme change defaults to the new scheme's port
     // (omitted); a kept scheme keeps the listener port.
@@ -1000,6 +1001,12 @@ fn redirect_location(
             _ => location.push_str(path),
         },
         None => location.push_str(path),
+    }
+    if let Some(query) = request.query
+        && !location.contains(['?', '#'])
+    {
+        location.push('?');
+        location.push_str(query);
     }
     location
 }
@@ -1354,6 +1361,50 @@ mod tests {
             socket_is_tls: tls,
             sni: None,
             peer_ip: None,
+        }
+    }
+
+    /// The query of the request can hold what the target needs, such as the
+    /// `code` of a login. One in the path of the filter was put there on purpose.
+    #[tokio::test]
+    async fn a_redirect_keeps_the_query_of_the_request() {
+        for (path, path_type, query, expected) in [
+            (None, "", Some("a=1&b=%2F"), "/docs/intro?a=1&b=%2F"),
+            (None, "", Some(""), "/docs/intro?"),
+            (None, "", None, "/docs/intro"),
+            (Some("/new"), "ReplaceFullPath", Some("a=1"), "/new?a=1"),
+            (
+                Some("/new"),
+                "ReplacePrefixMatch",
+                Some("a=1"),
+                "/new/intro?a=1",
+            ),
+            (Some("/new?v=2"), "ReplaceFullPath", Some("a=1"), "/new?v=2"),
+            (Some("/new#top"), "ReplaceFullPath", Some("a=1"), "/new#top"),
+        ] {
+            let mut snap = catch_all_snapshot("app.example.com", "docs");
+            let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+            let route = &mut bucket.exact.get_mut("app.example.com").unwrap().rules[0];
+            route.path = Arc::from("/docs");
+            route.redirect = Some(crate::router::RedirectConfig {
+                scheme: Some("https".to_string()),
+                hostname: None,
+                port: None,
+                path: path.map(str::to_string),
+                path_type: path_type.to_string(),
+                status_code: 301,
+            });
+            let hdrs = HeaderMap::new();
+            let facts = RequestFacts {
+                query,
+                ..request_facts(&hdrs, "/docs/intro", false)
+            };
+            let Plan::Respond(reply) = plan_request(&snap, facts, metrics()).await else {
+                panic!("expected a redirect for {path:?} {query:?}");
+            };
+            let location = reply.headers.iter().find(|(name, _)| name == "location");
+            let expected = format!("https://app.example.com{expected}");
+            assert_eq!(location.unwrap().1, expected, "{path:?} {query:?}");
         }
     }
 
@@ -1798,6 +1849,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-b".into(),
@@ -1813,6 +1865,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: true,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-c".into(),
@@ -1823,6 +1876,7 @@ mod tests {
                         port: 8443,
                     }],
                     backend_tls: None,
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-d".into(),
@@ -1838,6 +1892,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()
@@ -2327,6 +2382,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-mirror".into(),
@@ -2342,6 +2398,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()

@@ -1327,36 +1327,36 @@ impl ConfigStore {
     /// EndpointSlice ports that have its name. If there are none, those that
     /// listen on its numeric `targetPort`, for a manual slice that names its
     /// ports differently.
-    pub fn backend_endpoints(&self, key: &ServiceKey) -> Vec<BackendEndpoint> {
-        let target_port = self.service_port_map.get(key).map(|port| *port);
+    ///
+    /// `None` if there is no such Service or it does not have this port, even if
+    /// its pods listen on that number.
+    pub fn backend_endpoints(&self, key: &ServiceKey) -> Option<Vec<BackendEndpoint>> {
+        let target_port = self.service_port_map.get(key).map(|port| *port)?;
         #[cfg(all(test, not(coverage)))]
         let named_ports_only_by_number =
             crate::esr_model::mutations::named_target_port_is_the_service_port();
         #[cfg(not(all(test, not(coverage))))]
         let named_ports_only_by_number = false;
-        if target_port.is_some() && !named_ports_only_by_number {
+        if !named_ports_only_by_number {
             let name = self.service_port_names.get(key);
             let name = name.as_deref().map_or("", String::as_str);
             let service = (key.namespace.clone(), key.name.clone());
             if let Some(named) = self.service_named_endpoints.get(&service)
                 && let Some(endpoints) = named.get(name)
             {
-                return endpoints.clone();
+                return Some(endpoints.clone());
             }
         }
         let target_port = match target_port {
-            Some(NAMED_TARGET_PORT) if named_ports_only_by_number => key.port,
-            Some(port) => port,
-            None => key.port,
+            NAMED_TARGET_PORT if named_ports_only_by_number => key.port,
+            port => port,
         };
         let endpoint_key = ServiceKey {
             port: target_port,
             ..key.clone()
         };
-        self.endpoints
-            .get(&endpoint_key)
-            .map(|endpoints| endpoints.clone())
-            .unwrap_or_default()
+        let endpoints = self.endpoints.get(&endpoint_key);
+        Some(endpoints.map_or_else(Vec::new, |endpoints| endpoints.clone()))
     }
 
     /// Evict ready pod tracking and endpoint contributions for an EndpointSlice

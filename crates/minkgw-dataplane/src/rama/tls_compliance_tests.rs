@@ -253,6 +253,7 @@ fn https_config(
                 hostname: "backend.example.com".to_string(),
                 ..Default::default()
             }),
+            service_exists: true,
         }],
         gateway_backend_tls: gateway_client_cert
             .map(|cc| {
@@ -788,6 +789,7 @@ async fn audit_only_mode_covers_mtls_upstream_tlsroute_mirror_ext_authz_and_nonc
             hostname: "backend.example.com".to_string(),
             ..Default::default()
         }),
+        service_exists: true,
     });
 
     apply_config_with_recorder(cfg, &state, Some(&metrics.tls_compliance)).unwrap();
@@ -928,6 +930,7 @@ async fn audit_only_mode_covers_mtls_upstream_tlsroute_mirror_ext_authz_and_nonc
                 hostname: "backend.example.com".to_string(),
                 ..Default::default()
             }),
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: vec![audit_policy.clone()],
         ..Default::default()
@@ -1090,6 +1093,7 @@ fn applied_policy_info_label_swap_and_bootstrap_exclusion() {
                 port: 8080,
             }],
             backend_tls: None,
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: policy.into_iter().collect(),
         ..Default::default()
@@ -1551,6 +1555,7 @@ async fn stale_policy_gauge_tracks_mid_handshake_policy_rotation_until_close() {
                 port: u32::from(backend.port()),
             }],
             backend_tls: None,
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: vec![GatewayTlsCryptoPolicy {
             gateway_namespace: String::new(),
@@ -1778,6 +1783,7 @@ async fn signing_scheme_audit_counted_once_on_full_and_once_on_resumed_frontends
                 port: u32::from(backend.port()),
             }],
             backend_tls: None,
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: vec![p384_sig_only_audit_policy("aud-sig-term-001")],
         ..Default::default()
@@ -1951,6 +1957,7 @@ async fn tls_route_terminate_backend_audit_uses_resolved_upstream_ip() {
                 hostname: "backend.example.com".to_string(),
                 ..Default::default()
             }),
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: vec![kx_audit],
         ..Default::default()
@@ -2167,6 +2174,7 @@ async fn mixed_sig_offer_on_p256_listener_audits_full_and_resumed_frontends() {
                 port: u32::from(backend.port()),
             }],
             backend_tls: None,
+            service_exists: true,
         }],
         gateway_tls_crypto_policies: vec![p384_sig_only_audit_policy("aud-mixed-term-01")],
         ..Default::default()
@@ -2763,6 +2771,7 @@ async fn controller_blocked_backend_client_cert_counted_across_all_four_paths() 
                 hostname: "backend.example.com".to_string(),
                 ..Default::default()
             }),
+            service_exists: true,
         }],
         gateway_backend_tls: vec![GatewayBackendTls {
             gateway_namespace: String::new(),

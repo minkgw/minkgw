@@ -1645,8 +1645,21 @@ fn compile_parents(
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
+    // A headless Service can be without ports, and has those of its endpoints.
+    // Only a key that is no port of its Service asks which ones have ports.
+    let services_with_ports: LazyCell<HashSet<(String, String)>, _> = LazyCell::new(|| {
+        let ports = store.service_port_map.iter();
+        ports
+            .map(|port| (port.key().namespace.clone(), port.key().name.clone()))
+            .collect()
+    });
     for key in &backend_keys {
-        let endpoints = store.backend_endpoints(key);
+        let endpoints = store.backend_endpoints(key).or_else(|| {
+            let endpoints = store.endpoints.get(key).map(|found| found.clone())?;
+            let service = (key.namespace.clone(), key.name.clone());
+            (!services_with_ports.contains(&service)).then_some(endpoints)
+        });
+        let service_exists = endpoints.is_some();
 
         // Look up the BackendTLSPolicy that has this Service: one with a
         // sectionName that is this port's name before one for the whole
@@ -1700,9 +1713,10 @@ fn compile_parents(
         backends.push(BackendGroup {
             service_name: key.name.clone(),
             port: key.port as u32,
-            endpoints,
+            endpoints: endpoints.unwrap_or_default(),
             backend_tls,
             service_namespace: key.namespace.clone(),
+            service_exists,
         });
     }
 
@@ -3539,6 +3553,87 @@ mod tests {
         assert_eq!(config.backends[0].service_name, "my-svc");
         assert_eq!(config.backends[0].port, 8080);
         assert_eq!(config.backends[0].endpoints.len(), 2);
+    }
+
+    /// Without endpoints, the dataplane needs to know whether the backend waits
+    /// for them or does not exist.
+    #[test]
+    fn test_compile_backend_without_endpoints_says_whether_its_service_exists() {
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let key = NamespacedName {
+            namespace: "default".to_string(),
+            name: "route".to_string(),
+        };
+        let route = make_http_route("default", vec!["a.example.com"], vec![parent], "/", "web");
+        store.http_routes.insert(key, route);
+        let exists = || {
+            let config = compile_config(&store);
+            assert_eq!(config.backends.len(), 1);
+            assert!(config.backends[0].endpoints.is_empty());
+            config.backends[0].service_exists
+        };
+        assert!(!exists());
+
+        let port = |port| ServiceKey {
+            namespace: "default".to_string(),
+            name: "web".to_string(),
+            port,
+        };
+        store.service_port_map.insert(port(9090), 9090);
+        assert!(!exists(), "the Service has only another port");
+        store.service_port_map.insert(port(8080), 9090);
+        assert!(exists());
+    }
+
+    /// The Service has port 80 for the port 8080 of its pods. A `backendRef` to
+    /// 8080 is invalid and has no backend, whether a pod is ready or not.
+    #[test]
+    fn a_target_port_is_no_port_of_the_service() {
+        use minkgw_dataplane_core::config_receiver::build_namespaced_lb_map_from_proto;
+
+        let store = empty_store();
+        let parent = setup_default_gateway(&store);
+        let port = |port| ServiceKey {
+            namespace: "default".to_string(),
+            name: "web".to_string(),
+            port,
+        };
+        for wanted in [80, 8080] {
+            let key = NamespacedName {
+                namespace: "default".to_string(),
+                name: format!("route-{wanted}"),
+            };
+            let host = format!("p{wanted}.example.com");
+            let parents = vec![parent.clone()];
+            let mut route = make_http_route("default", vec![&host], parents, "/", "web");
+            route.rules[0].backend_refs[0].port = wanted;
+            store.http_routes.insert(key, route);
+        }
+        store.service_port_map.insert(port(80), 8080);
+        // The number of endpoints in the pool of a port, if it has one.
+        let pools = || {
+            let pools = build_namespaced_lb_map_from_proto(&compile_config(&store).backends);
+            [80, 8080].map(|port| {
+                let pool = pools.get(&("default".into(), "web".into(), port))?;
+                Some(pool.endpoints().len())
+            })
+        };
+        assert_eq!(pools(), [Some(0), None]);
+        let pod = BackendEndpoint {
+            address: "10.0.0.1".to_string(),
+            port: 8080,
+        };
+        store.endpoints.insert(port(8080), vec![pod.clone()]);
+        assert_eq!(pools(), [Some(1), None]);
+        store.endpoints.remove(&port(8080));
+        assert_eq!(pools(), [Some(0), None]);
+
+        // A headless Service can be without ports, and has those of its pods.
+        store.service_port_map.remove(&port(80));
+        assert_eq!(pools(), [None, None]);
+        store.endpoints.insert(port(8080), vec![pod]);
+        assert_eq!(pools(), [None, Some(1)]);
     }
 
     // --- Phase 8: Mirror backend tests ---

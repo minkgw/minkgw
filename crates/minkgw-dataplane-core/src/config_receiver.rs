@@ -1033,6 +1033,9 @@ pub fn build_lb_map_from_proto(
 /// Build per-`(namespace, service_name, port)` `Pool` map with pool reuse across
 /// snapshots so identically named Services in different namespaces stay isolated
 /// while preserving round-robin position and outlier state across reloads.
+///
+/// An existing Service without endpoints has an empty `Pool`. One that does not
+/// exist has none.
 pub fn build_namespaced_lb_map_from_proto_with_reuse(
     backends: &[minkgw_types::BackendGroup],
     existing: &HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
@@ -1045,6 +1048,9 @@ pub fn build_namespaced_lb_map_from_proto_with_reuse(
     let mut signatures = HashMap::new();
 
     for group in backends {
+        if group.endpoints.is_empty() && !group.service_exists {
+            continue;
+        }
         let key: crate::router::NamespacedBackendKey = (
             Arc::from(group.service_namespace.as_str()),
             Arc::from(group.service_name.as_str()),
@@ -1073,10 +1079,6 @@ pub fn build_namespaced_lb_map_from_proto_with_reuse(
                 }
             })
             .collect();
-        if addrs.is_empty() {
-            continue;
-        }
-
         signatures.insert(key.clone(), sig);
         lb_map.insert(key, Arc::new(Pool::new(addrs)));
     }
@@ -3648,6 +3650,7 @@ mod tests {
                 },
             ],
             backend_tls: None,
+            service_exists: true,
         }];
 
         let (result, sigs) = build_lb_map_from_proto(&backends, &HashMap::new(), &HashMap::new());
@@ -3671,6 +3674,8 @@ mod tests {
                 })
                 .collect(),
             backend_tls: None,
+
+            service_exists: true,
         }
     }
 
@@ -3775,6 +3780,7 @@ mod tests {
                     port: 8080,
                 }],
                 backend_tls: None,
+                service_exists: true,
             }],
             ..Default::default()
         };
@@ -9649,6 +9655,7 @@ mod tests {
                     port: 8443,
                 }],
                 backend_tls: None,
+                service_exists: true,
             },
             // Valid policy in ns-a
             BackendGroup {
@@ -9665,6 +9672,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Same-named Service in ns-b with different hostname
             BackendGroup {
@@ -9681,6 +9689,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Controller-flagged invalid policy -> Invalid (never omitted)
             BackendGroup {
@@ -9694,6 +9703,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: true,
                 }),
+                service_exists: true,
             },
             // Empty PEM -> Invalid (never omitted)
             BackendGroup {
@@ -9707,6 +9717,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Malformed PEM -> Invalid (never omitted)
             BackendGroup {
@@ -9720,6 +9731,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
         ];
 
@@ -9768,6 +9780,33 @@ mod tests {
         );
     }
 
+    /// The dataplane answers 503 for a Service that waits for its endpoints, and
+    /// 500 for one that does not exist. An older controller does not say which.
+    #[test]
+    fn a_service_without_endpoints_has_an_empty_pool_and_a_missing_one_has_none() {
+        let build = |addrs: &[&str], service_exists, lbs: &_, signatures: &_| {
+            let group = BackendGroup {
+                service_exists,
+                ..backend_group(addrs)
+            };
+            build_namespaced_lb_map_from_proto_with_reuse(&[group], lbs, signatures)
+        };
+        let key = (Arc::from("default"), Arc::from("svc"), 80);
+        let (none, signatures) = build(&[], false, &HashMap::new(), &HashMap::new());
+        assert!(!none.contains_key(&key));
+
+        let (empty, signatures) = build(&[], true, &none, &signatures);
+        assert!(empty[&key].is_empty());
+
+        let (ready, signatures) = build(&["10.0.0.1"], true, &empty, &signatures);
+        assert_eq!(ready[&key].endpoints().len(), 1);
+
+        let (empty, signatures) = build(&[], true, &ready, &signatures);
+        assert!(empty[&key].is_empty());
+        let (deleted, _) = build(&[], false, &empty, &signatures);
+        assert!(!deleted.contains_key(&key));
+    }
+
     #[test]
     fn pool_builders_preserve_bare_ipv6_endpointslice_addresses_and_reject_invalid_ports() {
         let backends = vec![BackendGroup {
@@ -9795,6 +9834,7 @@ mod tests {
                 },
             ],
             backend_tls: None,
+            service_exists: true,
         }];
 
         let expected: std::net::SocketAddr = "[2001:db8::1]:8443".parse().unwrap();

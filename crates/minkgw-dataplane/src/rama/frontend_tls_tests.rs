@@ -166,6 +166,7 @@ fn config(listeners: Vec<Listener>, backend: SocketAddr) -> CompiledConfig {
                 port: backend.port().into(),
             }],
             backend_tls: None,
+            service_exists: true,
         }],
         ..Default::default()
     }
@@ -842,6 +843,7 @@ async fn terminating_tls_route_without_a_usable_certificate_rejects_until_repair
                 port: tcp.port().into(),
             }],
             backend_tls: None,
+            service_exists: true,
         });
         config
     };

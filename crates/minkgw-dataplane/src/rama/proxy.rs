@@ -490,6 +490,28 @@ impl ProxyService {
             .observe(start.elapsed().as_secs_f64());
     }
 
+    /// Count and log a request that the dataplane answers itself.
+    fn account_direct_reply(
+        &self,
+        ctx: &AuthConnContext,
+        path: &str,
+        label: &str,
+        status: u16,
+        start: Instant,
+    ) {
+        self.record_direct_reply(label, status, start);
+        let peer_ip = ctx.peer_addr.map(|peer| peer.ip());
+        access_log(
+            peer_ip,
+            &ctx.method,
+            path,
+            label,
+            status,
+            start,
+            &ctx.host_bare,
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_ext_authz_chain(
         &self,
@@ -737,6 +759,7 @@ impl ProxyService {
                     label,
                     reply.status,
                     start,
+                    "-",
                 );
                 return reply_response(reply);
             }
@@ -798,15 +821,7 @@ impl ProxyService {
         ) {
             ListenerResolution::Misdirected => {
                 let reply = Reply::empty(421);
-                self.record_direct_reply("no_route", reply.status, start);
-                access_log(
-                    peer_ip,
-                    &ctx.method,
-                    &path_owned,
-                    "no_route",
-                    reply.status,
-                    start,
-                );
+                self.account_direct_reply(&ctx, &path_owned, GATEWAY_REPLY, reply.status, start);
                 return reply_response(reply);
             }
             ListenerResolution::Matched(b) => Some(b),
@@ -834,15 +849,7 @@ impl ProxyService {
                 .await
         {
             let status = reply.status;
-            self.record_direct_reply("ext_authz", status, start);
-            access_log(
-                peer_ip,
-                &ctx.method,
-                &path_owned,
-                "ext_authz",
-                status,
-                start,
-            );
+            self.account_direct_reply(&ctx, &path_owned, "ext_authz", status, start);
             return reply_response_with_auth_headers(reply, &auth_response_headers);
         }
 
@@ -880,8 +887,13 @@ impl ProxyService {
         let (plan, logged) = match route_plan {
             Plan::Respond(reply) => {
                 let status = reply.status;
-                self.record_direct_reply("no_route", status, start);
-                access_log(peer_ip, &ctx.method, &path_owned, "no_route", status, start);
+                // The planner answers 404 only if no route matches.
+                let label = if status == 404 {
+                    "no_route"
+                } else {
+                    GATEWAY_REPLY
+                };
+                self.account_direct_reply(&ctx, &path_owned, label, status, start);
                 return reply_response_with_auth_headers(reply, &auth_response_headers);
             }
             Plan::PostAuthRespond {
@@ -910,15 +922,7 @@ impl ProxyService {
                         .await
                 {
                     let status = deny.status;
-                    self.record_direct_reply("ext_authz", status, start);
-                    access_log(
-                        peer_ip,
-                        &ctx.method,
-                        &path_owned,
-                        "ext_authz",
-                        status,
-                        start,
-                    );
+                    self.account_direct_reply(&ctx, &path_owned, "ext_authz", status, start);
                     return reply_response_with_cors_and_auth_headers(
                         deny,
                         cors.as_ref(),
@@ -938,8 +942,7 @@ impl ProxyService {
                     );
                 }
                 let status = reply.status;
-                self.record_direct_reply("no_route", status, start);
-                access_log(peer_ip, &ctx.method, &path_owned, "no_route", status, start);
+                self.account_direct_reply(&ctx, &path_owned, GATEWAY_REPLY, status, start);
                 return reply_response_with_cors_and_auth_headers(
                     reply,
                     cors.as_ref(),
@@ -951,7 +954,13 @@ impl ProxyService {
                 if let Some(path) = spelled.filter(|_| Mutation::ForwardPathAsSpelled.is_active()) {
                     req.uri_mut().set_path(PathRef::from_raw_str(&path));
                 }
-                let logged = access_log_enabled().then(|| (ctx.method.clone(), path_owned.clone()));
+                let logged = access_log_enabled().then(|| {
+                    (
+                        ctx.method.clone(),
+                        path_owned.clone(),
+                        ctx.host_bare.clone(),
+                    )
+                });
                 (plan, logged)
             }
         };
@@ -969,11 +978,11 @@ impl ProxyService {
             )
             .await;
         let status = response.status().as_u16();
-        let host_label = plan.service_name.as_ref();
         plan.finish(status);
         plan.metrics.duration.observe(start.elapsed().as_secs_f64());
-        if let Some((method, path)) = &logged {
-            access_log(peer_ip, method, path, host_label, status, start);
+        if let Some((method, path, host)) = &logged {
+            let service = &plan.service_name;
+            access_log(peer_ip, method, path, service, status, start, host);
         }
         response
     }
@@ -1143,11 +1152,8 @@ impl ProxyService {
         if let Some(body) = ready {
             self.mirror(std::mem::take(&mut mirrors), body);
         }
-        let Some(pool) = plan.pool.as_ref() else {
-            if plan.protocol == BackendProtocol::Grpc {
-                return Ok(reply_response(Reply::grpc_unavailable()));
-            }
-            return Ok(status_response(StatusCode::INTERNAL_SERVER_ERROR));
+        let Some(pool) = plan.pool.as_ref().filter(|pool| !pool.is_empty()) else {
+            return Ok(no_endpoint_response(plan));
         };
 
         // An HTTP/1 upgrade (WebSocket): once the backend answers 101 the two
@@ -1334,10 +1340,7 @@ impl ProxyService {
             #[cfg(all(test, not(coverage)))]
             let pool = &self.faulty_retry(plan, pool, retries_left, buffered.as_ref());
             let Some(backend) = pool.select() else {
-                if plan.protocol == BackendProtocol::Grpc {
-                    return Ok(reply_response(Reply::grpc_unavailable()));
-                }
-                return Ok(status_response(StatusCode::INTERNAL_SERVER_ERROR));
+                return Ok(no_endpoint_response(plan));
             };
             let body = match (&buffered, streaming.take()) {
                 (Some(b), _) => b.to_body(),
@@ -1725,24 +1728,29 @@ fn add_forwarded_origin(headers: &mut HeaderMap, is_tls: bool, host: &str) {
     }
 }
 
+/// The place of the Service, in the access log and in the `host` label of the
+/// request metrics, for a request that the dataplane answers itself: a redirect,
+/// a CORS preflight or an error. A Service cannot have a name with `_`.
+const GATEWAY_REPLY: &str = "gateway_reply";
+
+/// `service` is the name of the Service that got the request, or a word with `_`
+/// that says why none did.
 fn access_log(
     peer_ip: Option<IpAddr>,
     method: &str,
     path: &str,
-    host: &str,
+    service: &str,
     status: u16,
     start: Instant,
+    host: &str,
 ) {
     if access_log_enabled() {
+        let peer = peer_ip.map_or_else(|| "-".to_string(), |ip| ip.to_string());
+        let seconds = start.elapsed().as_secs_f64();
+        let host = if host.is_empty() { "-" } else { host };
         info!(
             target: "minkgw_dataplane::access",
-            "{} {} {} {} {} {:.3}s",
-            peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into()),
-            method,
-            path,
-            host,
-            status,
-            start.elapsed().as_secs_f64()
+            "{peer} {method} {path} {service} {status} {seconds:.3}s {host}"
         );
     }
 }
@@ -1859,6 +1867,23 @@ fn reply_response_with_cors_and_auth_headers(
             .insert(CONNECTION, HeaderValue::from_static("close"));
     }
     resp
+}
+
+/// The answer for a backend without an endpoint: 503 while its Service has none
+/// that is ready, and 500 if there is no such Service or port.
+fn no_endpoint_response(plan: &Forward) -> Response {
+    let (service, port) = (&plan.service_name, plan.port);
+    let status = if plan.pool.is_some() {
+        warn!("no ready endpoint for {service}:{port}");
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        warn!("no Service with this port for {service}:{port}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    if plan.protocol == BackendProtocol::Grpc {
+        return reply_response(Reply::grpc_unavailable());
+    }
+    status_response(status)
 }
 
 fn status_response(status: StatusCode) -> Response {
@@ -4164,7 +4189,8 @@ mod tests {
 
     /// A proxy for `broker.example.test` with one route to `addr`, which
     /// `configure` may change along with the listener. `auth` is the address of
-    /// the authorization server `auth-ns/bridge`.
+    /// the authorization server `auth-ns/bridge`. The Service `scaled-to-zero` has
+    /// the port of `addr` and no endpoints.
     fn proxy_for_origin_tests(
         addr: SocketAddr,
         auth: SocketAddr,
@@ -4205,6 +4231,14 @@ mod tests {
                 Arc::new(Pool::new([addr])),
             );
         }
+        snap.namespaced_lbs.insert(
+            (
+                Arc::from("default"),
+                Arc::from("scaled-to-zero"),
+                addr.port(),
+            ),
+            Arc::new(Pool::new([])),
+        );
         let slot = SnapshotSlot::default();
         slot.store(Arc::new(snap));
         ProxyService::new(
@@ -4271,6 +4305,80 @@ mod tests {
             assert_eq!(told("x-forwarded-proto"), schemes, "{is_tls} {claims:?}");
             assert_eq!(told("x-forwarded-host"), hosts, "{is_tls} {claims:?}");
             assert_eq!(got.host.as_deref(), Some("backend.internal"));
+        }
+    }
+
+    /// A Service without a ready endpoint is a passing state, so clients and
+    /// load balancers get another answer than for a Service that does not exist.
+    #[tokio::test]
+    async fn a_service_without_ready_endpoints_is_unavailable_and_a_missing_one_is_an_error() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let answer = async |service: &'static str, protocol, retries| {
+            let proxy = proxy_for_origin_tests(addr, addr, |route, _| {
+                route.service_name = Arc::from(service);
+                route.protocol = protocol;
+                route.max_retries = retries;
+            });
+            proxy.handle(origin_request(false, None)).await
+        };
+        for retries in [0, 2] {
+            let resp = answer("scaled-to-zero", BackendProtocol::Http, retries).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let resp = answer("deleted", BackendProtocol::Http, retries).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        for service in ["scaled-to-zero", "deleted"] {
+            let resp = answer(service, BackendProtocol::Grpc, 0).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["grpc-status"], "14");
+        }
+    }
+
+    /// `no_route` once also meant redirects and errors of a route that matched.
+    #[tokio::test]
+    async fn only_a_request_without_a_route_is_counted_as_no_route() {
+        use minkgw_dataplane_core::router::{PathRoute, RedirectConfig};
+        use prometheus::core::Collector;
+
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        type Change = fn(&mut PathRoute);
+        let cases: [(Change, &str, &str); 4] = [
+            (|route| route.path = Arc::from("/other"), "no_route", "404"),
+            (
+                |route| route.unresolved_filter = true,
+                "gateway_reply",
+                "500",
+            ),
+            (
+                |route| route.service_name = Arc::from(""),
+                "gateway_reply",
+                "500",
+            ),
+            (
+                |route| {
+                    route.redirect = Some(RedirectConfig {
+                        scheme: Some("https".to_string()),
+                        hostname: None,
+                        port: None,
+                        path: None,
+                        path_type: String::new(),
+                        status_code: 301,
+                    });
+                },
+                "gateway_reply",
+                "301",
+            ),
+        ];
+        for (change, label, status) in cases {
+            let mut proxy = proxy_for_origin_tests(addr, addr, |route, _| change(route));
+            proxy.metrics = Arc::new(ProxyMetrics::isolated().0);
+            let resp = proxy.handle(origin_request(false, None)).await;
+            assert_eq!(resp.status().as_str(), status);
+            let requests = &proxy.metrics.request_total;
+            let counted = |label| requests.with_label_values(&[label, status, "http"]).get();
+            assert_eq!(counted(label), 1, "{label} {status}");
+            let all = requests.collect();
+            assert_eq!(all[0].get_metric().len(), 1, "{label} {status}");
         }
     }
 

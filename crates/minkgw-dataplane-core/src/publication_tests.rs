@@ -114,6 +114,7 @@ impl Fixture {
                 port: 8080,
             }],
             backend_tls,
+            service_exists: true,
         };
         let route = |port: u16| RouteConfig {
             host: HOST.into(),

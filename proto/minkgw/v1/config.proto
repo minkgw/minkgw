@@ -270,6 +270,9 @@ message BackendGroup {
   optional BackendTlsConfig backend_tls = 5;
   string service_namespace = 6;
   reserved 4;                      // removed: HealthCheckPolicy
+  // The Service exists and has this port. Without endpoints, its requests then
+  // get a 503 instead of the 500 for an invalid backendRef.
+  bool service_exists = 7;
 }
 
 // BackendTLSPolicy: TLS config for proxy-to-backend connections

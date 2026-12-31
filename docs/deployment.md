@@ -208,7 +208,7 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`) |
+| `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`): client address, method, path, Service, status, duration and hostname. If no Service got the request, the line has a word from the `host` label of the [metrics](#dataplane-metrics-9090metrics) instead |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
 | `dataplane.tracing.headersSecret` | `""` | Name of a Secret in each Gateway's namespace whose key `headers` is sent with every export. See [Tracing](#tracing) |
@@ -465,7 +465,7 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `proxy_requests_total` | Counter | `host`, `status`, `protocol` | Total proxied requests |
+| `proxy_requests_total` | Counter | `host`, `status`, `protocol` | Total requests. `host` is the name of the backend Service, not the hostname of the request, or a word that says why no Service got it: `no_route` (no route matches), `gateway_reply` (the dataplane answered for a route or listener itself, such as a redirect, a CORS preflight or an error), `ext_authz` (an authorization filter refused it), `bad_host` or `bad_content_length` |
 | `proxy_request_duration_seconds` | Histogram | `host`, `protocol` | Request latency. Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, 30s |
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
@@ -531,6 +531,8 @@ The dataplane reads standard `OTEL_*` variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (
 
 ## Troubleshooting
 
+The dataplane pods of a Gateway run in the namespace of the Gateway, `<gateway-namespace>` below. The controller runs in the namespace of the release, here `minkgw`.
+
 ### Compilation Loop Stalled
 
 **Symptom**: `config_last_update_timestamp` stops advancing. Routes created or modified in Kubernetes don't take effect.
@@ -550,7 +552,7 @@ If you see the BUG message, the controller needs a restart. File a bug with the 
 **What to check**: The dataplane reconnects automatically with backoff, so brief disconnects during controller restarts are normal. Persistent disconnects usually mean the controller Service is unreachable or the controller pod is crash-looping.
 
 ```bash
-kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
+kubectl logs -n <gateway-namespace> -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
 kubectl get pods -n minkgw -l app.kubernetes.io/component=controller
 ```
 
@@ -563,7 +565,7 @@ The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adapt
 **What to check**: Look for `HTTPS port <port>:` in the dataplane's logs. The dataplane logs a warning for each HTTPS port that has no certificate and for each hostname it denies because the controller withheld a malformed certificate, and an error for each certificate it cannot load itself.
 
 ```bash
-kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
+kubectl logs -n <gateway-namespace> -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
 ```
 
 Common causes:
