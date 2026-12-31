@@ -49,6 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`no_route` in metrics and access logs also meant redirects and errors:** the `host` label of `proxy_requests_total` and `proxy_request_duration_seconds` is now `gateway_reply` for a request that the dataplane answers for a route or listener itself. `no_route` is only for requests that match no route. **Check alerts and dashboards** that use `no_route`. Lines of the access log now end with the hostname of the request.
 - **Pod Security `restricted` refused both pods:** they had no `seccompProfile`. Both now have `RuntimeDefault`. If you set `controller.securityContext` in your values, it is merged with the default, so the controller gets it too.
 - **A Gateway did not say why its pods do not start:** if an admission rule or a quota refuses the dataplane pods, or they do not become ready in time, the Gateway now has `Programmed=False` with reason `NoResources` and the message of the Deployment.
+- **A new certificate for the config stream needed a restart of the controller:** until then, dataplanes that connected again with the new CA were refused. This happened with each sync of Argo CD, because `helm template` renders a new CA each time. The controller now loads a new certificate itself. The deployment guide says how to keep one certificate with Argo CD.
 - The troubleshooting guide looked for the logs of the dataplane in the namespace of the controller. They are in the namespace of the Gateway.
 
 ## [0.9.0] - 2026-12-30

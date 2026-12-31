@@ -19,6 +19,8 @@ tonic = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
+arc-swap = { workspace = true }
 dashmap = { workspace = true }
 prost = { workspace = true }
 libc = { workspace = true }

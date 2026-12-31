@@ -2256,6 +2256,7 @@ dependencies = [
 name = "minkgw-controller"
 version = "0.9.0"
 dependencies = [
+ "arc-swap",
  "criterion",
  "dashmap",
  "env_logger",
@@ -2279,6 +2280,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",

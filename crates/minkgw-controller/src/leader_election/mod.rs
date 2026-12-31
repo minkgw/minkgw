@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::clock::{MonotonicClock, MonotonicInstant, TokioClock, timeout};
 use crate::health::ControllerHealth;
 use crate::status::{API_WRITE_TIMEOUT, api_code, api_write_timeout_error};
-use crate::tls::{GrpcTlsPaths, preflight_grpc_tls};
+use crate::tls::{GrpcTls, GrpcTlsPaths, preflight_grpc_tls};
 
 mod installs;
 mod lease_protocol;
@@ -446,10 +446,10 @@ async fn ensure_self_label_clean(
 
 /// Result of winning the controller Lease, carrying the monotonic timestamp of
 /// the winning attempt start and the already-validated gRPC TLS config.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LeaseAcquisition {
     pub acquired_at: MonotonicInstant,
-    pub grpc_tls: Option<tonic::transport::ServerTlsConfig>,
+    pub grpc_tls: Option<GrpcTls>,
 }
 
 /// Stateful Kubernetes Lease election client consolidating acquisition,

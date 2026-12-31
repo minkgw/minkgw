@@ -7,8 +7,10 @@ use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
 };
 use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
 use std::pin::Pin;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use tokio_util::sync::CancellationToken;
@@ -18,6 +20,7 @@ use crate::dataplane_auth::{Caller, DataPlaneAuthenticator, Standing};
 use crate::esr_model::identity::Mutation;
 use crate::reconcilers::provisioner::{is_dns_label, is_dns_subdomain};
 use crate::store::{ConfigStore, NamespacedName};
+use crate::tls::GrpcTls;
 
 /// The Gateway a data plane says it serves, if that can be a Gateway at all.
 fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
@@ -66,8 +69,29 @@ impl ConfigServer {
             .max_decoding_message_size(MAX_REQUEST_BYTES)
     }
 
+    /// Serve the config stream on `listener` until the shutdown.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        tls: Option<GrpcTls>,
+    ) -> Result<(), tonic::transport::Error> {
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let shutdown = self.shutdown.clone().cancelled_owned();
+        let router = Self::transport().add_service(self.into_service());
+        let Some(tls) = tls.map(Arc::new) else {
+            return router
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await;
+        };
+        let incoming = Arc::clone(&tls).accept(incoming);
+        tokio::select! {
+            served = router.serve_with_incoming_shutdown(incoming, shutdown) => served,
+            never = tls.follow_files() => match never {},
+        }
+    }
+
     /// The transport settings that the config stream is served with.
-    pub fn transport() -> tonic::transport::Server {
+    fn transport() -> tonic::transport::Server {
         tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(Duration::from_secs(15)))
             .http2_keepalive_timeout(Some(Duration::from_secs(60)))

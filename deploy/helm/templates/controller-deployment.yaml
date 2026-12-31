@@ -260,7 +260,7 @@ spec:
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
-            # Checked at start, because the dataplanes verify the controller with it.
+            # Checked here too, because the dataplanes verify the controller with it.
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
             {{- end }}

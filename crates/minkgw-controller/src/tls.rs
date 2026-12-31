@@ -1,11 +1,40 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use futures::{Stream, StreamExt, future};
+use rustls::ServerConfig;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::time::Duration;
-use tonic::transport::ServerTlsConfig;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
 
-/// How long a client may take over the TLS handshake of the config stream,
-/// the limit that the data plane gives the clients of its listeners.
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pause after a failed accept. Without a free file descriptor each one fails
+/// at once.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// The time limits of [`GrpcTls`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    /// How long a client may take over its handshake, the limit that the data
+    /// plane gives the clients of its listeners.
+    pub handshake: Duration,
+    /// How often the files are read again. The kubelet itself takes up to about
+    /// a minute to update them.
+    pub reload: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        let ten_seconds = Duration::from_secs(10);
+        Self {
+            handshake: ten_seconds,
+            reload: ten_seconds,
+        }
+    }
+}
 
 /// Paths to the controller's gRPC server certificate and its CA (`GRPC_TLS_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,22 +66,18 @@ impl GrpcTlsPaths {
         }
     }
 
-    /// The server configuration, built once during preflight so that the gRPC
-    /// server need not read the files again.
-    pub fn load_validated(&self) -> Result<ServerTlsConfig, String> {
-        self.load_with_handshake_timeout(TLS_HANDSHAKE_TIMEOUT)
+    fn read(&self) -> Result<Files, String> {
+        let ca = self.ca.as_deref();
+        Ok(Files {
+            cert: read_non_empty("GRPC_TLS_CERT", &self.cert)?,
+            key: read_non_empty("GRPC_TLS_KEY", &self.key)?,
+            ca: ca.map(|p| read_non_empty("GRPC_TLS_CA", p)).transpose()?,
+        })
     }
 
-    fn load_with_handshake_timeout(
-        &self,
-        handshake_timeout: Duration,
-    ) -> Result<ServerTlsConfig, String> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let cert = read_non_empty("GRPC_TLS_CERT", &self.cert)?;
-        let key = read_non_empty("GRPC_TLS_KEY", &self.key)?;
-
-        let certs = CertificateDer::pem_slice_iter(cert.as_bytes())
+    /// The server configuration for the contents of these files.
+    fn server_config(&self, files: &Files) -> Result<ServerConfig, String> {
+        let certs = CertificateDer::pem_slice_iter(files.cert.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to parse GRPC_TLS_CERT PEM at {}: {e}", self.cert))?;
         if certs.is_empty() {
@@ -61,38 +86,140 @@ impl GrpcTlsPaths {
                 self.cert
             ));
         }
-
-        match PrivateKeyDer::from_pem_slice(key.as_bytes()) {
-            Ok(_) => {}
-            Err(pem::Error::NoItemsFound) => {
-                return Err(format!(
-                    "GRPC_TLS_KEY at {} contains no valid private key",
-                    self.key
-                ));
+        let key = PrivateKeyDer::from_pem_slice(files.key.as_bytes()).map_err(|e| match e {
+            pem::Error::NoItemsFound => {
+                format!("GRPC_TLS_KEY at {} contains no valid private key", self.key)
             }
-            Err(e) => {
-                return Err(format!(
-                    "failed to parse GRPC_TLS_KEY PEM at {}: {e}",
-                    self.key
-                ));
-            }
+            e => format!("failed to parse GRPC_TLS_KEY PEM at {}: {e}", self.key),
+        })?;
+        if let (Some(path), Some(pem)) = (&self.ca, &files.ca) {
+            validate_ca(path, pem)?;
         }
 
-        let identity = tonic::transport::Identity::from_pem(&cert, &key);
-        let tls_config = ServerTlsConfig::new()
-            .identity(identity)
-            .timeout(handshake_timeout);
-
-        // Build the tonic/rustls acceptor eagerly to catch mismatched cert/key
-        // pairs before reporting standby readiness or taking the Lease.
-        tonic::transport::Server::builder()
-            .tls_config(tls_config.clone())
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map(|builder| builder.with_no_client_auth())
+            .and_then(|builder| builder.with_single_cert(certs, key))
             .map_err(|e| format!("invalid gRPC TLS configuration: {e}"))?;
+        config.alpn_protocols.push(b"h2".to_vec());
+        Ok(config)
+    }
+}
 
-        if let Some(ca_path) = &self.ca {
-            validate_ca(ca_path)?;
+/// The contents of the files at [`GrpcTlsPaths`].
+#[derive(PartialEq, Eq)]
+struct Files {
+    cert: String,
+    key: String,
+    ca: Option<String>,
+}
+
+struct Loaded {
+    files: Files,
+    config: Arc<ServerConfig>,
+}
+
+/// TLS for the config stream, with the certificate that its files hold now.
+///
+/// The data planes get a new CA without a restart, so this server has to use the
+/// certificate that belongs to it without one too.
+pub struct GrpcTls {
+    paths: GrpcTlsPaths,
+    timing: Timing,
+    current: ArcSwap<Loaded>,
+}
+
+impl std::fmt::Debug for GrpcTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("GrpcTls");
+        shown.field("paths", &self.paths).finish_non_exhaustive()
+    }
+}
+
+impl GrpcTls {
+    pub(crate) fn load(paths: GrpcTlsPaths, timing: Timing) -> Result<Self, String> {
+        let files = paths.read()?;
+        let config = Arc::new(paths.server_config(&files)?);
+        Ok(Self {
+            paths,
+            timing,
+            current: ArcSwap::from_pointee(Loaded { files, config }),
+        })
+    }
+
+    /// Use the files as they are now, if they are valid. Returns whether they
+    /// have changed.
+    fn reload(&self) -> Result<bool, String> {
+        let files = self.paths.read()?;
+        if files == self.current.load().files {
+            return Ok(false);
         }
-        Ok(tls_config)
+        let config = Arc::new(self.paths.server_config(&files)?);
+        self.current.store(Arc::new(Loaded { files, config }));
+        Ok(true)
+    }
+
+    /// Reload the files whenever they change. Invalid ones leave the certificate
+    /// in use as it is.
+    pub(crate) async fn follow_files(&self) -> Infallible {
+        let mut problem = None;
+        loop {
+            tokio::time::sleep(self.timing.reload).await;
+            let reloaded = self.reload();
+            match &reloaded {
+                Ok(true) => log::info!("gRPC server: using the new certificate for new streams"),
+                Ok(false) => {}
+                Err(e) if problem.as_ref() == Some(e) => {}
+                Err(e) => log::warn!("gRPC server: keeping its certificate, the new one: {e}"),
+            }
+            problem = reloaded.err();
+        }
+    }
+
+    /// The connections of `incoming` that finish their handshake, in the order
+    /// in which they do, so that a slow client does not hold up the others.
+    pub(crate) fn accept<IO, E>(
+        self: Arc<Self>,
+        incoming: impl Stream<Item = Result<IO, E>>,
+    ) -> impl Stream<Item = Result<TlsStream<IO>, E>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        E: Send + 'static,
+    {
+        incoming
+            .then(|connection| async {
+                if connection.is_err() {
+                    tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                }
+                connection
+            })
+            .map(move |connection| {
+                let tls = Arc::clone(&self);
+                tokio::spawn(async move {
+                    match connection {
+                        Ok(io) => tls.handshake(io).await.map(Ok),
+                        Err(e) => Some(Err(e)),
+                    }
+                })
+            })
+            .buffer_unordered(usize::MAX)
+            .filter_map(|finished| future::ready(finished.ok().flatten()))
+    }
+
+    async fn handshake<IO>(&self, io: IO) -> Option<TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let acceptor = TlsAcceptor::from(Arc::clone(&self.current.load().config));
+        let handshake = tokio::time::timeout(self.timing.handshake, acceptor.accept(io));
+        let failure = match handshake.await {
+            Ok(Ok(stream)) => return Some(stream),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".to_string(),
+        };
+        log::debug!("gRPC server: TLS handshake: {failure}");
+        None
     }
 }
 
@@ -116,10 +243,9 @@ pub(crate) fn server_pair_validations() -> usize {
     SERVER_PAIR_VALIDATIONS.with(std::cell::Cell::get)
 }
 
-/// Check that data planes can load the CA at `path`. A CA they cannot use would
+/// Check that data planes can load the CA from `path`. A CA they cannot use would
 /// only show once every new pod fails to connect.
-fn validate_ca(path: &str) -> Result<(), String> {
-    let pem = read_non_empty("GRPC_TLS_CA", path)?;
+fn validate_ca(path: &str, pem: &str) -> Result<(), String> {
     let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("failed to parse GRPC_TLS_CA PEM at {path}: {e}"))?;
@@ -147,20 +273,30 @@ fn read_non_empty(label: &str, path: &str) -> Result<String, String> {
 
 /// Validate and construct gRPC TLS configuration from configured PEM files
 /// before standby readiness or Lease acquisition.
-pub fn preflight_grpc_tls(paths: Option<&GrpcTlsPaths>) -> Result<Option<ServerTlsConfig>, String> {
-    match paths {
-        Some(tls) => tls.load_validated().map(Some),
-        None => Ok(None),
-    }
+pub fn preflight_grpc_tls(paths: Option<&GrpcTlsPaths>) -> Result<Option<GrpcTls>, String> {
+    paths
+        .map(|paths| GrpcTls::load(paths.clone(), Timing::default()))
+        .transpose()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataplane_auth::DataPlaneAuthenticator;
+    use crate::grpc_server::ConfigServer;
     use crate::reconcilers::gateway::tests::{TEST_CERT_PEM, TEST_KEY_PEM};
+    use crate::store::ConfigStore;
     use crate::test_support::MISMATCHED_KEY_PEM;
+    use minkgw_types::proto::minkgw::config::v1::config_distribution_client::ConfigDistributionClient;
+    use minkgw_types::{CompiledConfig, ConfigRequest};
+    use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+    use tokio_util::sync::CancellationToken;
+    use tonic::Streaming;
+    use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
     struct TempDirGuard {
         path: PathBuf,
@@ -187,48 +323,173 @@ mod tests {
         }
     }
 
+    /// What the chart generates: a CA, and a certificate of it for the controller.
+    fn generated_files() -> Files {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca = rcgen::CertificateParams::default();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_pem = ca.self_signed(&ca_key).unwrap().pem();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["controller".to_string()])
+            .unwrap()
+            .signed_by(&key, &rcgen::Issuer::new(ca, ca_key))
+            .unwrap();
+        Files {
+            cert: cert.pem(),
+            key: key.serialize_pem(),
+            ca: Some(ca_pem),
+        }
+    }
+
+    fn write(paths: &GrpcTlsPaths, files: &Files) {
+        std::fs::write(&paths.cert, &files.cert).unwrap();
+        std::fs::write(&paths.key, &files.key).unwrap();
+        std::fs::write(paths.ca.as_ref().unwrap(), files.ca.as_ref().unwrap()).unwrap();
+    }
+
+    /// A controller with `files`, which it reads again every 10 ms.
+    struct Controller {
+        paths: GrpcTlsPaths,
+        addr: SocketAddr,
+        auth: Arc<DataPlaneAuthenticator>,
+        _config: watch::Sender<CompiledConfig>,
+        _dir: TempDirGuard,
+    }
+
+    impl Controller {
+        async fn start(files: &Files, handshake: Duration) -> Self {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let dir = TempDirGuard::new("serving");
+            let path = |name| dir.path.join(name).to_string_lossy().into_owned();
+            let paths = GrpcTlsPaths {
+                cert: path("tls.crt"),
+                key: path("tls.key"),
+                ca: Some(path("ca.crt")),
+            };
+            write(&paths, files);
+            let reload = Duration::from_millis(10);
+            let tls = GrpcTls::load(paths.clone(), Timing { handshake, reload }).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = watch::Sender::new(CompiledConfig::default());
+            let auth = crate::dataplane_auth::fake::authenticator();
+            let server = ConfigServer {
+                tx: config.clone(),
+                store: Arc::new(ConfigStore::new()),
+                shutdown: CancellationToken::new(),
+                auth: Arc::clone(&auth),
+            };
+            tokio::spawn(server.serve(listener, Some(tls)));
+            Self {
+                paths,
+                addr,
+                auth,
+                _config: config,
+                _dir: dir,
+            }
+        }
+
+        /// A connection of a data plane that has the CA of `files`.
+        async fn connect(&self, files: &Files) -> Result<Channel, tonic::transport::Error> {
+            let ca = Certificate::from_pem(files.ca.as_ref().unwrap());
+            let tls = ClientTlsConfig::new().ca_certificate(ca);
+            Endpoint::from_shared(format!("https://{}", self.addr))?
+                .tls_config(tls.domain_name("controller"))?
+                .connect()
+                .await
+        }
+    }
+
+    /// Open a config stream on `channel`.
+    async fn open_stream(channel: Channel) -> Streaming<CompiledConfig> {
+        let request = ConfigRequest {
+            node_id: "dp-1".into(),
+            schema_version: minkgw_types::SCHEMA_VERSION.into(),
+            gateway_namespace: "default".into(),
+            gateway_name: "gw".into(),
+            ..Default::default()
+        };
+        ConfigDistributionClient::new(channel)
+            .stream_config(crate::dataplane_auth::fake::stream(request))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    /// `helm template` renders another CA each time. The controller hands it to
+    /// the data planes, which connect again with it.
+    #[tokio::test]
+    async fn a_new_certificate_is_served_without_a_restart() {
+        let (old, new) = (generated_files(), generated_files());
+        let controller = Controller::start(&old, Duration::from_secs(10)).await;
+        let connected = controller.connect(&old).await.unwrap();
+        let _stream = open_stream(connected.clone()).await;
+        assert!(controller.connect(&new).await.is_err());
+        // The limits for one client need its address, also behind TLS.
+        let client = std::net::IpAddr::from([127, 0, 0, 1]);
+        assert_eq!(controller.auth.addresses(), [client]);
+
+        write(&controller.paths, &new);
+        let followed = async {
+            while controller.connect(&new).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), followed)
+            .await
+            .expect("the new certificate");
+        assert!(controller.connect(&old).await.is_err());
+        // Connections from before the change stay.
+        open_stream(connected).await;
+
+        // Half of a pair, or no file at all, changes nothing.
+        std::fs::write(&controller.paths.key, &old.key).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        controller.connect(&new).await.unwrap();
+        std::fs::remove_file(&controller.paths.key).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        controller.connect(&new).await.unwrap();
+    }
+
     /// Anyone who reaches the port can open a connection and say nothing. The
-    /// handshake has a time limit, so such a connection does not stay.
+    /// handshake has a time limit, so such a connection does not stay, and the
+    /// others do not wait for it.
     #[tokio::test]
     async fn a_client_that_never_starts_the_handshake_is_dropped() {
         use tokio::io::AsyncReadExt;
 
-        let dir = TempDirGuard::new("handshake");
-        let (cert, key) = (dir.path.join("tls.crt"), dir.path.join("tls.key"));
-        std::fs::write(&cert, TEST_CERT_PEM).unwrap();
-        std::fs::write(&key, TEST_KEY_PEM).unwrap();
-        let paths = GrpcTlsPaths {
-            cert: cert.to_string_lossy().into_owned(),
-            key: key.to_string_lossy().into_owned(),
-            ca: None,
-        };
-        let tls = paths
-            .load_with_handshake_timeout(Duration::from_millis(200))
-            .unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, _rx) = tokio::sync::watch::channel(Default::default());
-        let server = crate::grpc_server::ConfigServer {
-            tx,
-            store: std::sync::Arc::new(crate::store::ConfigStore::new()),
-            shutdown: Default::default(),
-            auth: crate::dataplane_auth::fake::authenticator(),
-        };
-        let serving = tokio::spawn(
-            tonic::transport::Server::builder()
-                .tls_config(tls)
-                .unwrap()
-                .add_service(server.into_service())
-                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
-        );
-
-        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let files = generated_files();
+        let controller = Controller::start(&files, Duration::from_secs(1)).await;
+        let mut silent = TcpStream::connect(controller.addr).await.unwrap();
+        controller.connect(&files).await.unwrap();
+        let still_open = tokio::time::timeout(Duration::ZERO, silent.read(&mut [0u8; 1])).await;
+        assert!(still_open.is_err(), "{still_open:?}");
         let closed = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut [0u8; 1]))
             .await
             .expect("the server drops a client that never starts the handshake");
         assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
-        serving.abort();
+    }
+
+    /// Without a free file descriptor every accept fails at once. Without a pause
+    /// the errors would fill the memory of the controller.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_is_followed_by_a_pause() {
+        let dir = TempDirGuard::new("accept");
+        let path = |name| dir.path.join(name).to_string_lossy().into_owned();
+        let paths = GrpcTlsPaths {
+            cert: path("tls.crt"),
+            key: path("tls.key"),
+            ca: Some(path("ca.crt")),
+        };
+        write(&paths, &generated_files());
+        let tls = Arc::new(GrpcTls::load(paths, Timing::default()).unwrap());
+
+        let failed = || Err::<tokio::io::DuplexStream, _>("too many open files");
+        let start = tokio::time::Instant::now();
+        let accepted = tls.accept(futures::stream::repeat_with(failed).take(4));
+        assert_eq!(accepted.count().await, 4);
+        assert_eq!(start.elapsed(), ACCEPT_RETRY_DELAY * 4);
     }
 
     #[test]

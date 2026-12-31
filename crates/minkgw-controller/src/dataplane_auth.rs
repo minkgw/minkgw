@@ -294,6 +294,12 @@ impl DataPlaneAuthenticator {
         Ok(node)
     }
 
+    /// The addresses that have caused reviews.
+    #[cfg(test)]
+    pub(crate) fn addresses(&self) -> Vec<IpAddr> {
+        self.addresses.lock().unwrap().keys().copied().collect()
+    }
+
     /// Wait until `address` may cause another review. An open stream does not
     /// wait: its caller was accepted and it asks once per interval, and the
     /// holder of a stream could otherwise keep its review from being answered,
