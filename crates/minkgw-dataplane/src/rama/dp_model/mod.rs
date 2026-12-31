@@ -60,6 +60,14 @@ pub(super) enum Mutation {
     SetOriginAfterAuth,
     /// Give the backend the host that the route rewrites to as the client's.
     ForwardRewrittenHost,
+    /// Leave what the client sent under a name that an authorization server
+    /// overwrites with an empty value, as up to `0.9.0`.
+    KeepEmptyOverwrite,
+    /// Tell the authorization servers and the backend the path as the client
+    /// spelled it, and match routes with that, as up to `0.9.0`.
+    RoutePathAsSpelled,
+    /// Give only the backend the path as the client spelled it.
+    ForwardPathAsSpelled,
     /// Go on with a request whose client has left during listener auth.
     OutliveListenerAuth,
     /// The same during route auth.

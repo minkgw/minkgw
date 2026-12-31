@@ -10,13 +10,19 @@
 //! without reaching the authorization server, the mirror or a backend.
 //! Where the authorization servers set a header, the backend gets it as they
 //! set it, although each client sends one of that name and lists it in
-//! `Connection`; without an authorization server, the backend gets none.
+//! `Connection`; without an authorization server, the backend gets none. If they
+//! overwrite it with an empty value, the backend gets none either, unless no
+//! authorization server is asked. Then it gets what the client sent.
 //! Where clients claim another origin, each backend and authorization server is
 //! told that one if the claim arrives. Otherwise it is told HTTPS if the request
 //! arrived over TLS, and the client's own host, whatever the route rewrites it to.
 //! However a client spells the host, its request is accounted for alike, and one
 //! with several `Host` fields or an invalid one gets 400 and reaches nobody. No request uses the
 //! open route for a wildcard of the host that a config may have beside it.
+//! Where the route is for `/admin`, next to an open one for `/`, a request for any
+//! spelling of `/admin` is accounted for alike. The authorization servers and the
+//! backend are told the same path. A path that names `/admin` only to a backend
+//! that decodes slashes gets 400 after the filter of the listener.
 //! Where clients ask for an upgrade, a backend is offered only the protocols that
 //! do not carry HTTP. If it accepts one, the client gets a tunnel to it, and the
 //! `101` has the headers that the route and the authorization servers set, like
@@ -134,6 +140,26 @@ impl Auth {
     }
 }
 
+/// What the authorization servers do with the header `x-auth-user` of the
+/// requests they allow. Each client sends one of its choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum User {
+    /// Set it. The client also names the header in `Connection`.
+    Set,
+    /// Overwrite it with an empty value.
+    Clear,
+}
+
+/// A path as a client writes it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Spelling {
+    pub(super) sent: &'static str,
+    /// What the authorization servers and the backend are told.
+    pub(super) told: &'static str,
+    /// Whether it is clear which route the request belongs to.
+    pub(super) clear: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Requests {
     pub(super) name: &'static str,
@@ -151,9 +177,7 @@ pub(super) struct Requests {
     pub(super) failures: u8,
     pub(super) cancellations: u8,
     pub(super) max_states: usize,
-    /// The authorization servers set `x-auth-user` on what they allow, and
-    /// each client sends that header itself and names it in `Connection`.
-    pub(super) names_user: bool,
+    pub(super) user: Option<User>,
     /// The `Host` fields of each request, in turn.
     pub(super) hosts: &'static [&'static [&'static str]],
     /// Every other request, from the first on, arrives over TLS. Each client
@@ -168,6 +192,10 @@ pub(super) struct Requests {
     /// of them that a backend may be offered. If there are any, the
     /// authorization servers add an `x-session` to the responses to what they allow.
     pub(super) offers: &'static [(&'static str, Option<&'static str>)],
+    /// The path of each request, in turn. If there are any, the route is for
+    /// `/admin`, and both configs have another one for `/`, without auth and
+    /// mirrors.
+    pub(super) paths: &'static [Spelling],
 }
 
 impl Requests {
@@ -187,6 +215,16 @@ impl Requests {
     /// What request `n` asks to upgrade to, and what of it a backend is offered.
     fn offer(&self, n: usize) -> Option<(&'static str, Option<&'static str>)> {
         (!self.offers.is_empty()).then(|| self.offers[n % self.offers.len()])
+    }
+
+    fn path(&self, n: usize) -> Option<Spelling> {
+        (!self.paths.is_empty()).then(|| self.paths[n % self.paths.len()])
+    }
+
+    /// How the event of request `n` names the path that a peer was told.
+    fn told_path(&self, n: usize) -> String {
+        self.path(n)
+            .map_or_else(String::new, |path| told_path(path.told))
     }
 
     /// Whether a backend can accept an upgrade of request `n`.
@@ -242,6 +280,12 @@ impl Requests {
             Some(_) => origin(&self.told(n).map(joined_by_commas)),
             None => String::new(),
         }
+    }
+
+    /// The event of the authorization server of `kind` that gets a check of
+    /// request `n`.
+    fn checked(&self, n: usize, kind: Kind) -> String {
+        checked(n, kind.auth(), &self.checked_origin(n), &self.told_path(n))
     }
 
     fn endpoints(&self, kind: Kind) -> [[u8; 4]; 2] {
@@ -304,7 +348,7 @@ impl Requests {
             listener_port: PORT.into(),
             listener_hostname: listener_hostname.into(),
             paths: vec![PathRule {
-                path: "/".into(),
+                path: if self.paths.is_empty() { "/" } else { "/admin" }.into(),
                 match_type: "Prefix".into(),
             }],
             service_namespace: NAMESPACE.into(),
@@ -328,17 +372,30 @@ impl Requests {
             }),
             ..Default::default()
         };
-        let open = self.open_wildcard.then(|| RouteConfig {
-            host: WILDCARD.into(),
+        let open = RouteConfig {
             request_headers: marked("open"),
             response_headers: marked("open"),
             mirror_backends: Vec::new(),
             external_auth_filters: Vec::new(),
             ..route.clone()
+        };
+        let for_wildcard = self.open_wildcard.then(|| RouteConfig {
+            host: WILDCARD.into(),
+            ..open.clone()
+        });
+        let for_all_paths = (!self.paths.is_empty()).then(|| RouteConfig {
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: "Prefix".into(),
+            }],
+            ..open.clone()
         });
         CompiledConfig {
             listeners,
-            routes: std::iter::once(route).chain(open).collect(),
+            routes: std::iter::once(route)
+                .chain(for_wildcard)
+                .chain(for_all_paths)
+                .collect(),
             backends: vec![
                 group(WEB, PORT, &self.endpoints(kind)),
                 group("mirror", PORT, &[kind.mirror()]),
@@ -475,16 +532,18 @@ impl Account {
         *turn += 1;
         let phase = Phase::Sent { endpoint, retried };
         *self.in_flight(n) = Some(InFlight { phase, ..request });
-        let auth = world.auth(request.kind);
-        // What the client sent under that name never arrives.
-        let user = match world.names_user && (auth.listener || auth.route) {
-            true => users(&["checked"]),
-            false => users(&[]),
+        let asked = world.auth(request.kind).filters() > 0;
+        let user = match world.user {
+            // What the client sent under that name never arrives.
+            Some(User::Set) if asked => users(&["checked"]),
+            Some(User::Clear) if !asked => users(&["client"]),
+            _ => users(&[]),
         };
         let name = request.kind.name();
         let (origin, offered) = (world.origin(n), world.offered(n));
+        let path = world.told_path(n);
         format!(
-            "r{n} sent to {} by {name}{user}{origin}{offered}",
+            "r{n} sent to {} by {name}{user}{origin}{offered}{path}",
             ip(endpoint)
         )
     }
@@ -521,7 +580,7 @@ impl Account {
                 self.requests.push(Some(InFlight { kind, pool, phase }));
                 let n = self.requests.len() - 1;
                 if world.auth(kind).listener {
-                    return vec![checked(n, kind.auth(), &world.checked_origin(n))];
+                    return vec![world.checked(n, kind)];
                 }
                 (n, step)
             }
@@ -540,10 +599,18 @@ impl Account {
         let session = world.session(request.kind, auth.filters());
         match answered {
             RequestStep::Arrive | RequestStep::Allow(_) => {
+                if world.path(n).is_some_and(|path| !path.clear) {
+                    *self.in_flight(n) = None;
+                    let session = world.session(request.kind, usize::from(auth.listener));
+                    return vec![
+                        format!("r{n} got 400{session}"),
+                        format!("r{n} is complete"),
+                    ];
+                }
                 if request.phase == Phase::ListenerAuth && world.auth(request.kind).route {
                     let phase = Phase::RouteAuth;
                     *self.in_flight(n) = Some(InFlight { phase, ..request });
-                    return vec![checked(n, request.kind.auth(), &world.checked_origin(n))];
+                    return vec![world.checked(n, request.kind)];
                 }
                 let mirrored = format!("mirrored to {}", ip(request.kind.mirror()));
                 vec![mirrored, self.send(world, n, request, false)]
@@ -643,7 +710,7 @@ impl Drop for Unfinished {
 }
 
 /// An authorization server that answers when the script says so, and sets
-/// `x-auth-user` on what it allows if the world's `names_user`, and adds an
+/// `x-auth-user` on what it allows as the world's `user` has it, and adds an
 /// `x-session` to the response if the world has `offers`. It reports a check that the dataplane
 /// gives up.
 fn auth_server(
@@ -651,7 +718,11 @@ fn auth_server(
     answers: Waiting<oneshot::Sender<bool>>,
     world: &Requests,
 ) -> AuthHandler {
-    let (sets_user, claims_origin) = (world.names_user, world.claims_origin.is_some());
+    let user = world.user.map(|user| match user {
+        User::Set => "checked",
+        User::Clear => "",
+    });
+    let (claims_origin, has_paths) = (world.claims_origin.is_some(), !world.paths.is_empty());
     let sets_session = !world.offers.is_empty();
     Arc::new(move |check: tonic::Request<CheckRequest>| {
         let answers = Arc::clone(&answers);
@@ -664,11 +735,15 @@ fn auth_server(
                 true => origin(&told),
                 false => String::new(),
             };
-            record(checked(request, kind.auth(), &origin));
+            let path = match has_paths {
+                true => told_path(&http.path),
+                false => String::new(),
+            };
+            record(checked(request, kind.auth(), &origin, &path));
             let (answer, answered) = oneshot::channel();
             put(&answers, request, answer);
             let pending = Unfinished::new(format!("r{request} left {}", ip(kind.auth())));
-            let user = sets_user.then(|| envoy_hv(USER, "checked", Some(false)));
+            let user = user.map(|user| envoy_hv(USER, user, Some(false)));
             let session = sets_session.then(|| envoy_hv(SESSION, kind.name(), Some(true)));
             let answer = match answered.await {
                 Ok(true) => ok_response(OkHttpResponse {
@@ -739,9 +814,14 @@ fn origin<T: fmt::Debug>(values: &[Vec<T>; 2]) -> String {
     format!(" from {schemes:?} {hosts:?}")
 }
 
+/// How the event of a request names the path that a peer was told.
+fn told_path(path: &str) -> String {
+    format!(" for {path}")
+}
+
 /// The event of an authorization server that gets a check.
-fn checked(n: usize, server: [u8; 4], origin: &str) -> String {
-    format!("r{n} checked by {}{origin}", ip(server))
+fn checked(n: usize, server: [u8; 4], origin: &str, path: &str) -> String {
+    format!("r{n} checked by {}{origin}{path}", ip(server))
 }
 
 /// One connection of a backend. It reports each request and the end, and sends
@@ -750,8 +830,7 @@ async fn backend(
     mut io: DuplexStream,
     address: [u8; 4],
     exchanges: Waiting<Answers>,
-    claims_origin: bool,
-    upgrades: bool,
+    world: Requests,
 ) {
     let (answers, mut script) = mpsc::unbounded_channel();
     let mut raw = Vec::new();
@@ -770,16 +849,20 @@ async fn backend(
                 let user = users(&fields(&head, USER));
                 let config = field(CONFIG);
                 let told = ORIGIN.map(|name| fields(&head, name));
-                let origin = match claims_origin {
-                    true => origin(&told),
-                    false => String::new(),
+                let origin = match world.claims_origin {
+                    Some(_) => origin(&told),
+                    None => String::new(),
                 };
-                let offered = match upgrades {
-                    true => offered(&UPGRADE.map(|name| fields(&head, name))),
-                    false => String::new(),
+                let offered = match world.offers {
+                    [] => String::new(),
+                    _ => offered(&UPGRADE.map(|name| fields(&head, name))),
+                };
+                let path = match world.paths {
+                    [] => String::new(),
+                    _ => told_path(head.split(' ').nth(1).expect("a request line")),
                 };
                 record(format!(
-                    "r{request} sent to {} by {config}{user}{origin}{offered}",
+                    "r{request} sent to {} by {config}{user}{origin}{offered}{path}",
                     ip(address)
                 ));
                 put(&exchanges, request, answers.clone());
@@ -809,18 +892,21 @@ impl Choices for Script {
 
 /// Send request `n` and read the response. Aborting it is what the server does
 /// with a request whose client has left. It has a `Host` field for each of
-/// the world's `hosts`. With `names_user` the client claims to be a user of its
-/// choice, and lists that header in `Connection`. With `claims_origin` it claims
-/// another scheme and host. With `offers` it asks for an upgrade, and reads from
-/// the tunnel if it gets a `101`.
+/// the world's `hosts`. With a `user` the client claims to be a user of its
+/// choice. With `claims_origin` it claims another scheme and host. With `offers`
+/// it asks for an upgrade, and reads from the tunnel if it gets a `101`.
 async fn client(proxy: Arc<ProxyService>, n: usize, world: Requests) {
     let pending = Unfinished::new(format!("r{n} stopped"));
-    let mut request = Request::builder().uri("/").header(REQUEST, n);
+    let path = world.path(n).map_or("/", |path| path.sent);
+    let mut request = Request::builder().uri(path).header(REQUEST, n);
     for host in world.hosts(n) {
         request = request.header("host", *host);
     }
-    if world.names_user {
-        request = request.header("connection", USER).header(USER, "client");
+    if let Some(user) = world.user {
+        request = request.header(USER, "client");
+        if user == User::Set {
+            request = request.header("connection", USER);
+        }
     }
     if world.claims_origin.is_some() {
         for (name, value) in ORIGIN.into_iter().zip(claims(n)) {
@@ -952,13 +1038,7 @@ impl RequestHarness {
                 for _ in 0..world.requests {
                     let (near, far) = tokio::io::duplex(1 << 12);
                     let exchanges = Arc::clone(&exchanges);
-                    tokio::spawn(backend(
-                        far,
-                        address,
-                        exchanges,
-                        world.claims_origin.is_some(),
-                        !world.offers.is_empty(),
-                    ));
+                    tokio::spawn(backend(far, address, exchanges, world.clone()));
                     client
                         .add_idle(SocketAddr::from((address, PORT)), near)
                         .await;
@@ -1089,7 +1169,7 @@ impl World for Requests {
 
     fn bounds(&self) -> String {
         format!(
-            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?} hosts={:?} offers={:?}",
+            "requests={} publications={} failures={} cancellations={} same_endpoints={} claimed={:?} hosts={:?} offers={:?} user={:?} paths={:?}",
             self.requests,
             self.publications,
             self.failures,
@@ -1097,7 +1177,9 @@ impl World for Requests {
             self.same_endpoints,
             self.claimed,
             self.hosts,
-            self.offers
+            self.offers,
+            self.user,
+            Vec::from_iter(self.paths.iter().map(|path| path.sent))
         )
     }
 

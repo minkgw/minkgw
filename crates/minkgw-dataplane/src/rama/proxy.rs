@@ -568,6 +568,14 @@ impl ProxyService {
                     request_mutations,
                     response_headers_to_add,
                 } => {
+                    #[cfg(all(test, not(coverage)))]
+                    let request_mutations = {
+                        let mut mutations = request_mutations;
+                        if Mutation::KeepEmptyOverwrite.is_active() {
+                            mutations.headers.retain(|op| op.value.is_some());
+                        }
+                        mutations
+                    };
                     request_mutations.apply(&mut HeadersMut(req.headers_mut()));
                     auth_response_headers.extend(response_headers_to_add);
                 }
@@ -672,6 +680,13 @@ impl ProxyService {
             let path = forwarded_path(&sent);
             (path != sent).then(|| path.into_owned())
         });
+        #[cfg(all(test, not(coverage)))]
+        let spelled = req
+            .uri()
+            .path()
+            .map(|sent| sent.as_encoded_str().into_owned());
+        #[cfg(all(test, not(coverage)))]
+        let forwarded = forwarded.filter(|_| !Mutation::RoutePathAsSpelled.is_active());
         if let Some(path) = forwarded {
             req.uri_mut().set_path(PathRef::from_raw_str(&path));
         }
@@ -932,6 +947,10 @@ impl ProxyService {
                 );
             }
             Plan::Forward(plan) => {
+                #[cfg(all(test, not(coverage)))]
+                if let Some(path) = spelled.filter(|_| Mutation::ForwardPathAsSpelled.is_active()) {
+                    req.uri_mut().set_path(PathRef::from_raw_str(&path));
+                }
                 let logged = access_log_enabled().then(|| (ctx.method.clone(), path_owned.clone()));
                 (plan, logged)
             }

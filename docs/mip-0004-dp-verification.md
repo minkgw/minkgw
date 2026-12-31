@@ -391,6 +391,15 @@ Require a sampled mirror to carry the same body bytes as the primary. Before Pha
 
 Use a healthy mirror and 100% sampling. Send a five-byte POST, then repeat with a chunked body. Test immediate selection and selection after route auth. At both peers, parse the wire framing and compare the complete decoded payload with the fixture. Check the length when present, the terminating chunk for chunked encoding and any promised trailers. Fail on a missing request or premature EOF even when dispatch was recorded. Keep the denied case at zero sends.
 
+#### Empty values and spellings of a path
+
+Two bugs of 0.9.0 let a client past what its route asks for, and the [request model](../crates/minkgw-dataplane/src/rama/dp_model/scenarios.rs) now has a scenario and deliberate faults for each.
+
+- **An authorization server overwrites a header with an empty value.** The backend must get none of what the client sent under that name, on the first attempt and on a retry. Without an authorization server it gets the client's value.
+- **A client spells `/admin` in another way,** such as `/public/../admin`, `//admin` or `/%61dmin/%2e/x`. The route for `/admin` and its authorization servers get the request, never the open route for `/`. The authorization servers and the backend are told the same path. `/public%2F..%2Fadmin` leads to one route or the other, depending on who reads it, and gets 400.
+
+The faults are an adapter that skips the empty value, one that uses the path as it was sent, and one that shows only the backend that path. How the core matches a doubled or an encoded slash has no deliberate fault, because the test hooks of the core are not in the build that the adapter links. The scenarios do check the result.
+
 ### 4.4 One clock for deadlines
 
 Use Tokio's monotonic clock for decisions driven by Tokio timers. Preserve existing `std::time::Instant` arguments by reading `tokio::time::Instant::now().into_std()` at the decision sites. Keep the existing `from_std` conversions at `timeout_at`. This needs no clock trait on the hot path.

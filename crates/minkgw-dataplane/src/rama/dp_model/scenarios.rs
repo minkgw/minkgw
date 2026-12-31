@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use minkgw_model_check::search::{Exploration, assert_equal_futures};
 
 use super::Mutation;
-use super::requests::{Auth, HOST, RequestStep, Requests};
+use super::requests::{Auth, HOST, RequestStep, Requests, Spelling, User};
 use super::run::{assert_holds, explored, violation};
 
 const LISTENER: Auth = Auth {
@@ -39,11 +39,12 @@ fn moved() -> Requests {
         failures: 1,
         cancellations: 1,
         max_states: 5_000,
-        names_user: false,
+        user: None,
         hosts: &[&[HOST]],
         claims_origin: None,
         open_wildcard: false,
         offers: &[],
+        paths: &[],
     }
 }
 
@@ -75,7 +76,59 @@ fn named_user() -> Requests {
     Requests {
         name: "a client that names the authorization server's header",
         auth: [BOTH, NONE],
-        names_user: true,
+        user: Some(User::Set),
+        ..moved()
+    }
+}
+
+/// Each client claims to be a user of its choice, and what authorization server
+/// is asked overwrites that with an empty value: this one is no user. A asks at
+/// its listener and its route, B nowhere.
+fn cleared_user() -> Requests {
+    Requests {
+        name: "an authorization server that clears a header",
+        user: Some(User::Clear),
+        ..named_user()
+    }
+}
+
+/// Paths that name `/admin` to every reader.
+const DOT_AND_DOUBLE_SLASH: &[Spelling] = &[
+    Spelling {
+        sent: "/public/../admin",
+        told: "/admin",
+        clear: true,
+    },
+    // A doubled slash can matter to a backend, so it is passed on.
+    Spelling {
+        sent: "//admin",
+        told: "//admin",
+        clear: true,
+    },
+];
+/// The second path names `/admin` to a backend that decodes slashes, and a path
+/// of the open route to others.
+const ENCODED: &[Spelling] = &[
+    Spelling {
+        sent: "/%61dmin/%2e/x",
+        told: "/admin/x",
+        clear: true,
+    },
+    Spelling {
+        sent: "/public%2F..%2Fadmin",
+        told: "/public%2F..%2Fadmin",
+        clear: false,
+    },
+];
+
+/// The route is for `/admin`, and each client spells that in its own way. A route
+/// for `/`, without auth, has what the other route does not get. A asks at its
+/// route, B at its listener.
+fn spelled_path(paths: &'static [Spelling]) -> Requests {
+    Requests {
+        name: "other spellings of the path",
+        auth: [ROUTE, LISTENER],
+        paths,
         ..moved()
     }
 }
@@ -196,6 +249,27 @@ fn a_client_cannot_name_away_what_an_authorization_server_set() {
     );
 }
 
+/// What the client sent under a name that an authorization server overwrites
+/// with an empty value reaches no backend, on the first attempt and on a retry.
+/// A config that asks no authorization server leaves the header alone.
+#[test]
+fn an_empty_value_of_an_authorization_server_replaces_the_clients() {
+    let found = assert_holds(&cleared_user());
+    let kinds = kinds(&found);
+    for kind in [
+        "sent to 10.0.0.1 by a",
+        "sent to 10.0.0.2 by a",
+        "sent to 10.0.0.3 by b as [\"client\"]",
+        "sent to 10.0.0.4 by b as [\"client\"]",
+        "got 200 by a",
+        "got 200 by b",
+    ] {
+        assert!(kinds.contains(kind), "{kind} is not in {kinds:?}");
+    }
+    let as_client = |kind: &&String| kind.contains(" by a as ");
+    assert_eq!(kinds.iter().filter(as_client).count(), 0, "{kinds:?}");
+}
+
 /// The backend is told HTTPS if the request arrived over TLS, and the host that
 /// the client asked for (Portus#7), unless the request names them itself: on the
 /// first attempt and on a retry, under both configs. The authorization servers
@@ -286,6 +360,43 @@ fn a_host_is_the_same_however_it_is_spelled() {
     }
     let of_b = |kind: &&String| kind.ends_with("by b") || kind.ends_with(".2");
     assert_eq!(kinds.iter().filter(of_b).count(), 0, "{kinds:?}");
+}
+
+/// No spelling of the path gets a request past its route, and the auth of that
+/// route, to the open route for all paths. The authorization servers and the
+/// backend are told one path, on the first attempt and on a retry, under both
+/// configs. A path that leads to either route, depending on the reader, gets 400
+/// and reaches no backend.
+#[test]
+fn a_path_is_the_same_however_it_is_spelled() {
+    let slashes: &[&str] = &[
+        "checked by 10.0.1.1 for /admin",
+        "checked by 10.0.1.1 for //admin",
+        "checked by 10.0.1.2 for //admin",
+        "sent to 10.0.0.1 by a for /admin",
+        "sent to 10.0.0.2 by a for /admin",
+        "sent to 10.0.0.2 by a for //admin",
+        "sent to 10.0.0.3 by b for /admin",
+        "got 200 by b",
+    ];
+    let encoded: &[&str] = &[
+        "checked by 10.0.1.1 for /admin/x",
+        "checked by 10.0.1.2 for /public%2F..%2Fadmin",
+        "sent to 10.0.0.1 by a for /admin/x",
+        "sent to 10.0.0.3 by b for /admin/x",
+        "got 400",
+    ];
+    for (paths, expected) in [(DOT_AND_DOUBLE_SLASH, slashes), (ENCODED, encoded)] {
+        let found = assert_holds(&spelled_path(paths));
+        let kinds = kinds(&found);
+        for kind in expected {
+            assert!(kinds.contains(*kind), "{kind} is not in {kinds:?}");
+        }
+        let past_the_route = |kind: &&String| {
+            kind.contains("open") || (kind.contains("sent to") && kind.contains("/public"))
+        };
+        assert_eq!(kinds.iter().filter(past_the_route).count(), 0, "{kinds:?}");
+    }
 }
 
 /// The backend could read another host from several fields, or from one that is
@@ -392,6 +503,24 @@ fn faulty_handlers_are_found_with_their_trace() {
             named_user(),
             vec![Arrive, Allow(0), Allow(0)],
             "r0 sent to 10.0.0.1 by a\"",
+        ),
+        (
+            Mutation::KeepEmptyOverwrite,
+            cleared_user(),
+            vec![Arrive, Allow(0), Allow(0)],
+            r#"r0 sent to 10.0.0.1 by a as [\"client\"]"#,
+        ),
+        (
+            Mutation::RoutePathAsSpelled,
+            spelled_path(DOT_AND_DOUBLE_SLASH),
+            vec![Arrive],
+            "r0 sent to 10.0.0.1 by open for /public/../admin",
+        ),
+        (
+            Mutation::ForwardPathAsSpelled,
+            spelled_path(DOT_AND_DOUBLE_SLASH),
+            vec![Arrive, Allow(0)],
+            "r0 sent to 10.0.0.1 by a for /public/../admin",
         ),
         (
             Mutation::OfferHttpUpgrades,
@@ -575,16 +704,38 @@ fn deep_a_host_is_the_same_however_it_is_spelled() {
 #[test]
 #[ignore = "deep tier: run with cargo test --release -- --ignored"]
 fn deep_a_client_cannot_name_away_what_an_authorization_server_set() {
-    for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
-        assert_holds(&Requests {
-            name: "named header, rollback",
-            auth,
-            publications: 2,
-            failures: 2,
-            cancellations: 2,
-            max_states: 100_000,
-            ..named_user()
-        });
+    for world in [named_user(), cleared_user()] {
+        for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+            assert_holds(&Requests {
+                name: "named or cleared header, rollback",
+                auth,
+                publications: 2,
+                failures: 2,
+                cancellations: 2,
+                max_states: 100_000,
+                ..world.clone()
+            });
+        }
+    }
+}
+
+/// Every order of auth on both sides, with a rollback, failures and
+/// cancellations.
+#[test]
+#[ignore = "deep tier: run with cargo test --release -- --ignored"]
+fn deep_a_path_is_the_same_however_it_is_spelled() {
+    for paths in [DOT_AND_DOUBLE_SLASH, ENCODED] {
+        for auth in [[BOTH, BOTH], [LISTENER, ROUTE], [ROUTE, NONE], [NONE, BOTH]] {
+            assert_holds(&Requests {
+                name: "paths, rollback",
+                auth,
+                publications: 2,
+                failures: 2,
+                cancellations: 2,
+                max_states: 100_000,
+                ..spelled_path(paths)
+            });
+        }
     }
 }
 
