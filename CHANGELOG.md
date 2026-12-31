@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The controller kept every Secret and ConfigMap of the cluster in its memory:** 50 Helm releases of 1 MB took 50 MB twice, and the limit in the chart is 512Mi. It also held credentials that it has no use for. It now keeps `tls.crt` and `tls.key` of a Secret, and `ca.crt` and `tlsPolicy.yaml` of a ConfigMap, and lists them in small pages.
 - **One namespace could keep the Gateways of others from becoming `Programmed`:** the controller tracks at most 1,000 dataplane pods, and one namespace could take all places. The limit now applies to each namespace.
 - **The controller had permissions that it does not use:** `update` for the objects that it makes and for each status, `delete` for Deployments, and `list` and `watch` for PodDisruptionBudgets and HorizontalPodAutoscalers. The chart no longer grants them.
+- **A less specific listener could take the hostname of a rejected `HTTPS` or `TLS` listener:** if a listener for `shop.example.com` was rejected, for example because its CA for client certificates was deleted or a `ReferenceGrant` was revoked, a listener of the port for `*.example.com` got its connections. A tenant that may attach routes there could take them over. The rejected listener now keeps its hostname, and its connections are refused or its requests get a `404`.
 
 ### Fixed
 

@@ -1,3 +1,4 @@
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -733,6 +734,22 @@ fn compile_parents(
                 .into_iter()
                 .map(move |l| (gw_owner.clone(), listener_owner.clone(), l))
         });
+    // Only a rejected listener asks what the accepted ones of its port are.
+    let served: LazyCell<HashSet<(&NamespacedName, u16, &str)>, _> = LazyCell::new(|| {
+        let of_gateways = gateways
+            .iter()
+            .map(|(gateway, gw)| (gateway, &gw.listeners));
+        let of_sets = listener_sets
+            .iter()
+            .filter(|(_, ls)| ls.is_attached())
+            .map(|(_, ls)| (&ls.parent_gateway, &ls.listeners));
+        of_gateways
+            .chain(of_sets)
+            .flat_map(|(gateway, listeners)| listeners.iter().map(move |l| (gateway, l)))
+            .filter(|(_, l)| l.accepted)
+            .map(|(gateway, l)| (gateway, l.port, l.protocol.as_str()))
+            .collect()
+    });
     let mut listener_certs = ListenerCerts::new(store);
     // By Gateway and port, each resolved once so that the listeners on a port
     // agree even if a CA changes during the compilation.
@@ -743,12 +760,27 @@ fn compile_parents(
     {
         {
             let listener = &listener;
-            // A rejected listener with auth filters is sent too. It gets no
-            // routes, but keeps its hostname from a less specific listener of
-            // the port, which would serve it without those filters.
-            let denies_its_hostname = !listener.conflicted
-                && matches!(listener.protocol.as_str(), "HTTP" | "HTTPS")
-                && !listener.external_auth_filters.is_empty();
+            // Some rejected listeners are sent too. They get no routes, but keep
+            // their hostname from a less specific listener of the port. That one
+            // would serve it without their auth filters, or to whoever can attach
+            // a route there. If none of the port is accepted, the port stays closed.
+            // One for TLS does not count on a port that serves only plain HTTP: it
+            // would turn that into a port for TLS.
+            let has_filters = !listener.external_auth_filters.is_empty();
+            let gateway = NamespacedName {
+                namespace: gw_ns.clone(),
+                name: gw_name.clone(),
+            };
+            let serves = |protocol| served.contains(&(&gateway, listener.port, protocol));
+            let serves_tls = || serves("HTTPS") || serves("TLS");
+            let denies_its_hostname = !listener.accepted
+                && !listener.conflicted
+                && match listener.protocol.as_str() {
+                    "HTTP" => has_filters,
+                    "HTTPS" => serves_tls() || has_filters && !serves("HTTP"),
+                    "TLS" => serves_tls(),
+                    _ => false,
+                };
             #[cfg(all(test, not(coverage)))]
             let denies_its_hostname = denies_its_hostname
                 && !crate::esr_model::mutations::rejected_listeners_are_left_out();
@@ -771,10 +803,6 @@ fn compile_parents(
                 // Frontend client certificate validation (Gateway spec.tls.frontend)
                 // for HTTPS listeners.
                 let client_validation = if listener.protocol == "HTTPS" {
-                    let gateway = NamespacedName {
-                        namespace: gw_ns.clone(),
-                        name: gw_name.clone(),
-                    };
                     client_validations
                         .entry((gateway, listener.port))
                         .or_insert_with_key(|(gw, port)| {
@@ -9360,18 +9388,21 @@ mod tests {
             );
         assert_eq!(listeners_on_443(&store), both_on_443(false, Some(0)));
 
-        // The Gateway rejected its listener, the ListenerSet has not yet.
+        // The Gateway rejected its listener, the ListenerSet has not yet. The
+        // rejected one keeps its hostname, but not without its policy.
         let gw = key("default", "mtls-gw");
         store.gateways.get_mut(&gw).unwrap().listeners[0].accepted = false;
-        assert_eq!(
-            listeners_on_443(&store),
-            [("ls-https".to_string(), false, Some(0))]
-        );
+        assert_eq!(listeners_on_443(&store), both_on_443(false, Some(0)));
 
-        // A fail-closed ExternalAuth filter keeps it, but not without its policy.
+        // Both are rejected, so the port closes, unless one has a fail-closed
+        // ExternalAuth filter.
+        let set = key("default", "extra");
+        store.listener_sets.get_mut(&set).unwrap().listeners[0].accepted = false;
+        assert_eq!(listeners_on_443(&store), []);
         store.gateways.get_mut(&gw).unwrap().listeners[0].external_auth_filters =
             vec![crate::store::ExternalAuthFilterState::fail_closed_sentinel()];
-        assert_eq!(listeners_on_443(&store), both_on_443(false, Some(0)));
+        let kept = ("https".to_string(), false, Some(0));
+        assert_eq!(listeners_on_443(&store), [kept]);
     }
 
     /// The compiler does not rely on the reconcilers' verdict: listeners stored
@@ -10112,6 +10143,185 @@ mod tests {
             assert_ne!(before.0[0], attached[0], "{case}");
             assert_eq!(before.0[1], attached[1], "{case}: no conflict");
         }
+    }
+
+    /// A listener that is rejected for its certificates keeps its hostname from
+    /// the less specific listener of the port. Whoever can attach a route to that
+    /// one would get the connections otherwise.
+    #[tokio::test]
+    async fn a_rejected_listener_leaves_its_hostname_to_no_other() {
+        use crate::gateway_types::{Gateway, ListenerSet};
+        use crate::reconcilers::{gateway, http_route, listener_set, tls_route};
+        use minkgw_dataplane_core::config_receiver::{
+            build_l4_config_from_proto, build_listener_buckets_from_proto_with_listeners,
+        };
+        use minkgw_dataplane_core::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+        use minkgw_dataplane_core::router::select_listener_bucket;
+        use serde_json::json;
+
+        let listener = |name: &str, port: u16, protocol: &str, hostname: &str, tls| {
+            json!({
+                "name": name, "port": port, "protocol": protocol, "hostname": hostname,
+                "tls": tls, "allowedRoutes": {"namespaces": {"from": "All"}}
+            })
+        };
+        let own_cert = json!({"certificateRefs": [{"name": "cert"}]});
+        let foreign_cert = json!({"certificateRefs": [{"name": "cert", "namespace": "certs"}]});
+        let passthrough = json!({"mode": "Passthrough"});
+        let missing_ca = json!({"frontend": {"default": {"validation": {
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "missing"}]
+        }}}});
+        let shop = |protocol, tls| listener("shop", 443, protocol, "shop.example.com", tls);
+        let shared = |protocol, tls| listener("shared", 443, protocol, "*.example.com", tls);
+        // The listeners of the Gateway and its TLS settings, and that of its
+        // ListenerSet. The one for the shop is rejected.
+        let cases = [
+            (
+                "the CA for clients is missing",
+                vec![shop("HTTPS", &own_cert), shared("TLS", &passthrough)],
+                missing_ca,
+                None,
+            ),
+            (
+                "HTTPS, no permission for the certificate",
+                vec![shared("HTTPS", &own_cert)],
+                json!(null),
+                Some(shop("HTTPS", &foreign_cert)),
+            ),
+            (
+                "TLS, no permission for the certificate",
+                vec![shared("TLS", &passthrough)],
+                json!(null),
+                Some(shop("TLS", &foreign_cert)),
+            ),
+        ];
+        for (case, listeners, tls, in_set) in cases {
+            let store = std::sync::Arc::new(empty_store());
+            store.gateway_classes.insert(
+                "minkgw".into(),
+                crate::store::GatewayClassState {
+                    accepted: true,
+                    ..Default::default()
+                },
+            );
+            for namespace in ["infra", "certs"] {
+                let pair = crate::test_support::server_pair_secret();
+                store.secrets.insert(tls_key(namespace, "cert"), pair);
+            }
+            // A port of its own, where nobody could take the hostname.
+            let alone = listener("alone", 8443, "HTTPS", "shop.example.com", &foreign_cert);
+            let set_listeners: Vec<_> = in_set.into_iter().chain([alone]).collect();
+            let gw: Gateway = serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway",
+                "metadata": {"name": "gw", "namespace": "infra"},
+                "spec": {
+                    "gatewayClassName": "minkgw", "listeners": listeners, "tls": tls,
+                    "allowedListeners": {"namespaces": {"from": "All"}}
+                }
+            }))
+            .unwrap();
+            let (state, _, _) = gateway::evaluate_gateway(
+                "gw",
+                "infra",
+                1,
+                "minkgw",
+                &gw.spec.listeners,
+                &gateway::resolve_gateway_tls(gw.spec.tls.as_ref(), "infra", &store).0,
+                Some("All".into()),
+                None,
+                &store,
+            );
+            store.gateways.insert(tls_key("infra", "gw"), state);
+            let set: ListenerSet = serde_json::from_value(json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "ListenerSet",
+                "metadata": {
+                    "name": "set", "namespace": "infra", "generation": 1,
+                    "creationTimestamp": "2026-01-01T00:00:00Z"
+                },
+                "spec": {"parentRef": {"name": "gw"}, "listeners": set_listeners}
+            }))
+            .unwrap();
+            let (state, _, _) = listener_set::evaluate_listener_set(&set, &store, None);
+            store.listener_sets.insert(tls_key("infra", "set"), state);
+            let route = |kind: &str| {
+                json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1", "kind": kind,
+                    "metadata": {"name": "route", "namespace": "tenant", "generation": 1},
+                    "spec": {
+                        "parentRefs": [
+                            {"name": "gw", "namespace": "infra", "sectionName": "shared"}
+                        ],
+                        "hostnames": ["shop.example.com", "tenant.example.com"],
+                        "rules": [{"backendRefs": [{"name": "tenant", "port": 443}]}]
+                    }
+                })
+            };
+            let tls = serde_json::from_value(route("TLSRoute")).unwrap();
+            tls_route::reconcile_tls_route_inner(&tls, &store).unwrap();
+            let http = route("HTTPRoute");
+            let ctx = crate::reconcilers::ReconcileContext {
+                store: std::sync::Arc::clone(&store),
+                client: crate::test_support::recording_status_patch_client(
+                    std::sync::Arc::new(std::sync::Mutex::new(http.clone())),
+                    Default::default(),
+                ),
+            };
+            let http = std::sync::Arc::new(serde_json::from_value(http).unwrap());
+            http_route::reconcile_http_route(http, std::sync::Arc::new(ctx))
+                .await
+                .unwrap();
+
+            let slice = scope_config(&compile_config(&store), "infra", "gw");
+            let l4 = build_l4_config_from_proto(&slice).unwrap();
+            let (buckets, _) =
+                build_listener_buckets_from_proto_with_listeners(&slice.routes, &slice.listeners);
+            let backend = |host: &str| match sni_mux_decision_for_port(&l4, Some(host), 443) {
+                MuxDecision::Passthrough { service, .. } => Some(service),
+                MuxDecision::Terminate => {
+                    let bucket = select_listener_bucket(host, buckets.get(&443)?)?;
+                    let route =
+                        bucket.match_request(host, "/", "GET", &http::HeaderMap::new(), None)?;
+                    Some(route.service_name.to_string())
+                }
+                _ => None,
+            };
+            assert_eq!(
+                backend("tenant.example.com").as_deref(),
+                Some("tenant"),
+                "{case}"
+            );
+            assert_eq!(backend("shop.example.com"), None, "{case}");
+            assert!(slice.listeners.iter().all(|l| l.port == 443), "{case}");
+        }
+    }
+
+    /// The Gateway API does not allow HTTP and HTTPS on one port, but the
+    /// reconciler accepts both. A rejected HTTPS listener must not turn the port
+    /// into one for TLS only, with or without an auth filter.
+    #[test]
+    fn a_rejected_https_listener_leaves_plain_http_on_its_port() {
+        use minkgw_dataplane_core::config_receiver::build_l4_config_from_proto;
+        use minkgw_dataplane_core::l4_proxy::{PortRole, port_role};
+
+        let role = |secure_is_accepted: bool, filters: Vec<_>| {
+            let store = empty_store();
+            let plain = make_listener_on_port("plain", Some("shop.example.com"), 8080);
+            let secure = ListenerState {
+                protocol: "HTTPS".into(),
+                accepted: secure_is_accepted,
+                external_auth_filters: filters,
+                ..make_listener_on_port("secure", Some("shop.example.com"), 8080)
+            };
+            setup_gateway_with_listeners(&store, "infra", "gw", vec![plain, secure]);
+            port_role(
+                &build_l4_config_from_proto(&compile_config(&store)).unwrap(),
+                8080,
+            )
+        };
+        let filter = || vec![crate::store::ExternalAuthFilterState::fail_closed_sentinel()];
+        assert_eq!(role(false, vec![]), PortRole::Http);
+        assert_eq!(role(false, filter()), PortRole::Http);
+        assert_eq!(role(true, vec![]), PortRole::Tls);
     }
 
     /// A ListenerSet that its Gateway does not admit takes nothing from younger
