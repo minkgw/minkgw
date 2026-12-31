@@ -17,7 +17,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build -p minkgw-dataplane \
     && mkdir -p /out && cp /src/target/debug/minkgw-dataplane /out/minkgw-dataplane
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 COPY --from=builder /out/minkgw-dataplane /dataplane
 COPY --from=builder --chown=1000:1000 /tmp /tmp
