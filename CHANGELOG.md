@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.9.1] - 2026-12-31
 
-> **Security release:** upgrade every installation of `0.9.0` or earlier. Most urgent are Gateways that use `ExternalAuth`, whose routes keep clients away from some paths, or whose listeners other namespaces may attach routes to. See the Security section below.
+> **Security release:** upgrade every installation of `0.9.0` or earlier. Most urgent are Gateways that use `ExternalAuth`, whose routes keep clients away from some paths, or whose listeners other namespaces may attach routes to. [GHSA-mr76-q96g-8jjf](https://github.com/minkgw/minkgw/security/advisories/GHSA-mr76-q96g-8jjf) lists the affected versions and workarounds; the Security section below has all changes.
 
 > **Upgrade notes:** the config stream schema is still `5.0.0`. Fixes are in the controller, the dataplane and the chart: if your values pin `controller.image.tag` or `dataplane.image.tag`, including values carried over by `--reuse-values`, update or remove both. After the upgrade, check that the controller pods and every Gateway's dataplane pods run `0.9.1`:
 >
