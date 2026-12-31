@@ -16,6 +16,8 @@ mod drain_tests;
 mod ext_authz_tests;
 mod first_request;
 #[cfg(test)]
+mod forwarded_request_tests;
+#[cfg(test)]
 mod frontend_tls_tests;
 #[cfg(test)]
 mod grant_tests;

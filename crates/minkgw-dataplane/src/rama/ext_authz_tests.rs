@@ -1836,7 +1836,8 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
 /// without one), answers 200 with `connection: close`, then reads on until the
 /// proxy closes the connection, so bytes sent beyond the declared body are
 /// captured too. Each connection's bytes arrive on the returned channel.
-async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+pub(super) async fn spawn_raw_backend()
+-> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1889,7 +1890,7 @@ async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
 /// routing everything to `backend_addr` behind one gRPC ExternalAuth filter
 /// on `auth_addr`: a pre-routing (listener) filter when `pre_routing`, else a
 /// post-routing (route rule) filter.
-fn auth_route_snapshot(
+pub(super) fn auth_route_snapshot(
     listener_port: u16,
     pre_routing: bool,
     auth_addr: SocketAddr,

@@ -22,10 +22,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Another spelling of a path could avoid the `ExternalAuth` filter of its route:** with a filter on the route for `/admin` and none on the one for `/`, requests for `/%61dmin`, `/./admin`, `/public/../admin` and `//admin` got the route for `/`, and most backends take them for `/admin`. The same goes for routes that keep clients away from a path in another way. Filters of a listener were not affected. All spellings now get the same route, and the authorization server is asked about the path that the backend gets.
 - **One `HTTPRoute` or `GRPCRoute` could stop the controller, or all updates of a Gateway:** the controller copies the filters and backends of a rule for every match and hostname. One route with 16 hostnames, 64 matches and 64 KiB of header values took more than the 64 MiB that a dataplane accepts, so its Gateway got no more changes. A larger one could use up the memory of the controller. The copies of one route may now take 4 MiB. A larger route gets `Accepted=False` with the reason `UnsupportedValue`, and its requests get an error. All routes of a Gateway may take 40 MiB together. If they need more, the newest ones are answered with an error, and the controller logs it.
 - **An expired client certificate could still be used:** on a port with client certificate validation in the mode `AllowValidOnly`, a client could resume its TLS session after its certificate had expired. Such ports no longer let clients resume a session, so the certificate is checked for each new connection. Connections that are already open are not closed. Other ports resume sessions as before.
+- **Request smuggling through several `Content-Length` headers:** an HTTP/2 request with different `Content-Length` lines was accepted, and an HTTP/1 backend got all of them. A backend that does not reject such a request could take a part of the body for another request. Such a request, or one whose length is not a number, is now answered with `400`.
+- **A URL rewrite could be skipped:** if the rewritten URI was longer than 64 KiB, the backend got the path that the client had sent. Such a request is now answered with `414`.
+- **A client could hold a request before authorization without a time limit:** if an `ExternalAuth` filter forwards the body, the dataplane reads it first, and a listener filter has no timeout of a route. After 60 seconds the client now gets a `408`.
 
 ### Fixed
 
 - Listeners of a Gateway that share a port no longer report `Conflicted=True` if one has a more specific hostname than the other, such as `admin.example.com` next to `*.example.com` or next to no hostname. Only listeners with the same port, protocol and hostname conflict.
+- If a request has several `X-Forwarded-For` lines, the backend now gets the addresses of all of them. It got only those of the first line.
 
 ## [0.9.0] - 2026-12-30
 

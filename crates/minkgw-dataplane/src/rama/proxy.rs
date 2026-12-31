@@ -75,6 +75,10 @@ use super::tls::{backend_tls_key, client_identity_key};
 /// attempt.
 const RETRY_BUFFER_MAX: u64 = 64 * 1024;
 
+/// How long a client may take to send a body that an authorization server gets
+/// first. Routing has not happened yet, so no timeout of a route applies.
+const AUTH_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Read view of Rama's header map for the core.
 pub(super) struct Headers<'a>(pub(super) &'a HeaderMap);
 
@@ -420,7 +424,14 @@ async fn ensure_buffered_body(
                 }
             }
         }
-        None => collect.await,
+        None => match tokio::time::timeout(AUTH_BODY_TIMEOUT, collect).await {
+            Ok(res) => res,
+            Err(_) => {
+                let mut reply = Reply::empty(408);
+                reply.keepalive = false;
+                return Err(reply);
+            }
+        },
     };
 
     match collected {
@@ -688,18 +699,26 @@ impl ProxyService {
         } else {
             host
         };
-        let Some(host_owned) = host else {
-            let reply = Reply::empty(400);
-            self.record_direct_reply("bad_host", reply.status, start);
-            access_log(
-                peer_ip,
-                &method_owned,
-                &path_owned,
-                "bad_host",
-                reply.status,
-                start,
-            );
-            return reply_response(reply);
+        let refused = match host {
+            None => Err("bad_host"),
+            Some(_) if !has_one_content_length(req.headers_mut()) => Err("bad_content_length"),
+            Some(host) => Ok(host),
+        };
+        let host_owned = match refused {
+            Ok(host) => host,
+            Err(label) => {
+                let reply = Reply::empty(400);
+                self.record_direct_reply(label, reply.status, start);
+                access_log(
+                    peer_ip,
+                    &method_owned,
+                    &path_owned,
+                    label,
+                    reply.status,
+                    start,
+                );
+                return reply_response(reply);
+            }
         };
 
         // Before any filter runs, so that authorization servers, route matches,
@@ -1080,6 +1099,15 @@ impl ProxyService {
                 mirrors = &deferred_mirrors;
             }
         }
+        // With the path that the client sent, the backend could do something that
+        // the route does not allow. Mirrors get no copy of a request that fails.
+        let rewritten = match &plan.rewrite_path {
+            Some(path) => match rewritten_uri(path, req.uri()) {
+                Some(uri) => Some(uri),
+                None => return Ok(status_response(StatusCode::URI_TOO_LONG)),
+            },
+            None => None,
+        };
         // Mirrors whose body is at hand do not depend on the primary having an
         // endpoint. The others get theirs when it is buffered or streamed.
         let ready = match &buffered_body {
@@ -1142,7 +1170,7 @@ impl ProxyService {
         };
         let method = parts.method;
         let version = parts.version;
-        let uri = parts.uri;
+        let uri = rewritten.unwrap_or(parts.uri);
         let mut headers = parts.headers;
 
         let h2_upstream = matches!(plan.protocol, BackendProtocol::Grpc | BackendProtocol::H2c);
@@ -1153,14 +1181,17 @@ impl ProxyService {
         if let Some(ip) = peer_ip
             && let Ok(ip_value) = HeaderValue::from_str(&ip_text(ip))
         {
-            let xff = match headers.get(X_FORWARDED_FOR) {
-                Some(existing) => {
-                    let mut merged = existing.as_bytes().to_vec();
-                    merged.extend_from_slice(b", ");
-                    merged.extend_from_slice(ip_value.as_bytes());
-                    HeaderValue::from_bytes(&merged).unwrap_or_else(|_| ip_value.clone())
-                }
-                None => ip_value.clone(),
+            // Several lines are one list (RFC 9110 §5.3).
+            let mut merged = Vec::new();
+            for line in headers.get_all(X_FORWARDED_FOR) {
+                merged.extend_from_slice(line.as_bytes());
+                merged.extend_from_slice(b", ");
+            }
+            let xff = if merged.is_empty() {
+                ip_value.clone()
+            } else {
+                merged.extend_from_slice(ip_value.as_bytes());
+                HeaderValue::from_bytes(&merged).unwrap_or_else(|_| ip_value.clone())
             };
             headers.insert(X_FORWARDED_FOR, xff);
             headers.insert(X_REAL_IP, ip_value);
@@ -1516,26 +1547,15 @@ impl ProxyService {
     fn upstream_request(
         &self,
         incoming: &Incoming,
-        uri: Uri,
+        mut uri: Uri,
         mut headers: HeaderMap,
         plan: &Forward,
         backend: SocketAddr,
         body: Body,
     ) -> (Request, UpstreamTarget) {
         let use_tls = plan.backend_tls.is_some() || plan.upstream_tls;
-        // The downstream URI with the target authority: path and query
-        // pass through untouched, no string round-trip. A URL rewrite is the
-        // one case that re-parses.
-        let mut uri = match &plan.rewrite_path {
-            Some(path) => {
-                let rewritten = match uri.query() {
-                    Some(q) => format!("http://{backend}{path}?{q}"),
-                    None => format!("http://{backend}{path}"),
-                };
-                rewritten.parse().unwrap_or(uri)
-            }
-            None => uri,
-        };
+        // Only the authority changes here: path and query pass through
+        // untouched, no string round-trip.
         uri.set_scheme(if use_tls {
             Protocol::HTTPS
         } else {
@@ -1914,6 +1934,41 @@ fn drop_http_upgrades(headers: &mut HeaderMap) {
             headers.remove(UPGRADE);
         }
     }
+}
+
+/// Whether the request has at most one length for its body. The HTTP/2 server
+/// accepts several and reads the first; an HTTP/1 backend could read another one
+/// and take the rest for a second request (RFC 9110 §8.6). Lines that repeat the
+/// length become one.
+fn has_one_content_length(headers: &mut HeaderMap) -> bool {
+    let mut lines = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(first) = lines.next() else {
+        return true;
+    };
+    let digits = !first.is_empty() && first.as_bytes().iter().all(u8::is_ascii_digit);
+    let mut repeated = false;
+    for line in lines {
+        repeated = true;
+        if line != first {
+            return false;
+        }
+    }
+    if repeated {
+        let first = first.clone();
+        headers.insert(CONTENT_LENGTH, first);
+    }
+    digits
+}
+
+/// `uri` with another path, unless that makes it too long to be sent.
+fn rewritten_uri(path: &str, uri: &Uri) -> Option<Uri> {
+    // The real host follows for each attempt. Without one, a path that starts
+    // with `//` would be read as a host.
+    let rewritten = match uri.query() {
+        Some(query) => format!("http://backend{path}?{query}"),
+        None => format!("http://backend{path}"),
+    };
+    rewritten.parse().ok()
 }
 
 /// Strip RFC 9110 §7.6.1 hop-by-hop headers (plus `Proxy-Connection`) so
