@@ -1090,12 +1090,23 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             *("--set-string", "dataplane.threads=4,dataplane.accessLog=true"),
             *("--set-string", "controller.grpcPort=443,serviceAccount.annotations.a=1"),
         )
-        self.assertEqual(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"], "internal=true,")
+        self.assertEqual(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON"], '{"internal":"true"}')
         self.assertEqual(env["MINKGW_DATAPLANE_CPU_REQUEST"], "0.5")
         self.assertEqual(env["MINKGW_DATAPLANE_TRACES_SAMPLER_ARG"], "0.1")
         self.assertEqual(env["MINKGW_DATAPLANE_THREADS"], "4")
         self.assertEqual(env["MINKGW_DATAPLANE_ACCESS_LOG"], "true")
         self.assertRegex(env["MINKGW_CONTROLLER_ADDR"], ":443$")
+
+    def test_service_annotations_keep_their_commas(self) -> None:
+        annotations = {"example.com/subnets": "a,b", "example.com/tags": 'x=1,y="2": #3'}
+        env = self._template_controller_env(
+            "--set-json", f"dataplane.service.annotations={json.dumps(annotations)}"
+        )
+        self.assertEqual(json.loads(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON"]), annotations)
+        self.assertEqual(
+            env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"],
+            'example.com/subnets=a,b,example.com/tags=x=1,y="2": #3,',
+        )
 
     def test_custom_overrides_and_json_serialization(self) -> None:
         custom = self._template_controller_env(

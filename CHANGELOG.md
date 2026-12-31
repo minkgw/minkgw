@@ -52,6 +52,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A Gateway did not say why its pods do not start:** if an admission rule or a quota refuses the dataplane pods, or they do not become ready in time, the Gateway now has `Programmed=False` with reason `NoResources` and the message of the Deployment.
 - **A new certificate for the config stream needed a restart of the controller:** until then, dataplanes that connected again with the new CA were refused. This happened with each sync of Argo CD, because `helm template` renders a new CA each time. The controller now loads a new certificate itself. The deployment guide says how to keep one certificate with Argo CD.
 - **Typos in Helm values were accepted silently:** `controller.replcas` or `grpcTls.enable` had no effect and gave no error. Helm now refuses every value that the chart does not know, and values of the wrong type.
+- **Values of `dataplane.service.annotations` were cut at a comma:** of `aws-load-balancer-subnets: subnet-a,subnet-b` the Service got only `subnet-a`. The whole value now arrives.
+- The dataplane no longer warns that the regular expression of a valid `GRPCRoute` match is invalid.
 - The troubleshooting guide looked for the logs of the dataplane in the namespace of the controller. They are in the namespace of the Gateway.
 
 ## [0.9.0] - 2026-12-30

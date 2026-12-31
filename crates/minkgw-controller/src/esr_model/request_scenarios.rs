@@ -602,6 +602,16 @@ fn routes_without_room_are_answered_with_an_error() {
     );
     sim.run_to_rest(&h);
     assert_eq!(served(&sim)[..2], [0, all]);
+    for i in HOSTNAMES..2 * HOSTNAMES {
+        let host = format!("h{i}.one.example.com");
+        for path in ["/", "/admin/x"] {
+            assert_eq!(
+                answer(&sim.store, &host, path),
+                Answer::Error,
+                "{host}{path}"
+            );
+        }
+    }
 }
 
 /// The model finds a controller without the limits, as up to 0.9.0, and one that

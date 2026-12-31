@@ -156,21 +156,27 @@ impl ProxyState {
 // Proto -> internal type conversion helpers
 // ---------------------------------------------------------------------------
 
-fn parse_match_type(match_type: &str, path: &str) -> Option<PathMatchType> {
+/// How `rule` of `route` matches a path, or why it cannot.
+fn path_match(
+    route: &minkgw_types::RouteConfig,
+    rule: &minkgw_types::PathRule,
+) -> Result<PathMatchType, String> {
+    match &route.grpc_match {
+        Some(grpc) if rule.match_type == "RegularExpression" => parse_grpc_names(grpc),
+        _ => parse_match_type(&rule.match_type, &rule.path),
+    }
+}
+
+fn parse_match_type(match_type: &str, path: &str) -> Result<PathMatchType, String> {
     match match_type {
-        "Exact" => Some(PathMatchType::Exact),
-        "RegularExpression" => match regex::RegexBuilder::new(path).size_limit(64 * 1024).build() {
-            Ok(re) => Some(PathMatchType::RegularExpression(re)),
-            Err(e) => {
-                warn!("invalid regex path '{}': {}, skipping route", path, e);
-                None
-            }
-        },
-        "" | "Prefix" => Some(PathMatchType::Prefix),
-        other => {
-            warn!("unknown path match type '{other}' for '{path}', skipping route");
-            None
-        }
+        "Exact" => Ok(PathMatchType::Exact),
+        "RegularExpression" => regex::RegexBuilder::new(path)
+            .size_limit(64 * 1024)
+            .build()
+            .map(PathMatchType::RegularExpression)
+            .map_err(|e| format!("invalid regex path '{path}': {e}")),
+        "" | "Prefix" => Ok(PathMatchType::Prefix),
+        other => Err(format!("unknown path match type '{other}' for '{path}'")),
     }
 }
 
@@ -230,7 +236,7 @@ impl Conditions {
 
 /// The match of a gRPC call by a regular expression, or by its method alone. The
 /// names are matched one by one, because a regular expression can have anchors.
-fn parse_grpc_names(grpc: &minkgw_types::GrpcRouteMatch) -> Option<PathMatchType> {
+fn parse_grpc_names(grpc: &minkgw_types::GrpcRouteMatch) -> Result<PathMatchType, String> {
     let whole = |name: &str| {
         let pattern = match (name, grpc.match_type.as_str()) {
             ("", _) => return Ok(None),
@@ -241,14 +247,12 @@ fn parse_grpc_names(grpc: &minkgw_types::GrpcRouteMatch) -> Option<PathMatchType
             .size_limit(64 * 1024)
             .build()
             .map(Some)
+            .map_err(|e| format!("invalid regex '{name}' in a gRPC match: {e}"))
     };
-    match (whole(&grpc.service), whole(&grpc.method)) {
-        (Ok(service), Ok(method)) => Some(PathMatchType::GrpcNames { service, method }),
-        (Err(e), _) | (_, Err(e)) => {
-            warn!("invalid regex in a gRPC match: {e}, skipping route");
-            None
-        }
-    }
+    Ok(PathMatchType::GrpcNames {
+        service: whole(&grpc.service)?,
+        method: whole(&grpc.method)?,
+    })
 }
 
 /// How specific the path of a route is. The Gateway API orders gRPC matches by
@@ -792,15 +796,12 @@ pub fn build_listener_buckets_from_proto_with_listeners(
             } else {
                 for pr in &spec.paths {
                     let grpc = spec.grpc_match.as_ref();
-                    let match_type = match grpc {
-                        Some(grpc) if pr.match_type == "RegularExpression" => {
-                            parse_grpc_names(grpc)
+                    let mt = match path_match(spec, pr) {
+                        Ok(mt) => mt,
+                        Err(e) => {
+                            warn!("{e}, skipping route");
+                            continue;
                         }
-                        _ => parse_match_type(&pr.match_type, &pr.path),
-                    };
-                    let mt = match match_type {
-                        Some(mt) => mt,
-                        None => continue, // skip routes with invalid regex
                     };
                     let path = match mt {
                         PathMatchType::Exact | PathMatchType::Prefix => {
@@ -2163,19 +2164,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         }
     }
 
-    // Early regex validation -- these are handled later in parse_match_type,
-    // but validating here lets us surface all problems at once.
+    // The route tables leave these out later. Here they are reported together.
     for (i, route) in config.routes.iter().enumerate() {
         for path_rule in &route.paths {
-            if path_rule.match_type == "RegularExpression"
-                && let Err(e) = regex::RegexBuilder::new(&path_rule.path)
-                    .size_limit(64 * 1024)
-                    .build()
-            {
-                warnings.push(format!(
-                    "route[{}] ({}): regex path '{}' fails to compile: {}",
-                    i, route.service_name, path_rule.path, e
-                ));
+            if let Err(e) = path_match(route, path_rule) {
+                warnings.push(format!("route[{i}] ({}): {e}", route.service_name));
             }
         }
     }
@@ -7344,7 +7337,7 @@ mod tests {
         let huge_pattern = format!("^{}$", "a{1,1000}".repeat(100));
         let result = parse_match_type("RegularExpression", &huge_pattern);
         assert!(
-            result.is_none(),
+            result.is_err(),
             "oversized regex pattern should be rejected"
         );
     }
@@ -7352,7 +7345,7 @@ mod tests {
     #[test]
     fn test_parse_match_type_accepts_normal_regex() {
         let result = parse_match_type("RegularExpression", r"^/api/v[0-9]+");
-        assert!(result.is_some(), "normal regex should be accepted");
+        assert!(result.is_ok(), "normal regex should be accepted");
     }
 
     // SEC-3: Zeroize TLS private key memory on drop
@@ -7724,10 +7717,42 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("regex") && w.contains("fails to compile")),
+                .any(|w| w.contains("invalid regex path '[invalid'")),
             "should warn about invalid regex: {:?}",
             warnings
         );
+    }
+
+    /// The names of a gRPC match are two expressions. Joined to one path they
+    /// can be invalid, here because of the group that both have.
+    #[test]
+    fn a_grpc_match_is_validated_as_it_is_used() {
+        let warnings = |method: &str| {
+            let route = RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: format!("^/(?P<v>v[0-9])/{method}$"),
+                    match_type: "RegularExpression".into(),
+                }],
+                grpc_match: Some(minkgw_types::GrpcRouteMatch {
+                    service: "(?P<v>v[0-9])".into(),
+                    method: method.into(),
+                    match_type: "RegularExpression".into(),
+                }),
+                service_name: "backend".into(),
+                port: 8080,
+                ..Default::default()
+            };
+            let config = CompiledConfig {
+                routes: vec![route],
+                ..Default::default()
+            };
+            validate_config(&config).unwrap()
+        };
+        assert_eq!(warnings("(?P<v>Get|List)"), Vec::<String>::new());
+        let invalid = warnings("Get(");
+        assert!(invalid[0].contains("invalid regex 'Get('"), "{invalid:?}");
+        assert_eq!(invalid.len(), 1);
     }
 
     #[test]

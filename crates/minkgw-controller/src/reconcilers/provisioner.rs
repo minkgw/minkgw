@@ -289,17 +289,31 @@ pub(crate) fn parse_topology_spread(
     TopologySpreadMode::Default { when_unsatisfiable }
 }
 
-pub(crate) fn parse_node_selector(raw: Option<&str>) -> BTreeMap<String, String> {
+/// The JSON object with strings in the variable `name`, empty if it has none.
+pub(crate) fn parse_string_map(name: &str, raw: Option<&str>) -> BTreeMap<String, String> {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return BTreeMap::new();
     };
-    match serde_json::from_str::<BTreeMap<String, String>>(v) {
-        Ok(map) => map,
-        Err(e) => {
-            log::warn!("invalid MINKGW_DATAPLANE_NODE_SELECTOR JSON ({e}); ignoring");
-            BTreeMap::new()
-        }
+    serde_json::from_str(v).unwrap_or_else(|e| {
+        log::warn!("invalid {name} JSON ({e}); ignoring");
+        BTreeMap::new()
+    })
+}
+
+/// The annotations of every Service. A chart up to 0.9.0 sends no `json`, only
+/// `pairs` such as `a=b,c=d`, where a value cannot have a comma.
+pub(crate) fn parse_service_annotations(
+    json: Option<&str>,
+    pairs: Option<&str>,
+) -> BTreeMap<String, String> {
+    if json.is_some() {
+        return parse_string_map("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON", json);
     }
+    let pairs = pairs.unwrap_or_default().split(',');
+    pairs
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect()
 }
 
 pub(crate) fn parse_tolerations(raw: Option<&str>) -> Vec<Toleration> {
@@ -409,18 +423,6 @@ impl DataplaneTemplate {
     /// variables. Missing variables fall back to the chart defaults.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let kv_list = |k: &str| -> BTreeMap<String, String> {
-            var(k)
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|pair| {
-                            let (a, b) = pair.split_once('=')?;
-                            Some((a.trim().to_string(), b.trim().to_string()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         Self {
             image: var("MINKGW_DATAPLANE_IMAGE")
                 .unwrap_or_else(|| "minkgw-dataplane:latest".into()),
@@ -432,7 +434,10 @@ impl DataplaneTemplate {
                 .unwrap_or(2),
             service_type: var("MINKGW_DATAPLANE_SERVICE_TYPE")
                 .unwrap_or_else(|| "LoadBalancer".into()),
-            service_annotations: kv_list("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"),
+            service_annotations: parse_service_annotations(
+                var("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON").as_deref(),
+                var("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS").as_deref(),
+            ),
             load_balancer_ip_annotation: parse_load_balancer_ip_annotation(
                 std::env::var("MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION")
                     .ok()
@@ -534,10 +539,9 @@ impl DataplaneTemplate {
                     .ok()
                     .as_deref(),
             ),
-            node_selector: parse_node_selector(
-                std::env::var("MINKGW_DATAPLANE_NODE_SELECTOR")
-                    .ok()
-                    .as_deref(),
+            node_selector: parse_string_map(
+                "MINKGW_DATAPLANE_NODE_SELECTOR",
+                var("MINKGW_DATAPLANE_NODE_SELECTOR").as_deref(),
             ),
             tolerations: parse_tolerations(
                 std::env::var("MINKGW_DATAPLANE_TOLERATIONS")
@@ -3570,16 +3574,38 @@ pub(super) mod tests {
         }
 
         assert_eq!(
-            parse_node_selector(Some(r#"{"disk":"nvme"}"#)),
+            parse_string_map("X", Some(r#"{"disk":"nvme"}"#)),
             BTreeMap::from([("disk".into(), "nvme".into())])
         );
-        assert!(parse_node_selector(Some("not json")).is_empty());
+        assert!(parse_string_map("X", Some("not json")).is_empty());
 
         assert_eq!(
             parse_tolerations(Some(r#"[{"key":"dedicated","effect":"NoSchedule"}]"#)).len(),
             1
         );
         assert!(parse_tolerations(Some("not json")).is_empty());
+    }
+
+    #[test]
+    fn service_annotations_keep_their_commas() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            owned.collect()
+        };
+        let (json, pairs) = (
+            r#"{"subnets":"a,b","tags":"x=1,y=2"}"#,
+            "subnets=a,b,tags=x=1,y=2,",
+        );
+        assert_eq!(
+            parse_service_annotations(Some(json), Some(pairs)),
+            map(&[("subnets", "a,b"), ("tags", "x=1,y=2")])
+        );
+        // From an older chart.
+        assert_eq!(
+            parse_service_annotations(None, Some("scheme=internal,type=nlb,")),
+            map(&[("scheme", "internal"), ("type", "nlb")])
+        );
+        assert!(parse_service_annotations(None, None).is_empty());
     }
 
     #[tokio::test]
