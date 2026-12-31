@@ -81,7 +81,8 @@ pub(crate) fn within_all_limits(size: Size) -> bool {
 /// The message of the `Accepted` condition of a route over `MAX_ROUTE`.
 pub(crate) const ROUTE_TOO_LARGE: &str = "Route is too large: every match and hostname needs its own \
     copy of the filters and backends of its rule. All copies together may take 4 MiB, and 16 MiB \
-    in memory. Its requests are answered with an error. Split the route, or use fewer hostnames, \
+    in memory. Its requests are answered with an error, and all requests for its hostnames if \
+    its matches alone are too large. Split the route, or use fewer hostnames, \
     matches, headers or backends";
 
 /// A rule whose compiled size is limited.
@@ -92,7 +93,9 @@ pub(crate) trait LimitedRule {
     fn matches_size(&self) -> Size;
     /// Makes the data plane answer the requests of this rule with an error.
     fn deny(&mut self);
-    fn match_everything(&mut self);
+    /// Replaces the rule with one that closes the hostnames of its route.
+    fn close_hostnames(&mut self);
+    fn filters(&self) -> &[HTTPFilterState];
 }
 
 impl LimitedRule for HTTPRouteRuleState {
@@ -120,8 +123,13 @@ impl LimitedRule for HTTPRouteRuleState {
         self.backend_refs = Vec::new();
     }
 
-    fn match_everything(&mut self) {
+    fn close_hostnames(&mut self) {
         self.matches.clear();
+        self.filters = vec![HTTPFilterState::MatchesTooLarge];
+    }
+
+    fn filters(&self) -> &[HTTPFilterState] {
+        &self.filters
     }
 }
 
@@ -151,8 +159,13 @@ impl LimitedRule for GRPCRouteRuleState {
         self.backend_refs = Vec::new();
     }
 
-    fn match_everything(&mut self) {
+    fn close_hostnames(&mut self) {
         self.matches.clear();
+        self.filters = vec![HTTPFilterState::MatchesTooLarge];
+    }
+
+    fn filters(&self) -> &[HTTPFilterState] {
+        &self.filters
     }
 }
 
@@ -212,7 +225,9 @@ fn filters_size(filters: &[HTTPFilterState]) -> Size {
                     .into_iter()
                     .flatten(),
             ),
-            HTTPFilterState::UnresolvedExtensionRef => Size::default(),
+            HTTPFilterState::UnresolvedExtensionRef | HTTPFilterState::MatchesTooLarge => {
+                Size::default()
+            }
             HTTPFilterState::ExternalAuth(auth) => {
                 let names = [&auth.service_namespace, &auth.service_name];
                 in_memory(size_of::<ExternalAuthConfig>())
@@ -240,7 +255,7 @@ fn compiled_size<R: LimitedRule>(rules: &[R], copies: usize) -> Size {
 
 /// Whether the rules of a route are too large to be compiled for its listeners
 /// and hostnames. Such rules are replaced with ones that deny the same requests,
-/// or everything if their matches alone are too large.
+/// or everything for its hostnames if their matches alone are too large.
 pub(crate) fn limit_rules<R: LimitedRule>(rules: &mut Vec<R>, copies: usize) -> bool {
     if compiled_size(rules, copies).fits(MAX_ROUTE) {
         return false;
@@ -253,9 +268,16 @@ pub(crate) fn limit_rules<R: LimitedRule>(rules: &mut Vec<R>, copies: usize) -> 
     rules.iter_mut().for_each(R::deny);
     if !compiled_size(rules, copies).fits(MAX_ROUTE) {
         rules.truncate(1);
-        rules.iter_mut().for_each(R::match_everything);
+        rules.iter_mut().for_each(R::close_hostnames);
     }
     true
+}
+
+/// Whether [`limit_rules`] could not keep the matches of these rules.
+pub(crate) fn matches_too_large<R: LimitedRule>(rules: &[R]) -> bool {
+    rules
+        .iter()
+        .any(|rule| rule.filters().contains(&HTTPFilterState::MatchesTooLarge))
 }
 
 /// How many pairs of a listener and a hostname the compiler makes for a route.
@@ -319,11 +341,11 @@ type ListenerId = (u32, String, String);
 #[derive(Default)]
 struct GatewayBudget {
     used: Size,
-    /// What the denials in the following two take.
+    /// What the denials in the following two take that did not fit into `used`.
     closed: Size,
-    /// For each hostname of a listener with a match that not even has room for a
-    /// denial, one denial of everything.
-    closed_hostnames: BTreeMap<(ListenerId, String), RouteConfig>,
+    /// For each hostname of a listener with a match that could not be denied
+    /// alone, one denial of everything, and what it takes of `closed`.
+    closed_hostnames: BTreeMap<(ListenerId, String), (Size, RouteConfig)>,
     /// The same for a listener with too many of those.
     closed_listeners: BTreeMap<ListenerId, RouteConfig>,
 }
@@ -379,12 +401,37 @@ impl GatewayBudgets {
         }
         if denied > 0 {
             log::error!(
-                "Gateway {}/{}: its routes need more than {MAX_GATEWAY}; requests for {denied} matches of route {}/{} are answered with an error",
+                "Gateway {}/{}: its routes need more than {MAX_GATEWAY}, or a hostname is denied; requests for {denied} matches of route {}/{} are answered with an error",
                 key.0,
                 key.1,
                 route.namespace,
                 route.name,
             );
+        }
+    }
+
+    /// Denies all requests for the hostnames of the routes from `start` on, which
+    /// were compiled from `route`, whose matches are too large to keep.
+    pub(crate) fn close(
+        &mut self,
+        routes: &mut Vec<RouteConfig>,
+        start: usize,
+        gateway: NamespacedName,
+        route: &NamespacedName,
+    ) {
+        log::error!(
+            "Gateway {}/{}: the matches of route {}/{} are too large to deny them alone; all requests for its hostnames are answered with an error",
+            gateway.namespace,
+            gateway.name,
+            route.namespace,
+            route.name,
+        );
+        let key = (gateway.namespace, gateway.name);
+        let budget = self.gateways.entry(key).or_default();
+        for compiled in routes.split_off(start) {
+            if !budget.has_closed(&compiled) {
+                budget.close(denial_of(compiled));
+            }
         }
     }
 
@@ -403,7 +450,12 @@ impl GatewayBudgets {
         });
         for ((namespace, name), budget) in gateways {
             log::error!("Gateway {namespace}/{name}: {}", budget.closed_message());
-            routes.extend(budget.closed_hostnames.into_values());
+            routes.extend(
+                budget
+                    .closed_hostnames
+                    .into_values()
+                    .map(|(_, denial)| denial),
+            );
             routes.extend(budget.closed_listeners.into_values());
         }
     }
@@ -411,7 +463,7 @@ impl GatewayBudgets {
 
 impl GatewayBudget {
     fn has_closed_any(&self) -> bool {
-        self.closed != Size::default()
+        !self.closed_hostnames.is_empty() || !self.closed_listeners.is_empty()
     }
 
     fn has_closed(&self, route: &RouteConfig) -> bool {
@@ -439,11 +491,19 @@ impl GatewayBudget {
             ..denial
         };
         let size = Size::of(&denial);
+        let mut close = |reserve: Size, denial: RouteConfig| {
+            let hostname = denial.host.clone();
+            let closed = (reserve, denial);
+            self.closed_hostnames
+                .insert((listener.clone(), hostname), closed);
+        };
+        if (self.used + size).fits(MAX_GATEWAY_WITH_DENIALS) {
+            self.used += size;
+            return close(Size::default(), denial);
+        }
         if (self.closed + size).fits(MAX_GATEWAY_CLOSED) {
             self.closed += size;
-            let hostname = denial.host.clone();
-            self.closed_hostnames.insert((listener, hostname), denial);
-            return;
+            return close(size, denial);
         }
         denial.host = match denial.listener_hostname.as_str() {
             "" => "*".into(),
@@ -451,10 +511,10 @@ impl GatewayBudget {
         };
         denial.route_hostname = denial.host.clone();
         self.closed += Size::of(&denial);
-        self.closed_hostnames.retain(|(of, _), denial| {
+        self.closed_hostnames.retain(|(of, _), (reserve, _)| {
             let keep = *of != listener;
             if !keep {
-                self.closed -= Size::of(denial);
+                self.closed -= *reserve;
             }
             keep
         });
@@ -478,8 +538,9 @@ impl GatewayBudget {
             more => format!(" and {more} more"),
         };
         format!(
-            "with the matches that are answered with an error, its routes need more than \
-             {MAX_GATEWAY_WITH_DENIALS}; all requests for {}{more} are answered with an error",
+            "some matches are too large to deny them alone, or its routes need more than \
+             {MAX_GATEWAY_WITH_DENIALS} with the matches that are answered with an error; all \
+             requests for {}{more} are answered with an error",
             shown.join(", "),
         )
     }
@@ -791,11 +852,11 @@ pub(crate) mod tests {
             assert_eq!(services(&config, &path("admin")), ["large"; 32], "{kind}");
 
             // The matches of the first route are kept. Those of the second one
-            // are too large themselves.
-            for (header_values, match_values, short_headers, denied) in [
-                (64 * 1024, 0, 0, path("admin")),
-                (0, 8192, 0, "/".to_string()),
-                (0, 0, 128, path("admin")),
+            // are too large themselves, so that all of its hostname is denied.
+            for (header_values, match_values, short_headers, denied, siblings) in [
+                (64 * 1024, 0, 0, path("admin"), 2),
+                (0, 8192, 0, "/".to_string(), 0),
+                (0, 0, 128, path("admin"), 2),
             ] {
                 let (ctx, patches) = setup();
                 let too_large = Spec {
@@ -821,8 +882,53 @@ pub(crate) mod tests {
                 assert!(size_of_routes(&config).fits(MAX_ROUTE));
                 assert_eq!(services(&config, &denied), [ERROR; 32], "{kind} {denied}");
                 let small = services(&config, &path("p0"));
-                assert_eq!(small.iter().filter(|s| **s == "small").count(), 2, "{kind}");
+                let working = small.iter().filter(|s| **s == "small").count();
+                assert_eq!(working, siblings, "{kind}");
                 assert!(!small.contains(&"too-large"), "{kind}");
+            }
+        }
+    }
+
+    /// If the matches of a route are too large to keep, a sibling with the same
+    /// hostname could be more specific than a denial of everything, or older.
+    #[tokio::test]
+    async fn the_requests_of_a_route_with_too_large_matches_go_to_no_sibling() {
+        let matching: http::HeaderMap = headers(8192)
+            .map(|(name, value)| {
+                let name: http::HeaderName = name.parse().unwrap();
+                (name, value.parse().unwrap())
+            })
+            .collect();
+        let kinds = ["HTTPRoute", "GRPCRoute"];
+        for (kind, sibling) in kinds.into_iter().flat_map(|k| kinds.map(|s| (k, s))) {
+            // The sibling names a path of the route, or matches everything.
+            for (created, matches) in [(0, 1), (2, 1), (0, 0), (2, 0)] {
+                let case = format!("{kind}, {sibling} at {created} with {matches} matches");
+                let (ctx, patches) = setup();
+                let too_large = Spec {
+                    kind,
+                    hostnames: 16,
+                    matches: 64,
+                    match_values: 8192,
+                    ..SMALL
+                };
+                apply(&ctx, "too-large", 1, too_large).await;
+                assert_eq!(accepted(&patches).0, "False", "{case}");
+                let small = Spec {
+                    kind: sibling,
+                    matches,
+                    ..SMALL
+                };
+                apply(&ctx, "sibling", created, small).await;
+                let domain = "other.example.com";
+                apply(&ctx, "other", created, Spec { domain, ..small }).await;
+
+                let config = compile_config(&ctx.store);
+                assert!(size_of_routes(&config).fits(MAX_ROUTE), "{case}");
+                let answer = |host: &str| answer(&config, host, "/p0/Get", &matching);
+                assert_eq!(answer("h0.example.com"), ERROR, "{case}");
+                assert_eq!(answer("h15.example.com"), ERROR, "{case}");
+                assert_eq!(answer("h0.other.example.com"), "other", "{case}");
             }
         }
     }
@@ -956,6 +1062,38 @@ pub(crate) mod tests {
             answer(&config, "h0.other.example.com", "/admin", &matching),
             "other"
         );
+    }
+
+    /// One tenant may name many hostnames in routes that are too large. That
+    /// closes no hostname of others.
+    #[test]
+    fn many_routes_with_too_large_matches_close_only_their_hostnames() {
+        let route = |host: String| RouteConfig {
+            host,
+            service_name: "web".into(),
+            listener_name: "http".into(),
+            listener_port: 80,
+            gateway_namespace: "apps".into(),
+            gateway_name: "gw".into(),
+            ..Default::default()
+        };
+        let mut budgets = GatewayBudgets::default();
+        let mut routes = vec![route("*".into())];
+        budgets.add(&mut routes, 0, key("gw"), &key("old"));
+        for i in 0..1000 {
+            let start = routes.len();
+            routes.extend((0..16).map(|h| route(format!("h{h}.r{i}.example.com"))));
+            budgets.close(&mut routes, start, key("gw"), &key("too-large"));
+        }
+        budgets.close_hostnames(&mut routes);
+        let config = minkgw_types::CompiledConfig {
+            routes,
+            ..Default::default()
+        };
+        assert!(size_of_routes(&config).fits(MAX_GATEWAY_WITH_DENIALS));
+        let none = http::HeaderMap::new();
+        assert_eq!(answer(&config, "h15.r999.example.com", "/", &none), ERROR);
+        assert_eq!(answer(&config, "www.example.com", "/", &none), "web");
     }
 
     /// The denials of hostnames are limited too. A listener with too many of them

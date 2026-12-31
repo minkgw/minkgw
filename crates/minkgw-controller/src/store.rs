@@ -3478,6 +3478,10 @@ pub enum HTTPFilterState {
     /// Gateway API requires requests subject to an unresolved custom filter to
     /// receive an HTTP error rather than forwarding with the filter skipped.
     UnresolvedExtensionRef,
+    /// The only filter of a rule whose matches are too large to keep. All
+    /// requests for the hostnames of its route get an error, so that no other
+    /// route gets those that it matched.
+    MatchesTooLarge,
     /// An `ExternalAuth` filter (resolved or fail-closed sentinel).
     ExternalAuth(ExternalAuthFilterState),
 }

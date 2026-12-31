@@ -13,7 +13,7 @@ use minkgw_types::*;
 
 use crate::reconcilers::listener_set::ListenerClaims;
 use crate::reconcilers::policy_common::is_policy_winner;
-use crate::route_budget::GatewayBudgets;
+use crate::route_budget::{GatewayBudgets, matches_too_large};
 use crate::store::{
     ConfigStore, GRPCRouteState, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
     L4RouteState, NamespacedName, ParentKind, RouteKind, ServiceKey, TLSRouteState,
@@ -1130,7 +1130,11 @@ fn compile_parents(
                     namespace: owner_ns,
                     name: owner_name,
                 };
-                budgets.add(routes, first, gateway, route_key);
+                if matches_too_large(&hr.rules) {
+                    budgets.close(routes, first, gateway, route_key);
+                } else {
+                    budgets.add(routes, first, gateway, route_key);
+                }
             }
         }
     };
@@ -1482,7 +1486,11 @@ fn compile_parents(
                     namespace: owner_ns,
                     name: owner_name,
                 };
-                budgets.add(routes, first, gateway, route_key);
+                if matches_too_large(&gr.rules) {
+                    budgets.close(routes, first, gateway, route_key);
+                } else {
+                    budgets.add(routes, first, gateway, route_key);
+                }
             }
         }
     };
@@ -2028,9 +2036,12 @@ fn compute_effective_hostnames(
 }
 
 fn has_unresolved_extension_ref(filters: &[HTTPFilterState]) -> bool {
-    filters
-        .iter()
-        .any(|f| matches!(f, HTTPFilterState::UnresolvedExtensionRef))
+    filters.iter().any(|f| {
+        matches!(
+            f,
+            HTTPFilterState::UnresolvedExtensionRef | HTTPFilterState::MatchesTooLarge
+        )
+    })
 }
 
 /// Compile a single HTTPRoute rule into RouteConfig entries.
@@ -2132,7 +2143,7 @@ fn compile_external_auth_filter(
 fn rule_fails_closed(rule: &HTTPRouteRuleState) -> bool {
     rule.filters.iter().any(|f| match f {
         HTTPFilterState::ExternalAuth(ea) => ea.fail_closed_invalid,
-        HTTPFilterState::UnresolvedExtensionRef => true,
+        HTTPFilterState::UnresolvedExtensionRef | HTTPFilterState::MatchesTooLarge => true,
         _ => false,
     }) || rule.backend_refs.iter().any(|b| {
         b.filters
@@ -2258,7 +2269,7 @@ fn compile_http_rule(
                     max_age: max_age.unwrap_or(0),
                 });
             }
-            HTTPFilterState::UnresolvedExtensionRef => {
+            HTTPFilterState::UnresolvedExtensionRef | HTTPFilterState::MatchesTooLarge => {
                 rule_has_unresolved_filter = true;
             }
             HTTPFilterState::ExternalAuth(ea) => {
