@@ -823,7 +823,7 @@ fn compile_parents(
     // compiled. An invalid backend keeps its weight with an empty target, so the
     // data plane answers its share of the requests with HTTP 500.
     for (_, hr) in &http_routes {
-        let route_has_fail_closed_auth = hr.rules.iter().any(rule_has_fail_closed_auth);
+        let route_fails_closed = hr.rules.iter().any(rule_fails_closed);
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
         // we would insert the same keys repeatedly.
@@ -857,11 +857,10 @@ fn compile_parents(
         // and emit routes tagged with that listener's hostname. Both Gateway
         // and ListenerSet parents contribute listeners; resolution depends on
         // parent_kind. Also compile bound routes rejected due to UnsupportedValue
-        // on fail-closed auth filters so misconfigured rules still block.
+        // on filters that fail closed so misconfigured rules still block.
         for parent_ref in hr.parent_refs.iter().filter(|pr| {
             pr.accepted
-                || (route_has_fail_closed_auth
-                    && pr.reject_reason.as_deref() == Some("UnsupportedValue"))
+                || (route_fails_closed && pr.reject_reason.as_deref() == Some("UnsupportedValue"))
         }) {
             let parent_key = NamespacedName {
                 namespace: parent_ref.gateway_namespace.clone(),
@@ -948,7 +947,7 @@ fn compile_parents(
                 }
 
                 for rule in &hr.rules {
-                    if !parent_ref.accepted && !rule_has_fail_closed_auth(rule) {
+                    if !parent_ref.accepted && !rule_fails_closed(rule) {
                         continue;
                     }
                     let placeholder = effective_hosts
@@ -2036,12 +2035,12 @@ fn compile_external_auth_filter(
     }
 }
 
-fn rule_has_fail_closed_auth(rule: &HTTPRouteRuleState) -> bool {
-    rule.filters.iter().any(|f| {
-        matches!(
-            f,
-            HTTPFilterState::ExternalAuth(ea) if ea.fail_closed_invalid
-        )
+/// Whether a filter of the rule makes the dataplane answer its requests with an error.
+fn rule_fails_closed(rule: &HTTPRouteRuleState) -> bool {
+    rule.filters.iter().any(|f| match f {
+        HTTPFilterState::ExternalAuth(ea) => ea.fail_closed_invalid,
+        HTTPFilterState::UnresolvedExtensionRef => true,
+        _ => false,
     }) || rule.backend_refs.iter().any(|b| {
         b.filters
             .iter()

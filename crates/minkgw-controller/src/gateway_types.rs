@@ -810,6 +810,14 @@ pub enum HTTPRouteFilterCRD {
         #[serde(rename = "externalAuth")]
         external_auth: HTTPExternalAuthFilter,
     },
+    /// A filter of another vendor. minkgw supports none.
+    ExtensionRef {
+        #[serde(rename = "extensionRef")]
+        extension_ref: LocalObjectReference,
+    },
+    /// A type that this version does not know, from a newer Gateway API.
+    #[serde(other)]
+    Unknown,
 }
 
 /// CORS filter configuration from Gateway API v1.5 extended feature.

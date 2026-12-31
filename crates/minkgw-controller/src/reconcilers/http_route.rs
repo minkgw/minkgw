@@ -647,10 +647,30 @@ fn convert_filters(
                     crate::store::ExternalAuthFilterState::fail_closed_sentinel(),
                 ));
             }
+            HTTPRouteFilterCRD::ExtensionRef { extension_ref } => {
+                log::warn!(
+                    "unresolved HTTPRoute ExtensionRef filter ({extension_ref:?}); affected requests will receive an error"
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
+            }
+            HTTPRouteFilterCRD::Unknown => {
+                log::warn!(
+                    "HTTPRoute filter of an unknown type; affected requests will receive an error"
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
+            }
         }
     }
 
     results
+}
+
+/// Whether a filter refers to an object of a kind that minkgw does not support,
+/// which is every kind.
+fn has_extension_ref(filters: &[HTTPRouteFilterCRD]) -> bool {
+    filters
+        .iter()
+        .any(|f| matches!(f, HTTPRouteFilterCRD::ExtensionRef { .. }))
 }
 
 /// Resolve backend refs for a single rule. Cross-namespace refs are checked
@@ -712,6 +732,12 @@ fn resolve_backend_refs(
             }
         }
 
+        if has_extension_ref(&bref.filters) {
+            all_resolved = false;
+            if reason == "ResolvedRefs" {
+                reason = "InvalidKind";
+            }
+        }
         let backend_filters = convert_filters(&bref.filters, route_namespace);
         backends.push(BackendRefState {
             namespace: ns.to_string(),
@@ -731,7 +757,8 @@ fn resolve_backend_refs(
 /// Unpermitted, invalid-kind, or missing mirror backends are dropped from the
 /// compiled filters and flip `resolved` to `false` with the corresponding
 /// Gateway API `ResolvedRefs` reason (`InvalidKind`, `RefNotPermitted`, or
-/// `BackendNotFound`), and any filter-level `Accepted=False` reason
+/// `BackendNotFound`). So does an `ExtensionRef`, but it stays in the filters
+/// and compiles to an error for the requests. Returns any filter-level `Accepted=False` reason
 /// (e.g. `UnsupportedValue`) separately so binding/acceptance and ref
 /// resolution stay decoupled.
 fn resolve_filters_with_accepted(
@@ -749,7 +776,14 @@ fn resolve_filters_with_accepted(
     let mut reason = "ResolvedRefs";
     let mut accepted_err: Option<&'static str> = None;
 
+    if has_extension_ref(filters) {
+        all_resolved = false;
+        reason = "InvalidKind";
+    }
     for filter in filters {
+        if matches!(filter, HTTPRouteFilterCRD::Unknown) && accepted_err.is_none() {
+            accepted_err = Some("UnsupportedValue");
+        }
         if let HTTPRouteFilterCRD::ExternalAuth { external_auth } = filter {
             let (state, err) = super::external_auth::validate_external_auth_filter(
                 external_auth,
@@ -909,6 +943,15 @@ pub async fn reconcile_http_route(
         let (mut filters, filters_resolved, filter_reason, filter_accepted_err) =
             resolve_filters_with_accepted(&rule_spec.filters, namespace, store);
         let mut this_rule_err = filter_accepted_err;
+        if rule_spec
+            .backend_refs
+            .iter()
+            .flat_map(|b| &b.filters)
+            .any(|f| matches!(f, HTTPRouteFilterCRD::Unknown))
+        {
+            this_rule_err.get_or_insert("UnsupportedValue");
+            filters.push(HTTPFilterState::UnresolvedExtensionRef);
+        }
         if rule_spec.backend_refs.iter().any(|b| {
             b.filters
                 .iter()
@@ -1081,7 +1124,9 @@ pub async fn reconcile_http_route(
                 "All backend references resolved"
             } else {
                 match resolved_reason {
-                    "InvalidKind" => "Backend ref has unsupported group or kind",
+                    "InvalidKind" => {
+                        "Backend ref or extensionRef filter has unsupported group or kind"
+                    }
                     "RefNotPermitted" => {
                         "Cross-namespace backend ref not permitted by ReferenceGrant"
                     }
@@ -4676,6 +4721,102 @@ mod tests {
             st_pb.rules[0].filters.last(),
             Some(HTTPFilterState::ExternalAuth(ea)) if ea.fail_closed_invalid
         ));
+    }
+
+    /// Gateway API: requests get an error if a filter of their rule cannot be
+    /// resolved. The other rules, and the other backends of a rule, still work.
+    #[tokio::test]
+    async fn unsupported_filters_fail_closed_and_show_in_the_status() {
+        use serde_json::json;
+
+        let extension_ref = json!({
+            "type": "ExtensionRef",
+            "extensionRef": {"group": "example.com", "kind": "Auth", "name": "x"}
+        });
+        let unknown = json!({"type": "New", "new": {"field": 1}});
+        for (filter, resolved, accepted) in [(extension_ref, false, true), (unknown, true, false)] {
+            let store = Arc::new(ConfigStore::new());
+            let listener = make_listener("http", 80, "HTTP", None, "Same");
+            let (key, gateway) = make_gateway("gw", "apps", vec![listener]);
+            store.gateways.insert(key, gateway);
+            store.service_port_map.insert(
+                crate::store::ServiceKey {
+                    namespace: "apps".into(),
+                    name: "app".into(),
+                    port: 80,
+                },
+                80,
+            );
+            let ctx = Arc::new(ReconcileContext {
+                store: store.clone(),
+                client: dummy_client(),
+            });
+            let rule = |path: &str, filters: serde_json::Value, backends: serde_json::Value| {
+                json!({
+                    "matches": [{"path": {"type": "PathPrefix", "value": path}}],
+                    "filters": filters,
+                    "backendRefs": backends
+                })
+            };
+            let app = json!({"name": "app", "port": 80});
+            let filtered = json!({"name": "app", "port": 80, "filters": [filter]});
+            let healthy = rule("/healthy", json!([]), json!([app]));
+            let on_rule = rule("/rule", json!([filter]), json!([app]));
+            let on_backend = rule("/backend", json!([]), json!([filtered, app]));
+            for (name, rules) in [
+                ("healthy", json!([healthy])),
+                ("on-rule", json!([on_rule])),
+                ("on-backend", json!([on_backend])),
+                ("mixed", json!([healthy, on_rule, on_backend])),
+            ] {
+                let route = serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"name": name, "namespace": "apps"},
+                    "spec": {
+                        "parentRefs": [{"name": "gw"}],
+                        "hostnames": [format!("{name}.example.com")],
+                        "rules": rules
+                    }
+                }));
+                reconcile_http_route(Arc::new(route.unwrap()), ctx.clone())
+                    .await
+                    .unwrap();
+                let key = NamespacedName {
+                    namespace: "apps".into(),
+                    name: name.into(),
+                };
+                let parent = store.http_routes.get(&key).unwrap().parent_refs[0].clone();
+                let healthy = name == "healthy";
+                assert_eq!(parent.resolved_refs, healthy || resolved, "{name}");
+                // One healthy rule is enough for the route to be accepted.
+                let has_healthy_rule = healthy || name == "mixed";
+                assert_eq!(parent.accepted, has_healthy_rule || accepted, "{name}");
+            }
+
+            let config = crate::compiler::compile_config(&store);
+            let compiled = |path: &str| {
+                let of_mixed = |r: &&minkgw_types::RouteConfig| r.host == "mixed.example.com";
+                let mut routes = config.routes.iter().filter(of_mixed);
+                routes.find(|r| r.paths[0].path == path).unwrap()
+            };
+            assert_eq!(compiled("/healthy").service_name, "app");
+            assert!(!compiled("/healthy").unresolved_filter);
+            assert_eq!(compiled("/rule").service_name, "");
+            assert!(compiled("/rule").unresolved_filter);
+            let backends = &compiled("/backend").weighted_backends;
+            let unresolved: Vec<_> = backends.iter().map(|b| b.unresolved_filter).collect();
+            if accepted {
+                assert_eq!(unresolved, [true, false]);
+            } else {
+                assert!(compiled("/backend").unresolved_filter);
+            }
+            // A route that is not accepted keeps its paths from other routes.
+            for name in ["on-rule", "on-backend"] {
+                let host = format!("{name}.example.com");
+                assert!(config.routes.iter().any(|r| r.host == host), "{name}");
+            }
+        }
     }
 
     #[tokio::test]

@@ -154,6 +154,15 @@ where
     })
 }
 
+pub(crate) fn prune_http_routes(
+    store: &ConfigStore,
+    reader: &Store<HTTPRoute>,
+    lkg_ns: &str,
+) -> usize {
+    let routes = &store.http_routes;
+    prune_routes(&descriptors::HTTP_ROUTE, store, routes, reader, lkg_ns)
+}
+
 impl PruneReaders {
     pub async fn wait_until_ready(
         &self,
@@ -204,13 +213,7 @@ impl PruneReaders {
         let mut pruned = 0;
         // Every kind is evicted through its descriptor's shared "object gone"
         // hook, events included, so dependents see the removal (#51).
-        pruned += prune_routes(
-            &descriptors::HTTP_ROUTE,
-            store,
-            &store.http_routes,
-            &self.http_routes,
-            lkg_ns,
-        );
+        pruned += prune_http_routes(store, &self.http_routes, lkg_ns);
         pruned += prune_with_descriptor(&descriptors::GATEWAY, store, &self.gateways, lkg_ns);
         if self.listener_set_ready.is_ready() {
             pruned += prune_with_descriptor(

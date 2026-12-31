@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use futures::StreamExt;
+use kube::core::{DeserializeGuard, error_boundary::InvalidObject};
 use kube::runtime::controller::{Action, Controller};
 use kube::runtime::reflector::{self, ObjectRef, Store};
 use kube::runtime::{WatchStreamExt, watcher};
@@ -691,6 +692,50 @@ pub fn is_not_found(err: &ReconcileError) -> bool {
     matches!(err, ReconcileError::Kube(e) if crate::status::api_code(e) == Some(404))
 }
 
+/// Turn an event for an object that this version may be unable to read, such as
+/// one with a value of a newer CRD, into an event for one that it can read. One
+/// unreadable object would otherwise make each list of its kind fail, so that the
+/// watch never becomes ready. A version that cannot be read is left out: the last
+/// one in `known`, if any, stays until the object is deleted. A list replaces
+/// what is known, so it gets that last one again.
+fn readable_event<K>(
+    event: watcher::Event<DeserializeGuard<K>>,
+    known: &Store<K>,
+) -> Option<watcher::Event<K>>
+where
+    K: Resource<DynamicType = ()> + Clone + 'static,
+{
+    let last_known = |unreadable: InvalidObject| {
+        let name = unreadable.metadata.name.as_deref().unwrap_or_default();
+        let mut key = ObjectRef::new(name);
+        key.namespace = unreadable.metadata.namespace;
+        let last = known.get(&key)?;
+        // Another object can have the name by now.
+        (last.meta().uid == unreadable.metadata.uid).then(|| K::clone(&last))
+    };
+    let report = |unreadable: &InvalidObject| {
+        log::error!(
+            "ignoring a version of {} {}/{} that cannot be read: {}",
+            K::kind(&()),
+            unreadable.metadata.namespace.as_deref().unwrap_or_default(),
+            unreadable.metadata.name.as_deref().unwrap_or_default(),
+            unreadable.error
+        );
+    };
+    Some(match event {
+        watcher::Event::Apply(object) => watcher::Event::Apply(object.0.inspect_err(report).ok()?),
+        watcher::Event::InitApply(object) => {
+            let object = object.0.inspect_err(report);
+            watcher::Event::InitApply(object.map_or_else(last_known, Some)?)
+        }
+        watcher::Event::Delete(object) => {
+            watcher::Event::Delete(object.0.map_or_else(last_known, Some)?)
+        }
+        watcher::Event::Init => watcher::Event::Init,
+        watcher::Event::InitDone => watcher::Event::InitDone,
+    })
+}
+
 fn tracked_watch<K>(
     client: &kube::Client,
 ) -> (
@@ -702,13 +747,22 @@ where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let (stream, ready) = track_reflector_ready(
-        reflector::reflector(
-            writer,
-            watcher(Api::<K>::all(client.clone()), watcher::Config::default()),
-        )
-        .default_backoff(),
-    );
+    let config = watcher::Config::default();
+    // The guard parses each object twice, so the core kinds, which do not gain
+    // values that this version cannot read, do without it.
+    let events = if K::group(&()) == "gateway.networking.k8s.io" {
+        let known = reader.clone();
+        watcher(Api::<DeserializeGuard<K>>::all(client.clone()), config)
+            .filter_map(move |event| {
+                let event = event.map(|event| readable_event(event, &known)).transpose();
+                futures::future::ready(event)
+            })
+            .left_stream()
+    } else {
+        watcher(Api::<K>::all(client.clone()), config).right_stream()
+    };
+    let (stream, ready) =
+        track_reflector_ready(reflector::reflector(writer, events).default_backoff());
     (reader, stream, ready)
 }
 
@@ -989,6 +1043,167 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Routes that this version supports in part, or cannot read at all, do not
+    /// keep the controller from seeing the others. What it knows of a route that
+    /// it can no longer read stays, also through another list, until that route
+    /// is gone.
+    #[tokio::test]
+    async fn an_unreadable_route_does_not_block_the_watch_of_its_kind() {
+        use crate::gateway_types::HTTPRoute;
+        use crate::store::HTTPRouteState;
+        use kube::client::Body;
+        use serde_json::json;
+
+        let route = |name: &str, uid: &str, spec: &serde_json::Value| {
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRoute",
+                "metadata": {
+                    "name": name, "namespace": "tenant", "uid": uid, "resourceVersion": "1"
+                },
+                "spec": spec
+            })
+        };
+        let filter = |filter: serde_json::Value| json!({"rules": [{"filters": [filter]}]});
+        let list = |version: &str, items: &[serde_json::Value]| {
+            json!({
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "HTTPRouteList",
+                "metadata": {"resourceVersion": version},
+                "items": items
+            })
+        };
+        let empty = json!({});
+        let unreadable = json!({"rules": "of a later version"});
+        let other_vendor = filter(json!({
+            "type": "ExtensionRef",
+            "extensionRef": {"group": "example.com", "kind": "Auth", "name": "x"}
+        }));
+        let new_type = filter(json!({"type": "New", "new": {}}));
+        let lists = [
+            list(
+                "10",
+                &[
+                    route("good", "a", &empty),
+                    route("changed", "b", &empty),
+                    route("omitted", "c", &empty),
+                    route("replaced", "d", &empty),
+                    route("other-vendor", "e", &other_vendor),
+                    route("new-type", "f", &new_type),
+                    route("unreadable", "g", &unreadable),
+                ],
+            ),
+            list(
+                "20",
+                &[
+                    route("good", "a", &unreadable),
+                    route("changed", "b", &unreadable),
+                    route("replaced", "other", &unreadable),
+                    route("other-vendor", "e", &other_vendor),
+                    route("new-type", "f", &new_type),
+                    route("unreadable", "g", &unreadable),
+                ],
+            ),
+        ];
+        // `good` becomes unreadable, and then the watch has to list again.
+        let expired =
+            json!({"kind": "Status", "status": "Failure", "reason": "Expired", "code": 410});
+        let changes = [
+            json!({"type": "MODIFIED", "object": route("good", "a", &unreadable)}),
+            json!({"type": "ERROR", "object": expired}),
+        ];
+        let deleted = [json!({"type": "DELETED", "object": route("good", "a", &unreadable)})];
+        let lines = |events: &[serde_json::Value]| -> String {
+            events.iter().map(|event| format!("{event}\n")).collect()
+        };
+        let watches = [lines(&changes), lines(&deleted)];
+        let listed = AtomicU64::new(0);
+        let api = tower::service_fn(move |req: http::Request<Body>| {
+            let query = req.uri().query().unwrap_or_default();
+            let body = if !query.contains("watch=true") {
+                let n = listed.fetch_add(1, Ordering::Relaxed);
+                lists.get(n as usize).map(|list| list.to_string())
+            } else if query.contains("resourceVersion=10") {
+                Some(watches[0].clone())
+            } else if query.contains("resourceVersion=20") {
+                Some(watches[1].clone())
+            } else {
+                None
+            };
+            async move {
+                match body {
+                    Some(body) => {
+                        let body = Body::from(body.into_bytes());
+                        Ok::<_, std::convert::Infallible>(http::Response::new(body))
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+        });
+        let client = kube::Client::new(api, "default");
+        let (routes, stream, ready) = tracked_watch::<HTTPRoute>(&client);
+        let mut stream = std::pin::pin!(stream);
+        let store = ConfigStore::new();
+        // After each list, what the store has once the routes are pruned.
+        let mut kept = Vec::new();
+        let events = async {
+            loop {
+                match stream.next().await.unwrap() {
+                    Ok(watcher::Event::InitDone) if kept.is_empty() => {
+                        for route in routes.state() {
+                            let state = HTTPRouteState {
+                                namespace: "tenant".into(),
+                                hostnames: vec![],
+                                parent_refs: vec![],
+                                rules: vec![],
+                                generation: 1,
+                                creation_timestamp: None,
+                            };
+                            let key = crate::store::NamespacedName {
+                                namespace: "tenant".into(),
+                                name: route.name_any(),
+                            };
+                            store.http_routes.insert(key, state);
+                        }
+                        kept.push(prune_and_name(&store, &routes));
+                    }
+                    Ok(watcher::Event::InitDone) => kept.push(prune_and_name(&store, &routes)),
+                    Ok(watcher::Event::Delete(route)) => break route.name_any(),
+                    _ => {}
+                }
+            }
+        };
+        let deleted = tokio::time::timeout(Duration::from_secs(10), events)
+            .await
+            .ok();
+        ready.wait_until_ready().await.unwrap();
+        assert_eq!(
+            kept,
+            [
+                "changed good new-type omitted other-vendor replaced",
+                "changed good new-type other-vendor",
+            ]
+        );
+        assert_eq!(deleted.as_deref(), Some("good"));
+        assert_eq!(
+            prune_and_name(&store, &routes),
+            "changed new-type other-vendor"
+        );
+    }
+
+    /// The HTTPRoutes in the store after those that `routes` lacks are pruned.
+    fn prune_and_name(
+        store: &ConfigStore,
+        routes: &Store<crate::gateway_types::HTTPRoute>,
+    ) -> String {
+        crate::prune::prune_http_routes(store, routes, "minkgw");
+        let mut names: Vec<_> = (store.http_routes.iter())
+            .map(|route| route.key().name.clone())
+            .collect();
+        names.sort();
+        names.join(" ")
+    }
 
     #[test]
     fn gone_map_removes_the_key_and_reports_it() {

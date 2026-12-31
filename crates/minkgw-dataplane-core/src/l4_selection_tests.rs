@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc::error::TryRecvError;
 
 /// The port of the listener in the configs. The test sockets have other ones.
 const PORT: u16 = 5000;
@@ -509,12 +510,13 @@ fn accept_pauses_at_the_limit_of_open_files() {
         tokio::time::sleep(ACCEPT_RETRY_DELAY * 3).await;
         let warnings = WARNINGS.load(Ordering::SeqCst);
         assert!((1..=4).contains(&warnings), "{warnings} accept errors");
-        assert!(accepted.try_recv().is_err());
+        assert_eq!(accepted.try_recv().unwrap_err(), TryRecvError::Empty);
 
         setrlimit(Resource::Nofile, limit).unwrap();
         tokio::time::timeout(LIMIT, accepted.recv())
             .await
-            .expect("accepted once the limit allows it");
+            .expect("accepted once the limit allows it")
+            .expect("the loop still runs");
     });
 }
 
