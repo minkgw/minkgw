@@ -720,8 +720,7 @@ pub struct HTTPRouteRetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
 
-    /// Gateway API duration between attempts. Accepted and stored; the
-    /// dataplane retries immediately (`HTTPRouteRetryBackoff` is not claimed).
+    /// Gateway API duration between attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff: Option<String>,
 }

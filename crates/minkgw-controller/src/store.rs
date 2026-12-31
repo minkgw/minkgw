@@ -3383,6 +3383,8 @@ pub struct HTTPRouteRuleState {
 pub struct RouteRetryState {
     pub codes: Vec<u16>,
     pub attempts: u32,
+    /// The time between two attempts.
+    pub backoff_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

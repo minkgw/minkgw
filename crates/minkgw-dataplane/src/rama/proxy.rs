@@ -321,6 +321,12 @@ impl StreamingBody for ClientBody {
     }
 }
 
+/// Wait before the next attempt, but not beyond the deadline of the request.
+async fn back_off(backoff: Duration, deadline: Option<Instant>) {
+    let left = deadline.map(|deadline| deadline.saturating_duration_since(clock::now()));
+    tokio::time::sleep(left.map_or(backoff, |left| backoff.min(left))).await;
+}
+
 /// An answer to a request whose body was not read to its end. The rest of the
 /// body would otherwise be parsed as the next request on this connection.
 fn unread_body_response(status: StatusCode) -> Response {
@@ -1284,6 +1290,9 @@ impl ProxyService {
         };
 
         let (mut response, response_deadline) = loop {
+            if retrying && retries_left < plan.max_retries && !plan.retry_backoff.is_zero() {
+                back_off(plan.retry_backoff, overall_deadline).await;
+            }
             let now = clock::now();
             let attempt_deadline = match minkgw_dataplane_core::plan::attempt_timeout(
                 overall_deadline,
@@ -2255,6 +2264,7 @@ mod tests {
             has_timeout: request_timeout.is_some() || backend_request_timeout.is_some(),
             max_retries,
             retry_codes: Arc::new(retry_codes),
+            retry_backoff: Duration::ZERO,
             max_request_body_bytes: 1024 * 1024,
             request_headers: HeaderMutations::default(),
             response_headers: HeaderMutations::default(),
@@ -2771,6 +2781,7 @@ mod tests {
                 backend_request_timeout: None,
                 cors: None,
                 retry_codes: Arc::new(Vec::new()),
+                retry_backoff: Duration::ZERO,
                 total_weight,
                 unresolved_filter,
                 route_hostname_specificity: 0,
@@ -3065,6 +3076,7 @@ mod tests {
             backend_request_timeout: None,
             cors: None,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             total_weight: 1,
             unresolved_filter: false,
             route_hostname_specificity: 0,
@@ -3232,6 +3244,7 @@ mod tests {
             backend_request_timeout: None,
             cors: None,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             total_weight: 1,
             unresolved_filter: false,
             route_hostname_specificity: 0,
@@ -3475,6 +3488,7 @@ mod tests {
             has_timeout: false,
             max_retries: 100,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             max_request_body_bytes: 1024 * 1024,
             request_headers: HeaderMutations::default(),
             response_headers: HeaderMutations::default(),
@@ -3531,6 +3545,7 @@ mod tests {
                 has_timeout: false,
                 max_retries: 100,
                 retry_codes: Arc::new(Vec::new()),
+                retry_backoff: Duration::ZERO,
                 max_request_body_bytes: 1024 * 1024,
                 request_headers: HeaderMutations::default(),
                 response_headers: HeaderMutations::default(),
@@ -3766,6 +3781,7 @@ mod tests {
             has_timeout: false,
             max_retries: 100,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             max_request_body_bytes: 1024 * 1024,
             request_headers: HeaderMutations::default(),
             response_headers: HeaderMutations::default(),
@@ -3851,6 +3867,7 @@ mod tests {
             has_timeout: false,
             max_retries: 100,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             max_request_body_bytes: 1024 * 1024,
             request_headers: HeaderMutations::default(),
             response_headers: HeaderMutations::default(),
@@ -4089,6 +4106,7 @@ mod tests {
             backend_request_timeout: None,
             cors: None,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             total_weight: 0,
             unresolved_filter: false,
             route_hostname_specificity: 0,

@@ -195,6 +195,7 @@ message!(RouteConfig {
     mirror_backends,
     listener_port,
     retry_codes,
+    retry_backoff_ms,
     listener_hostname,
     gateway_namespace,
     gateway_name,

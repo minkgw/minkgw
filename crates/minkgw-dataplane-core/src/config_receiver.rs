@@ -166,7 +166,65 @@ fn parse_match_type(match_type: &str, path: &str) -> Option<PathMatchType> {
                 None
             }
         },
-        _ => Some(PathMatchType::Prefix), // default
+        "" | "Prefix" => Some(PathMatchType::Prefix),
+        other => {
+            warn!("unknown path match type '{other}' for '{path}', skipping route");
+            None
+        }
+    }
+}
+
+/// What a route asks of a request besides its host and path.
+struct Conditions {
+    header_matches: Vec<HeaderMatchEntry>,
+    method_match: Option<http::Method>,
+    query_param_matches: Vec<QueryParamMatchEntry>,
+}
+
+impl Conditions {
+    /// Fails if a condition cannot be evaluated. Without it the route would match
+    /// more requests than it should.
+    fn parse(spec: &minkgw_types::RouteConfig) -> Result<Self, String> {
+        let expression = |match_type: &str, name: &str, value: &str| match match_type {
+            "" | "Exact" => Ok(None),
+            "RegularExpression" => regex::RegexBuilder::new(value)
+                .size_limit(64 * 1024)
+                .build()
+                .map(Some)
+                .map_err(|e| format!("invalid regex '{value}' for '{name}': {e}")),
+            other => Err(format!("unknown match type '{other}' for '{name}'")),
+        };
+        let header_matches = spec.header_matches.iter().map(|hm| {
+            let name = HeaderName::from_bytes(hm.name.as_bytes())
+                .map_err(|e| format!("invalid header match name '{}': {e}", hm.name))?;
+            let regex = expression(&hm.match_type, &hm.name, &hm.value)?;
+            Ok(HeaderMatchEntry {
+                name,
+                value: hm.value.clone(),
+                match_type: regex
+                    .map_or(HeaderMatchType::Exact, HeaderMatchType::RegularExpression),
+            })
+        });
+        let query_param_matches = spec.query_param_matches.iter().map(|qm| {
+            let regex = expression(&qm.match_type, &qm.name, &qm.value)?;
+            Ok(QueryParamMatchEntry {
+                name: qm.name.clone(),
+                value: qm.value.clone(),
+                match_type: regex.map_or(
+                    QueryParamMatchType::Exact,
+                    QueryParamMatchType::RegularExpression,
+                ),
+            })
+        });
+        let method_match = (!spec.method_match.is_empty())
+            .then(|| http::Method::from_bytes(spec.method_match.as_bytes()))
+            .transpose()
+            .map_err(|e| format!("invalid method '{}': {e}", spec.method_match))?;
+        Ok(Self {
+            header_matches: header_matches.collect::<Result<_, String>>()?,
+            method_match,
+            query_param_matches: query_param_matches.collect::<Result<_, String>>()?,
+        })
     }
 }
 
@@ -550,85 +608,17 @@ pub fn build_listener_buckets_from_proto_with_listeners(
             let port = spec.port as u16;
             let protocol = parse_protocol(&spec.protocol);
 
-            // Parse header matches from proto
-            let header_matches: Vec<HeaderMatchEntry> = spec
-                .header_matches
-                .iter()
-                .filter_map(|hm| {
-                    let name = match HeaderName::from_bytes(hm.name.as_bytes()) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            warn!("invalid header match name '{}': {}, skipping", hm.name, e);
-                            return None;
-                        }
-                    };
-                    let match_type = match hm.match_type.as_str() {
-                        "RegularExpression" => match regex::RegexBuilder::new(&hm.value)
-                            .size_limit(64 * 1024)
-                            .build()
-                        {
-                            Ok(re) => HeaderMatchType::RegularExpression(re),
-                            Err(e) => {
-                                warn!("invalid regex header '{}': {}, using exact", hm.value, e);
-                                HeaderMatchType::Exact
-                            }
-                        },
-                        _ => HeaderMatchType::Exact,
-                    };
-                    Some(HeaderMatchEntry {
-                        name,
-                        value: hm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
-
-            // Parse method match from proto
-            let method_match = if spec.method_match.is_empty() {
-                None
-            } else {
-                match http::Method::from_bytes(spec.method_match.as_bytes()) {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        warn!(
-                            "invalid method_match '{}': {}, ignoring",
-                            spec.method_match, e
-                        );
-                        None
-                    }
+            let Conditions {
+                header_matches,
+                method_match,
+                query_param_matches,
+            } = match Conditions::parse(spec) {
+                Ok(conditions) => conditions,
+                Err(why) => {
+                    warn!("skipping a route for host '{host}': {why}");
+                    continue;
                 }
             };
-
-            // Parse query param matches from proto (pre-compile regex at config time)
-            let query_param_matches: Vec<QueryParamMatchEntry> = spec
-                .query_param_matches
-                .iter()
-                .filter_map(|qm| {
-                    let match_type = match qm.match_type.as_str() {
-                        "RegularExpression" => {
-                            match regex::RegexBuilder::new(&qm.value)
-                                .size_limit(64 * 1024)
-                                .build()
-                            {
-                                Ok(re) => QueryParamMatchType::RegularExpression(re),
-                                Err(e) => {
-                                    warn!(
-                                        "invalid regex query param '{}': {}, skipping",
-                                        qm.value, e
-                                    );
-                                    return None;
-                                }
-                            }
-                        }
-                        _ => QueryParamMatchType::Exact,
-                    };
-                    Some(QueryParamMatchEntry {
-                        name: qm.name.clone(),
-                        value: qm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
 
             // Parse redirect from proto
             let redirect = spec.redirect.as_ref().map(|r| RedirectConfig {
@@ -778,6 +768,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                             .filter_map(|c| u16::try_from(*c).ok())
                             .collect(),
                     ),
+                    retry_backoff: Duration::from_millis(spec.retry_backoff_ms),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
                     unresolved_filter: spec.unresolved_filter,
@@ -7217,6 +7208,72 @@ mod tests {
             vec![500u16, 502, 503, 504],
             "out-of-range codes are dropped"
         );
+    }
+
+    /// A route with a condition that cannot be evaluated would match too much
+    /// without it.
+    #[test]
+    fn a_route_with_an_unusable_condition_matches_nothing() {
+        let header = |name: &str, value: &str, match_type: &str| RouteConfig {
+            header_matches: vec![minkgw_types::HeaderMatch {
+                name: name.into(),
+                value: value.into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        let query = |value: &str, match_type: &str| RouteConfig {
+            query_param_matches: vec![minkgw_types::QueryParamMatch {
+                name: "v".into(),
+                value: value.into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        let method = |method: &str| RouteConfig {
+            method_match: method.into(),
+            ..Default::default()
+        };
+        let path = |match_type: &str| RouteConfig {
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        for (conditions, usable) in [
+            (header("v", "1", ""), true),
+            (header("v", "1", "Exact"), true),
+            (header("v", "^1$", "RegularExpression"), true),
+            (header("v", "(1", "RegularExpression"), false),
+            (header("v", "1", "New"), false),
+            (header("not a name", "1", "Exact"), false),
+            (query("1", ""), true),
+            (query("1", "Exact"), true),
+            (query("^1$", "RegularExpression"), true),
+            (query("(1", "RegularExpression"), false),
+            (query("1", "New"), false),
+            (method("GET"), true),
+            (method("G T"), false),
+            (path("Prefix"), true),
+            (path("New"), false),
+        ] {
+            let route = RouteConfig {
+                host: "app.example.com".into(),
+                service_name: "app".into(),
+                port: 80,
+                ..conditions
+            };
+            let (hosts, _, _) = build_route_map_from_proto(std::slice::from_ref(&route));
+            let headers = http::HeaderMap::from_iter([(
+                HeaderName::from_static("v"),
+                HeaderValue::from_static("1"),
+            )]);
+            let matched = hosts
+                .get("app.example.com")
+                .and_then(|host| host.match_request("/", "GET", &headers, Some("v=1")));
+            assert_eq!(matched.is_some(), usable, "{route:?}");
+        }
     }
 
     #[test]

@@ -287,6 +287,7 @@ pub(super) fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
         backend_request_timeout: None,
         cors: None,
         retry_codes: Arc::new(Vec::new()),
+        retry_backoff: Duration::ZERO,
         total_weight: 0,
         unresolved_filter: false,
         route_hostname_specificity: 0,

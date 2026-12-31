@@ -304,6 +304,8 @@ pub struct PathRoute {
     /// HTTPRoute rule `retry.codes`: upstream statuses retried while
     /// `max_retries` attempts remain.
     pub retry_codes: Arc<Vec<u16>>,
+    /// The time between two attempts.
+    pub retry_backoff: Duration,
     // PERF-10: Pre-computed total weight for weighted backend selection
     pub total_weight: u32,
     pub unresolved_filter: bool,
@@ -1411,6 +1413,7 @@ pub fn build_route_map(
                 backend_request_timeout: None,
                 cors: None,
                 retry_codes: Arc::new(Vec::new()),
+                retry_backoff: Duration::ZERO,
                 total_weight: 0,
                 unresolved_filter: false,
                 external_auth_filters: Arc::new(Vec::new()),
@@ -1508,6 +1511,7 @@ pub mod test_support {
             backend_request_timeout: None,
             cors: None,
             retry_codes: Arc::new(Vec::new()),
+            retry_backoff: Duration::ZERO,
             total_weight: 0,
             unresolved_filter: false,
             external_auth_filters: Arc::new(Vec::new()),

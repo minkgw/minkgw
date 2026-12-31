@@ -2313,6 +2313,11 @@ fn compile_http_rule(
         .as_ref()
         .map(|r| (r.attempts, r.codes.iter().map(|c| u32::from(*c)).collect()))
         .unwrap_or_default();
+    let retry_backoff_ms = rule
+        .retry
+        .as_ref()
+        .and_then(|r| r.backoff_ms)
+        .unwrap_or_default();
 
     // Gateway API OR semantics: each match entry produces its own RouteConfig(s).
     // If there are no match entries, produce one RouteConfig with no match criteria.
@@ -2389,6 +2394,7 @@ fn compile_http_rule(
                 backend_request_timeout_ms,
                 max_retries,
                 retry_codes: retry_codes.clone(),
+                retry_backoff_ms,
                 cors: None,
                 unresolved_filter: true,
                 external_auth_filters: external_auth_filters.clone(),
@@ -2429,6 +2435,7 @@ fn compile_http_rule(
                 backend_request_timeout_ms,
                 max_retries,
                 retry_codes: retry_codes.clone(),
+                retry_backoff_ms,
                 cors: cors.clone(),
                 external_auth_filters: external_auth_filters.clone(),
                 ..Default::default()
@@ -2460,6 +2467,7 @@ fn compile_http_rule(
                 backend_request_timeout_ms,
                 max_retries,
                 retry_codes: retry_codes.clone(),
+                retry_backoff_ms,
                 cors: cors.clone(),
                 external_auth_filters: external_auth_filters.clone(),
                 ..Default::default()
@@ -2489,6 +2497,7 @@ fn compile_http_rule(
                     backend_request_timeout_ms,
                     max_retries,
                     retry_codes: retry_codes.clone(),
+                    retry_backoff_ms,
                     cors: cors.clone(),
                     external_auth_filters: external_auth_filters.clone(),
                     ..Default::default()
@@ -9021,6 +9030,7 @@ mod tests {
             route.rules[0].retry = Some(crate::store::RouteRetryState {
                 codes: vec![500, 502, 503, 504],
                 attempts: 2,
+                backoff_ms: None,
             });
             store.http_routes.insert(key, route);
         }

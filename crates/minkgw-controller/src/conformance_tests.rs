@@ -3680,7 +3680,11 @@ mod tests {
             }],
             request_timeout_ms: None,
             backend_request_timeout_ms: None,
-            retry: Some(crate::store::RouteRetryState { codes, attempts }),
+            retry: Some(crate::store::RouteRetryState {
+                codes,
+                attempts,
+                backoff_ms: None,
+            }),
         };
         store.http_routes.insert(
             NamespacedName {
@@ -6979,6 +6983,7 @@ mod tests {
                     retry: Some(RouteRetryState {
                         codes: vec![500, 502, 503, 504],
                         attempts: 0,
+                        backoff_ms: None,
                     }),
                 }],
                 generation: 1,

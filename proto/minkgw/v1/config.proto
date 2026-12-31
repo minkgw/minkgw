@@ -194,6 +194,9 @@ message RouteConfig {
   // (up to max_retries more attempts) before the response is passed through.
   repeated uint32 retry_codes = 35;
 
+  // HTTPRoute rule `retry.backoff`: the time between two attempts (0 = none).
+  uint64 retry_backoff_ms = 49;
+
   // Listener's hostname restriction used by this route (for GatewayHTTPListenerIsolation).
   // "" = empty-hostname listener (catch-all). "*.example.com" = wildcard listener.
   // Exact hostname otherwise. Used to scope which routes are eligible for a request

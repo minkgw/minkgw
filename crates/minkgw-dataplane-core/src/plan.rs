@@ -368,6 +368,7 @@ pub struct Forward {
     pub has_timeout: bool,
     pub max_retries: u32,
     pub retry_codes: Arc<Vec<u16>>,
+    pub retry_backoff: Duration,
     /// Request body limit.
     pub max_request_body_bytes: u64,
     pub request_headers: HeaderMutations,
@@ -882,6 +883,7 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         has_timeout,
         max_retries: pr.max_retries,
         retry_codes: Arc::clone(&pr.retry_codes),
+        retry_backoff: pr.retry_backoff,
         max_request_body_bytes,
         request_headers,
         response_headers,

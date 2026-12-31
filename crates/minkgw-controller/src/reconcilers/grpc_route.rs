@@ -4,7 +4,9 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
 use super::http_route::bind_to_parents;
-use super::{ReconcileContext, ReconcileError, is_reference_allowed, is_supported_regex};
+use super::{
+    ReconcileContext, ReconcileError, Unsupported, is_reference_allowed, is_supported_regex,
+};
 use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
 use crate::route_budget::{ROUTE_TOO_LARGE, limit_rules, listener_hostname_pairs};
 use crate::status;
@@ -109,50 +111,6 @@ impl GRPCRouteMatchState {
                 .headers
                 .iter()
                 .all(|(_, value, kind)| !regex(kind) || is_supported_regex(value))
-    }
-}
-
-/// What of a GRPCRoute is not supported, by the index of the rule.
-#[derive(Default)]
-struct Unsupported {
-    /// All matches are left out, or a filter turns each request into an error.
-    rules: Vec<usize>,
-    /// Some matches are left out.
-    matches: Vec<usize>,
-    /// No copies are sent.
-    mirrors: Vec<usize>,
-}
-
-impl Unsupported {
-    /// A message for the status, or `None` if everything is supported.
-    fn message(&self) -> Option<String> {
-        let list = |rules: &[usize]| {
-            let rules: Vec<_> = rules.iter().map(usize::to_string).collect();
-            rules.join(", ")
-        };
-        let parts = [
-            (
-                &self.rules,
-                "Dropped Rule(s)",
-                "a match or filter is not supported; requests for such a filter get an error",
-            ),
-            (
-                &self.matches,
-                "Dropped matches of Rule(s)",
-                "their type or regular expression is not supported",
-            ),
-            (
-                &self.mirrors,
-                "Ignored RequestMirror of Rule(s)",
-                "it is not supported for GRPCRoute",
-            ),
-        ];
-        let parts: Vec<_> = parts
-            .iter()
-            .filter(|(rules, ..)| !rules.is_empty())
-            .map(|(rules, what, why)| format!("{what} [{}]: {why}", list(rules)))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join(". "))
     }
 }
 

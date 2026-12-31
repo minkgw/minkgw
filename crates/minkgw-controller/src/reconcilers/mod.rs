@@ -49,6 +49,50 @@ pub(crate) fn is_supported_regex(pattern: &str) -> bool {
         .is_ok()
 }
 
+/// What of a route is not supported, by the index of the rule.
+#[derive(Default)]
+pub(crate) struct Unsupported {
+    /// All matches are left out, or a filter turns each request into an error.
+    pub rules: Vec<usize>,
+    /// Some matches are left out.
+    pub matches: Vec<usize>,
+    /// No copies are sent.
+    pub mirrors: Vec<usize>,
+}
+
+impl Unsupported {
+    /// A message for the status, or `None` if everything is supported.
+    pub fn message(&self) -> Option<String> {
+        let list = |rules: &[usize]| {
+            let rules: Vec<_> = rules.iter().map(usize::to_string).collect();
+            rules.join(", ")
+        };
+        let parts = [
+            (
+                &self.rules,
+                "Dropped Rule(s)",
+                "a match or filter is not supported; requests for such a filter get an error",
+            ),
+            (
+                &self.matches,
+                "Dropped matches of Rule(s)",
+                "their type or regular expression is not supported",
+            ),
+            (
+                &self.mirrors,
+                "Ignored RequestMirror of Rule(s)",
+                "it is not supported for GRPCRoute",
+            ),
+        ];
+        let parts: Vec<_> = parts
+            .iter()
+            .filter(|(rules, ..)| !rules.is_empty())
+            .map(|(rules, what, why)| format!("{what} [{}]: {why}", list(rules)))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(". "))
+    }
+}
+
 /// True when the parent a route names is one of ours: a Gateway (or ListenerSet)
 /// this controller has accepted into the store. Routes get a `status.parents`
 /// entry only for those; a parent that belongs to another implementation, or
