@@ -576,6 +576,7 @@ If the route count is 0 or lower than expected:
 - Check that the Gateway's listeners match the route's hostnames and ports.
 - Check the route's status conditions for `Accepted` and `ResolvedRefs`.
 - If using cross-namespace references, ensure a ReferenceGrant exists in the target namespace.
+- A route with `Accepted=False`, the reason `UnsupportedValue` and the message "Route is too large" needs more than 4 MiB, or 16 MiB in the memory of the controller, when its filters and backends are copied for each match and hostname. Many short header values take little of the first and much of the second. Split the route, or set fewer or shorter headers. If the controller logs that the routes of a Gateway need more than 40 MiB, or 64 MiB in memory, move some of them to another Gateway: the newest ones are answered with an error. If even those errors need too much room, whole hostnames get them, also for older routes. The log names some of these hostnames.
 
 Deletions are evicted from the ConfigStore as the watch reports them; a pruning task (every 120 seconds) is the safety net. If you see routes disappearing, check whether the underlying Kubernetes resources actually exist:
 

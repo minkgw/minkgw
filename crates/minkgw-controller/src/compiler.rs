@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
@@ -12,9 +12,10 @@ use minkgw_types::*;
 
 use crate::reconcilers::listener_set::ListenerClaims;
 use crate::reconcilers::policy_common::is_policy_winner;
+use crate::route_budget::GatewayBudgets;
 use crate::store::{
-    ConfigStore, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState, L4RouteState,
-    NamespacedName, ParentKind, RouteKind, ServiceKey, TLSRouteState,
+    ConfigStore, GRPCRouteState, GatewayState, HTTPFilterState, HTTPRouteRuleState, HTTPRouteState,
+    L4RouteState, NamespacedName, ParentKind, RouteKind, ServiceKey, TLSRouteState,
 };
 
 /// The Gateway a parentRef ultimately belongs to: the Gateway itself, or the
@@ -663,7 +664,7 @@ fn compile_parents(
             b.creation_timestamp.as_ref(),
         )
     });
-    let mut grpc_routes: Vec<(NamespacedName, _)> = store
+    let mut grpc_routes: Vec<(NamespacedName, GRPCRouteState)> = store
         .grpc_routes
         .iter()
         .map(|e| (e.key().clone(), e.value().clone()))
@@ -822,7 +823,11 @@ fn compile_parents(
     // NOTE: Routes with unresolved backend refs (resolved_refs=false) are still
     // compiled. An invalid backend keeps its weight with an empty target, so the
     // data plane answers its share of the requests with HTTP 500.
-    for (_, hr) in &http_routes {
+    let mut compile_http_route = |route_key: &NamespacedName,
+                                  hr: &HTTPRouteState,
+                                  routes: &mut Vec<RouteConfig>,
+                                  backend_keys: &mut HashSet<ServiceKey>,
+                                  budgets: &mut GatewayBudgets| {
         let route_fails_closed = hr.rules.iter().any(rule_fails_closed);
         // Track backend keys and cross-namespace namespace mapping ONCE per
         // HTTPRoute, regardless of how many listeners it binds to. Otherwise
@@ -938,14 +943,12 @@ fn compile_parents(
                 // hostname when the route has no hostnames, or "*" when both
                 // are unrestricted), paired with the originating route hostname
                 // for `GatewayRouteHostnameIntersectionPrecedence`.
-                let effective_hosts = compute_effective_hostnames_with_source(
-                    std::slice::from_ref(&listener.hostname),
-                    &hr.hostnames,
-                );
+                let effective_hosts = effective_hostnames(listener, &hr.hostnames);
                 if effective_hosts.is_empty() {
                     continue;
                 }
 
+                let first = routes.len();
                 for rule in &hr.rules {
                     if !parent_ref.accepted && !rule_fails_closed(rule) {
                         continue;
@@ -962,7 +965,7 @@ fn compile_parents(
                         &listener_hostname_str,
                         store,
                         &hr.namespace,
-                        &mut backend_keys,
+                        backend_keys,
                     );
                     for rc in base_configs.iter_mut() {
                         rc.gateway_namespace = owner_ns.clone();
@@ -1052,13 +1055,22 @@ fn compile_parents(
                         }
                     }
                 }
+                let gateway = NamespacedName {
+                    namespace: owner_ns,
+                    name: owner_name,
+                };
+                budgets.add(routes, first, gateway, route_key);
             }
         }
-    }
+    };
 
     // Compile Routes from gRPC routes. Same per-(parent_ref, listener) model
     // as HTTP so each compiled RouteConfig carries its listener's hostname.
-    for (_, gr) in &grpc_routes {
+    let compile_grpc_route = |route_key: &NamespacedName,
+                              gr: &GRPCRouteState,
+                              routes: &mut Vec<RouteConfig>,
+                              backend_keys: &mut HashSet<ServiceKey>,
+                              budgets: &mut GatewayBudgets| {
         // Track backend keys ONCE per GRPCRoute
         for rule in &gr.rules {
             if has_unresolved_extension_ref(&rule.filters) {
@@ -1089,7 +1101,12 @@ fn compile_parents(
             }
         }
 
-        for parent_ref in gr.parent_refs.iter().filter(|pr| pr.accepted) {
+        // A route that is too large is not accepted, but its rules still deny.
+        for parent_ref in gr
+            .parent_refs
+            .iter()
+            .filter(|pr| pr.accepted || pr.reject_reason.as_deref() == Some("UnsupportedValue"))
+        {
             let parent_key = NamespacedName {
                 namespace: parent_ref.gateway_namespace.clone(),
                 name: parent_ref.gateway_name.clone(),
@@ -1157,14 +1174,12 @@ fn compile_parents(
                     &ls_map,
                 );
 
-                let effective_hosts = compute_effective_hostnames_with_source(
-                    std::slice::from_ref(&listener.hostname),
-                    &gr.hostnames,
-                );
+                let effective_hosts = effective_hostnames(listener, &gr.hostnames);
                 if effective_hosts.is_empty() {
                     continue;
                 }
 
+                let first = routes.len();
                 for rule in &gr.rules {
                     let rule_unresolved = has_unresolved_extension_ref(&rule.filters);
                     let request_headers = if rule_unresolved {
@@ -1397,9 +1412,42 @@ fn compile_parents(
                         }
                     }
                 }
+                let gateway = NamespacedName {
+                    namespace: owner_ns,
+                    name: owner_name,
+                };
+                budgets.add(routes, first, gateway, route_key);
             }
         }
+    };
+
+    // The budget of a Gateway goes to its oldest routes of both kinds. Where two
+    // of them match alike, the HTTPRoute comes first.
+    let mut budgets = GatewayBudgets::default();
+    let mut routes_of_grpc = Vec::new();
+    let mut grpc_routes = grpc_routes.iter().peekable();
+    for http in http_routes.iter().map(Some).chain([None]) {
+        while let Some((key, route)) = grpc_routes.next_if(|(key, route)| {
+            http.is_none_or(|(http_key, http_route)| {
+                let created = route.creation_timestamp.as_ref();
+                let http_created = http_route.creation_timestamp.as_ref();
+                cmp_route_age(key, created, http_key, http_created).is_lt()
+            })
+        }) {
+            compile_grpc_route(
+                key,
+                route,
+                &mut routes_of_grpc,
+                &mut backend_keys,
+                &mut budgets,
+            );
+        }
+        if let Some((key, route)) = http {
+            compile_http_route(key, route, &mut routes, &mut backend_keys, &mut budgets);
+        }
     }
+    routes.append(&mut routes_of_grpc);
+    budgets.close_hostnames(&mut routes);
 
     // Override backend protocol based on Service appProtocol.
     // This handles kubernetes.io/h2c and kubernetes.io/ws from backendRefs.
@@ -1856,6 +1904,18 @@ fn cmp_route_age(
     }
     .then_with(|| a_key.namespace.cmp(&b_key.namespace))
     .then_with(|| a_key.name.cmp(&b_key.name))
+}
+
+/// The hostnames that a listener serves for a route, each with the hostname of
+/// the route that it comes from.
+pub(crate) fn effective_hostnames(
+    listener: &crate::store::ListenerState,
+    route_hostnames: &[String],
+) -> Vec<(String, String)> {
+    compute_effective_hostnames_with_source(
+        std::slice::from_ref(&listener.hostname),
+        route_hostnames,
+    )
 }
 
 /// Shared helper: compute effective hostnames by intersecting route hostnames

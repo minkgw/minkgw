@@ -27,6 +27,19 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
     })
 }
 
+/// The part of `whole` for the data planes of `gateway`. Nothing else is copied,
+/// because the whole config can be many times larger.
+fn config_for(whole: &CompiledConfig, gateway: &NamespacedName) -> CompiledConfig {
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::SendWholeConfig.is_active() {
+        return whole.clone();
+    }
+    if whole.version == 0 {
+        return whole.clone();
+    }
+    crate::compiler::scope_config(whole, &gateway.namespace, &gateway.name)
+}
+
 pub struct ConfigServer {
     pub tx: watch::Sender<CompiledConfig>,
     pub store: Arc<ConfigStore>,
@@ -283,33 +296,21 @@ impl ConfigDistribution for ConfigServer {
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         let withheld_before = store.is_gateway_withheld(&gateway);
-                        let cfg = rx.borrow_and_update().clone();
+                        let config = {
+                            let whole = rx.borrow_and_update();
+                            (whole.version == 0 || !withheld_before)
+                                .then(|| config_for(&whole, &gateway))
+                        };
                         let withheld_after = store.is_gateway_withheld(&gateway);
-                        if cfg.version == 0 {
-                            Step::Yield(Box::new(cfg))
-                        } else if !withheld_before && !withheld_after {
-                            if rx.has_changed().unwrap_or(false) {
-                                Step::Continue
-                            } else {
-                                let scoped = crate::compiler::scope_config(
-                                    &cfg,
-                                    &gateway.namespace,
-                                    &gateway.name,
-                                );
-                                #[cfg(all(test, not(coverage)))]
-                                let scoped = if Mutation::SendWholeConfig.is_active() {
-                                    cfg
-                                } else {
-                                    scoped
-                                };
-                                Step::Yield(Box::new(scoped))
+                        match config {
+                            Some(cfg) if cfg.version == 0 => Step::Yield(Box::new(cfg)),
+                            Some(cfg) if !withheld_after && !rx.has_changed().unwrap_or(false) => {
+                                Step::Yield(Box::new(cfg))
                             }
-                        } else if !withheld_after {
-                            // Released between withheld_before and withheld_after; re-loop to borrow
-                            // the freshly published snapshot.
-                            Step::Continue
-                        } else {
-                            tokio::select! {
+                            // Changed or released in the meantime; re-loop to borrow the
+                            // freshly published snapshot.
+                            _ if !withheld_after => Step::Continue,
+                            _ => tokio::select! {
                                 _ = &mut notified => Step::Continue,
                                 res = rx.changed() => {
                                     if res.is_err() {
@@ -318,7 +319,7 @@ impl ConfigDistribution for ConfigServer {
                                         Step::Continue
                                     }
                                 }
-                            }
+                            },
                         }
                     } else if rx.changed().await.is_err() {
                         Step::Stop

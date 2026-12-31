@@ -25,6 +25,8 @@ mod reserved_port_tests;
 pub mod rollout;
 #[cfg(test)]
 mod route_admission_tests;
+mod route_budget;
+mod route_size;
 pub mod shutdown;
 pub mod status;
 pub mod store;

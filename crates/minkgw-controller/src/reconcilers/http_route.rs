@@ -19,6 +19,7 @@ use super::{ReconcileContext, ReconcileError, hostname_matches, is_reference_all
 use crate::gateway_types::{
     HTTPBackendRef, HTTPRoute, HTTPRouteFilterCRD, HTTPRouteMatchCRD, ParentReference,
 };
+use crate::route_budget::{ROUTE_TOO_LARGE, limit_rules, listener_hostname_pairs};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, HTTPFilterState, HTTPRouteMatchState, HTTPRouteRuleState,
@@ -1024,10 +1025,13 @@ pub async fn reconcile_http_route(
     // Update resolved_refs on accepted parent refs based on backend resolution.
     // If all rules have an unsupported filter, set Accepted=False/UnsupportedValue;
     // when valid sibling rules exist, keep Accepted=True and surface PartiallyInvalid.
+    let pairs =
+        listener_hostname_pairs(RouteKind::Http, &parent_refs, namespace, &hostnames, store);
+    let too_large = limit_rules(&mut rules, pairs);
     for pref in &mut parent_refs {
         if pref.accepted {
             pref.resolved_refs = all_rules_resolved;
-            if is_fully_invalid {
+            if too_large || is_fully_invalid {
                 pref.accepted = false;
                 pref.reject_reason =
                     Some(rule_accepted_err.unwrap_or("UnsupportedValue").to_string());
@@ -1105,6 +1109,8 @@ pub async fn reconcile_http_route(
                 "Route accepted by parent Gateway"
             } else if reject_reason == "NoMatchingListenerHostname" {
                 "Route hostname does not match any listener hostname"
+            } else if too_large && reject_reason == "UnsupportedValue" {
+                ROUTE_TOO_LARGE
             } else if reject_reason == "UnsupportedValue" {
                 "One or more route filters have an unsupported configuration"
             } else {

@@ -6,6 +6,7 @@
 use super::http_route::bind_to_parents;
 use super::{ReconcileContext, ReconcileError, is_reference_allowed};
 use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
+use crate::route_budget::{ROUTE_TOO_LARGE, limit_rules, listener_hostname_pairs};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, GRPCRouteMatchState, GRPCRouteRuleState, GRPCRouteState,
@@ -291,8 +292,20 @@ pub fn reconcile_grpc_route_inner(
     }
 
     // Update resolved_refs on parent_refs based on backend/filter resolution
+    let pairs = listener_hostname_pairs(
+        RouteKind::Grpc,
+        &parent_refs,
+        namespace,
+        &route.spec.hostnames,
+        store,
+    );
+    let too_large = limit_rules(&mut rules, pairs);
     for pref in &mut parent_refs {
         pref.resolved_refs = all_refs_resolved;
+        if too_large && pref.accepted {
+            pref.accepted = false;
+            pref.reject_reason = Some("UnsupportedValue".to_string());
+        }
     }
 
     let key = NamespacedName {
@@ -377,6 +390,8 @@ pub async fn reconcile_grpc_route(
                     "Route accepted by parent Gateway"
                 } else if reject_reason == "NoMatchingListenerHostname" {
                     "Route hostname does not match any listener hostname"
+                } else if reject_reason == "UnsupportedValue" {
+                    ROUTE_TOO_LARGE
                 } else {
                     "Route not allowed by listener"
                 },
