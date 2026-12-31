@@ -24,6 +24,9 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
+      # kube uses the types of one k8s-openapi release, so neither builds alone.
+      kubernetes:
+        patterns: ["kube", "k8s-openapi"]
       crates:
         update-types: [minor, patch]
   - package-ecosystem: docker
