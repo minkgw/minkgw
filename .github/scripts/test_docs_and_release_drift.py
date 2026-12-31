@@ -588,6 +588,70 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             "ci-checks.yml publish-badges queue: max concurrency block",
         )
 
+    def test_release_images_use_pinned_base_images_and_crates_and_no_shared_cache(self) -> None:
+        """The packages that the builder installs come from Alpine's repositories and are not pinned."""
+        workflow = self._read(".github", "workflows", "release.yml")
+        self.assertIsNone(re.search(r"cache-from|cache-to|/cache@|rust-cache", workflow))
+        for component in ("controller", "dataplane"):
+            name = f"Dockerfile.{component}"
+            dockerfile = self._read("deploy", "docker", name)
+            images = re.findall(r"^(?:# syntax=|FROM )(\S+)", dockerfile, re.M)
+            self.assertEqual(len(images), 3, f"{name}: {images}")
+            self.assertEqual(images.pop(), "scratch", name)
+            for image in images:
+                self.assertRegex(image, r"@sha256:[0-9a-f]{64}$", name)
+            builds = re.findall(r"cargo build\b[^&\\]*", dockerfile)
+            self.assertEqual(len(builds), 1, name)
+            self.assertIn(" --locked ", builds[0], name)
+        dependabot = self._read(".github", "dependabot.yml")
+        ecosystems = re.findall(r"package-ecosystem: (\S+)", dependabot)
+        self.assertEqual(ecosystems, ["github-actions", "cargo", "docker"])
+
+    def test_releases_come_only_from_main_or_a_release_branch(self) -> None:
+        import subprocess
+        import tempfile
+
+        script = os.path.join(REPO_ROOT, ".github", "scripts", "check-release-commit.sh")
+        workflow = self._read(".github", "workflows", "release.yml")
+        verify = workflow.split("\n  verify:\n", 1)[1].split("\n  images:\n", 1)[0]
+        self._assert_contains(verify, "fetch-depth: 0", "release.yml verify")
+        self._assert_contains(verify, "run: .github/scripts/check-release-commit.sh", "release.yml verify")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, clone = os.path.join(tmp, "origin"), os.path.join(tmp, "clone")
+
+            def git(directory: str, *args: str) -> None:
+                identity = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+                subprocess.run(["git", *identity, *args], cwd=directory, check=True, capture_output=True)
+
+            def commit(branch: str, *start: str) -> None:
+                git(origin, "checkout", "-q", "-b", branch, *start)
+                git(origin, "commit", "-q", "--allow-empty", "-m", branch)
+                git(origin, "tag", f"on-{branch}")
+
+            os.mkdir(origin)
+            git(origin, "init", "-q")
+            commit("main")
+            commit("release-0.8", "main")
+            commit("feature", "main")
+            commit("prerelease-0.8", "main")
+            commit("release-next", "main")
+            git(origin, "checkout", "-q", "main")
+            git(origin, "commit", "-q", "--allow-empty", "-m", "later")
+            git(tmp, "clone", "-q", origin, clone)
+            # A local branch says nothing about the remote one.
+            git(clone, "branch", "release-9.9", "on-feature")
+            for tag, allowed in (
+                ("on-main", True),
+                ("on-release-0.8", True),
+                ("on-feature", False),
+                ("on-prerelease-0.8", False),
+                ("on-release-next", False),
+            ):
+                git(clone, "checkout", "-q", tag)
+                result = subprocess.run([script], cwd=clone, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode == 0, allowed, f"{tag}: {result.stdout}{result.stderr}")
+
     def test_release_notes_extractor_and_workflow_wiring(self) -> None:
         import subprocess
         import sys

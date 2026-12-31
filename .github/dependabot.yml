@@ -1,15 +1,39 @@
-# The workflows pin actions to commits, so updates need a pull request.
+# Everything here is pinned, so updates need a pull request: the actions to
+# commits, the crates in Cargo.lock, and the images of the release to digests.
+# The cooldown leaves time for a compromised release to be noticed. It does not
+# delay security updates.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    # Leaves time for a compromised release to be noticed.
     cooldown:
       default-days: 7
     commit-message:
       prefix: "chore(ci)"
     groups:
       actions:
+        patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      crates:
+        update-types: [minor, patch]
+  - package-ecosystem: docker
+    directory: /deploy/docker
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore(docker)"
+    groups:
+      images:
         patterns: ["*"]

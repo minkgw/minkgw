@@ -9,7 +9,11 @@
 # signed and attested. The `publish` job sets the public tags only when all of
 # that has succeeded, so a failure leaves `latest` as it was. A preflight
 # `verify` job checks that the tag matches `Chart.yaml`, workspace crates,
-# `Cargo.lock`, `CHANGELOG.md`, and docs before any images are built.
+# `Cargo.lock`, `CHANGELOG.md`, and docs, and that its commit is on `main` or a
+# release branch, before any images are built.
+#
+# The builds use no cache of GitHub Actions: other workflows can write to it, and
+# what they put there would be signed as a part of the release.
 #
 # The images and the chart are signed with cosign (keyless: the identity is this
 # workflow at the tag) and have a build provenance attestation. Each image has
@@ -36,6 +40,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # All branches, for the next step.
+      - name: Verify that the commit is on main or a release branch
+        run: .github/scripts/check-release-commit.sh
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
@@ -135,8 +143,6 @@ jobs:
           # manifest list. The `manifests` job attests the build instead.
           provenance: false
           outputs: type=image,name=${{ env.IMAGE_NS }}/${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }},mode=max
       - name: Attest the SBOM
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
