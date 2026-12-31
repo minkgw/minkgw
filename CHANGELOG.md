@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+> **Check before the upgrade,** because these now behave differently:
+> - **Paths with dot segments or encoded letters:** the backend gets `/public/../admin` as `/admin` and `/%7Euser` as `/~user`. Nothing else in a path is changed for the backend: `//`, `%2F` and `%2B` stay as sent.
+> - **Regular expressions for paths** are matched against the path with repeated slashes joined and characters such as `%40` (`@`) decoded. An expression that looks for `//` or `%40` no longer matches.
+> - **Encoded slashes:** a request with `%2F`, `%5C` or `\` in its path is answered with `400` if it would get another route, or none, with a plain slash in that place, or if that makes a `.` or `..` a segment of its own, as in `/public%2F..%2Fadmin`. This can affect routes like `/files/[^/]+/raw` that expect `%2F` in a parameter. A request that gets the same route either way, such as `/projects/group%2Fname` with a route for `/projects`, is forwarded as before.
+
 ### Security
 
 - **A less specific listener served the hostname of a rejected listener without its `ExternalAuth` filter:** if a listener with such a filter was rejected, for example because the filter names a protocol that is not supported, and another listener of the port covered its hostname with a wildcard or without a hostname, requests for the hostname went to the routes of that listener, without authorization. The rejected listener now keeps its hostname, and answers with an error. This also applies to a `ListenerSet` listener whose filter is valid and that was rejected for another reason, such as a certificate that it may not use.
@@ -14,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A few hundred connections could stop the dataplane from accepting more:** it ran with the soft limit of open files that the container runtime gives it, often 1024, although its own limits are far higher. At the limit it also retried without a pause, which took a CPU and wrote hundreds of thousands of log lines per second. The dataplane now raises the soft limit to the hard limit when it starts, and pauses for 250 ms after such an error.
 - **Clients that started a TLS handshake and stalled could slow down all listeners:** the dataplane parsed the start of the ClientHello again every few milliseconds although nothing new had arrived. It now does so only for new bytes, and at most once per millisecond.
 - **One `HTTPRoute` could keep the controller from becoming ready:** the controller could not read a route with an `ExtensionRef` filter, and with it no `HTTPRoute` in the cluster, even if the route belonged to the Gateway of another implementation. After its next start it never became ready, and no Gateway got new configuration. Such a route is now read, and reports `ResolvedRefs=False` with reason `InvalidKind`; requests for the rule or `backendRef` with the filter get an error. A filter of a type that minkgw does not know, from a newer version of the Gateway API, is reported as `UnsupportedValue`. Any other Gateway API object that the controller cannot read is logged, the last version that it read stays in use, and the object no longer blocks the others of its kind.
+- **Another spelling of a path could avoid the `ExternalAuth` filter of its route:** with a filter on the route for `/admin` and none on the one for `/`, requests for `/%61dmin`, `/./admin`, `/public/../admin` and `//admin` got the route for `/`, and most backends take them for `/admin`. The same goes for routes that keep clients away from a path in another way. Filters of a listener were not affected. All spellings now get the same route, and the authorization server is asked about the path that the backend gets.
 
 ### Fixed
 

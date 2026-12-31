@@ -768,7 +768,13 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                         Some(mt) => mt,
                         None => continue, // skip routes with invalid regex
                     };
-                    let route = make_route(Arc::from(pr.path.as_str()), mt);
+                    let path = match mt {
+                        PathMatchType::Exact | PathMatchType::Prefix => {
+                            crate::request_path::matching_path(&pr.path)
+                        }
+                        PathMatchType::RegularExpression(_) => pr.path.as_str().into(),
+                    };
+                    let route = make_route(Arc::from(path), mt);
                     match route.match_type {
                         PathMatchType::Exact => exact_rules.push(route),
                         PathMatchType::Prefix => prefix_rules.push(route),
@@ -10063,6 +10069,118 @@ mod tests {
             ),
             "empty TLS listener on port 9443 must reject without shadowing 443 or 8443"
         );
+    }
+
+    /// All spellings of a path get the route of that path, however the route
+    /// itself spells it. The rewrite keeps what follows the prefix.
+    #[tokio::test]
+    async fn routes_match_every_spelling_of_their_path() {
+        let rule = |path: &str, match_type: &str, service: &str| RouteConfig {
+            host: "*".to_string(),
+            listener_port: 80,
+            paths: vec![PathRule {
+                path: path.to_string(),
+                match_type: match_type.to_string(),
+            }],
+            service_namespace: "default".to_string(),
+            service_name: service.to_string(),
+            port: 80,
+            url_rewrite: (match_type == "Prefix" && path != "/").then(|| {
+                minkgw_types::UrlRewriteFilter {
+                    path: "/new".to_string(),
+                    path_type: "ReplacePrefixMatch".to_string(),
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        };
+        let services = ["open", "admin", "exact", "custom", "accent", "regex"];
+        let config = minkgw_types::CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            listeners: vec![minkgw_types::Listener {
+                name: "http".to_string(),
+                port: 80,
+                protocol: "HTTP".to_string(),
+                ..Default::default()
+            }],
+            routes: vec![
+                rule("/", "Prefix", "open"),
+                rule("/admin", "Prefix", "admin"),
+                rule("/one/exact", "Exact", "exact"),
+                rule("/v1/items%3adelete", "Prefix", "custom"),
+                rule("/caf%c3%a9", "Prefix", "accent"),
+                rule("/files/[^/]+/raw", "RegularExpression", "regex"),
+            ],
+            backends: services
+                .map(|service| BackendGroup {
+                    service_namespace: "default".to_string(),
+                    service_name: service.to_string(),
+                    port: 80,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".to_string(),
+                        port: 80,
+                    }],
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let state = empty_proxy_state();
+        apply_config(config, &state).unwrap();
+        let snap = state.snapshot.load();
+        let metrics = crate::metrics::shared_metrics();
+        let headers = http::HeaderMap::new();
+        for (sent, want) in [
+            ("/admin/x", Ok(("admin", Some("/new/x")))),
+            ("/%61dmin/x", Ok(("admin", Some("/new/x")))),
+            ("/./admin/x", Ok(("admin", Some("/new/x")))),
+            ("/open/../admin/x", Ok(("admin", Some("/new/x")))),
+            ("//admin//x%2By", Ok(("admin", Some("/new//x%2By")))),
+            ("/one//exact", Ok(("exact", None))),
+            ("/one/exac%74", Ok(("exact", None))),
+            ("/one/exact/", Ok(("open", None))),
+            ("/v1/items:delete/x", Ok(("custom", Some("/new/x")))),
+            ("/v1/items%3Adelete/x", Ok(("custom", Some("/new/x")))),
+            ("/caf%C3%A9/x", Ok(("accent", Some("/new/x")))),
+            ("/caf%c3%a9/x", Ok(("accent", Some("/new/x")))),
+            ("/files/a//raw", Ok(("regex", None))),
+            ("/administrator", Ok(("open", None))),
+            // An encoded slash that does not change the route.
+            ("/projects/group%2Fname", Ok(("open", None))),
+            ("/admin/a%2Fb", Ok(("admin", Some("/new/a%2Fb")))),
+            // It is part of a segment, but a backend may take it for a slash.
+            ("/%2Fadmin", Err(400)),
+            ("/%2fadmin/x", Err(400)),
+            ("/open%2F..%2Fadmin", Err(400)),
+            ("/open/..%5Cadmin", Err(400)),
+            ("/admin/..%2Fopen", Err(400)),
+            ("/one%2Fexact", Err(400)),
+            ("/files/a%2Fb/raw", Err(400)),
+        ] {
+            let path = crate::request_path::forwarded_path(sent);
+            let facts = crate::plan::RequestFacts {
+                host: "app.example.com",
+                path: &path,
+                path_and_query: &path,
+                query: None,
+                method: "GET",
+                headers: &headers,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            };
+            let planned = crate::plan::plan_request(&snap, facts, metrics).await;
+            let got = match &planned {
+                crate::plan::Plan::Forward(f) => {
+                    Ok((f.service_name.as_ref(), f.rewrite_path.as_deref()))
+                }
+                crate::plan::Plan::Respond(reply) => Err(reply.status),
+                _ => panic!("{sent}: unexpected plan"),
+            };
+            assert_eq!(got, want, "{sent}");
+        }
     }
 
     #[test]

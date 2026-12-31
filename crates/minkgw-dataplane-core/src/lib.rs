@@ -33,6 +33,7 @@ pub mod outlier;
 pub mod plan;
 pub mod pool;
 pub mod readiness;
+pub mod request_path;
 pub mod router;
 pub mod runtime;
 pub mod stack;

@@ -2146,6 +2146,89 @@ async fn scenario_17_no_spelling_of_the_host_gets_around_the_auth_of_its_route()
     }
 }
 
+/// The route of `/admin` has an `ExternalAuth` filter and the one of `/` has
+/// not. No spelling of the path gets a request to the backend without the first,
+/// and the authorization server is asked about the path that the backend gets.
+#[tokio::test]
+async fn scenario_19_no_spelling_of_the_path_gets_around_the_auth_of_its_route() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let (auth_addr, _) = spawn_auth_grpc(Arc::new(move |request| {
+        let attributes = request.into_inner().attributes.unwrap();
+        let http = attributes.request.unwrap().http.unwrap();
+        log.lock().unwrap().push(http.path);
+        Box::pin(async { Ok(tonic::Response::new(denied_response(7, 403, vec![], ""))) })
+    }))
+    .await;
+    let (backend_addr, mut captured) = spawn_raw_backend().await;
+    let mut snap = auth_route_snapshot(80, false, auth_addr, backend_addr);
+    let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+    let rules = &mut bucket.exact.get_mut("app.example.com").unwrap().rules;
+    rules[0].path = Arc::from("/admin");
+    rules.push(base_route("default", "web-app", backend_addr.port()));
+    let proxy = proxy_with_snapshot(snap);
+    let status = async |target: &str| {
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .uri(target)
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        let status = resp.status();
+        resp.into_body().collect().await.unwrap();
+        status
+    };
+
+    for (target, path) in [
+        ("/admin/users", "/admin/users"),
+        ("/%61dmin/users?a=%61", "/admin/users?a=%61"),
+        ("/%61%64%6D%69%6e", "/admin"),
+        ("/./admin/users", "/admin/users"),
+        ("/public/../admin/users", "/admin/users"),
+        ("/public/%2e%2E/admin/users", "/admin/users"),
+        ("//admin/users", "//admin/users"),
+        ("/public/..//admin/users", "//admin/users"),
+        // An empty segment can be part of the key of an object.
+        ("/admin/a//b/./c", "/admin/a//b/c"),
+    ] {
+        assert_eq!(status(target).await, StatusCode::FORBIDDEN, "{target}");
+        assert_eq!(
+            asked.lock().unwrap().pop().as_deref(),
+            Some(path),
+            "{target}"
+        );
+    }
+    for target in [
+        "/public/..%2Fadmin",
+        "/public%2f..%2fadmin/users",
+        "/public/..%5cadmin",
+        "/%2Fadmin",
+        // It is `/admin/public` to a backend that resolves the dots first.
+        "/admin%2f%2f..%2fpublic",
+    ] {
+        assert_eq!(status(target).await, StatusCode::BAD_REQUEST, "{target}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(captured.try_recv().is_err(), "the backend got a request");
+
+    // Other paths still have the open route.
+    for (target, sent) in [
+        ("/", "/"),
+        (
+            "/%7Euser/a%20b%2fc//d;e?x=/../y&z=%61",
+            "/~user/a%20b%2fc//d;e?x=/../y&z=%61",
+        ),
+        ("/admin/../public?q", "/public?q"),
+        ("/objects/a//b/./c", "/objects/a//b/c"),
+    ] {
+        assert_eq!(status(target).await, StatusCode::OK, "{target}");
+        let raw = tokio::time::timeout(Duration::from_secs(5), captured.recv()).await;
+        let raw = String::from_utf8(raw.unwrap().unwrap()).unwrap();
+        assert_eq!(raw.split(' ').nth(1), Some(sent), "{target}");
+    }
+}
+
 #[tokio::test]
 async fn scenario_13_auth_server_cannot_rewrite_upstream_request_framing() {
     let allow = |headers: Vec<HeaderValueOption>, headers_to_remove: Vec<&str>| OkHttpResponse {

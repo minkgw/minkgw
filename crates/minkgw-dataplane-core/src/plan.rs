@@ -7,6 +7,7 @@
 //! isolation, misdirected-request detection, redirects, CORS, body limits,
 //! weighted backend choice, timeouts, URL rewrites and mirrors.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use crate::ext_authz::ExternalAuthFilter;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::mirror::{Mirror, select_mirrors_with_choices};
 use crate::pool::Pool;
+use crate::request_path::{has_dot_segment, is_plain, matching_path, with_decoded_slashes};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, ListenerBucket, MirrorTarget,
     PathRoute, ProxySnapshot, RequestHeaders, WeightedSelection, cors_allow_origin_value,
@@ -74,8 +76,9 @@ fn is_port_suffix(suffix: &str) -> bool {
 pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
     /// The request's [`routing_host`] (from `Host`, else the URI authority).
     pub host: &'a str,
+    /// The [`forwarded_path`](crate::request_path::forwarded_path).
     pub path: &'a str,
-    /// Path plus query as it appeared on the request line.
+    /// That path plus the query.
     pub path_and_query: &'a str,
     pub query: Option<&'a str>,
     /// Method name as it appeared on the request line (`GET`, `POST`, ...).
@@ -581,9 +584,29 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         local_port,
         bucket.map(|b| b.listener_hostname.as_ref())
     );
-    let Some(pr) = bucket
-        .and_then(|b| b.match_request(host, facts.path, facts.method, facts.headers, facts.query))
-    else {
+    let plain = is_plain(facts.path);
+    let path = if plain {
+        Cow::Borrowed(facts.path)
+    } else {
+        matching_path(facts.path)
+    };
+    let route_for = |path: &str| {
+        bucket.and_then(|b| b.match_request(host, path, facts.method, facts.headers, facts.query))
+    };
+    let matched = route_for(&path);
+    // A backend can take an encoded slash for a slash. The route of the path that
+    // it then sees must be the same, or its filters could be avoided this way.
+    if !plain
+        && let Some(path) = with_decoded_slashes(&path)
+        && (has_dot_segment(&path)
+            || matched.map(std::ptr::from_ref) != route_for(&path).map(std::ptr::from_ref))
+    {
+        log::debug!(
+            "the encoded slashes in the path of a request to {host} make its route unclear"
+        );
+        return Plan::Respond(Reply::empty(400));
+    }
+    let Some(pr) = matched else {
         let mut reply = Reply::text(404, "no route");
         reply.keepalive = false;
         return Plan::Respond(reply);

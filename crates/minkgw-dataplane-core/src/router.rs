@@ -329,6 +329,17 @@ pub fn normalize_path_prefix(prefix: &str) -> &str {
     }
 }
 
+/// What follows `prefix` in a path that spells it in another way, such as
+/// `//admin` for `/admin`. The segments of both correspond.
+fn suffix_after_respelled_prefix<'p>(prefix: &str, path: &'p str) -> Option<&'p str> {
+    crate::request_path::matching_path(path).strip_prefix(prefix)?;
+    let segments = prefix.split('/').filter(|segment| !segment.is_empty());
+    Some(segments.fold(path, |rest, _| {
+        let segment = rest.trim_start_matches('/');
+        &segment[segment.find('/').unwrap_or(segment.len())..]
+    }))
+}
+
 /// Apply Gateway API `ReplacePrefixMatch` substitution against a normalized
 /// configured prefix while preserving any trailing `/` present in
 /// `original_path` where required by the spec.
@@ -338,7 +349,10 @@ pub fn replace_prefix_match(
     original_path: &str,
 ) -> String {
     let prefix = normalize_path_prefix(configured_prefix);
-    let mut result = if let Some(suffix) = original_path.strip_prefix(prefix) {
+    let suffix = original_path
+        .strip_prefix(prefix)
+        .or_else(|| suffix_after_respelled_prefix(prefix, original_path));
+    let mut result = if let Some(suffix) = suffix {
         let mut out = replacement.to_string();
         if !out.ends_with('/') && !suffix.starts_with('/') && !suffix.is_empty() {
             out.push('/');
@@ -3707,6 +3721,12 @@ mod tests {
             ("/foo", "/foo/", "/", "/"),
             ("/foo/bar", "/", "/xyz", "/xyz/foo/bar"),
             ("/", "/", "/xyz", "/xyz"),
+            // Other spellings of the prefix. What follows stays as it is.
+            ("//foo//bar%2Bx", "/foo", "/xyz", "/xyz//bar%2Bx"),
+            ("/a//foo", "/a/foo", "/xyz", "/xyz"),
+            ("//a//foo/", "/a/foo", "", "/"),
+            ("/v1/x%3Ay/%3A", "/v1/x:y", "/xyz", "/xyz/%3A"),
+            ("//foo", "/", "/xyz", "/xyz/foo"),
         ];
         for (req, prefix, repl, expected) in cases {
             assert_eq!(

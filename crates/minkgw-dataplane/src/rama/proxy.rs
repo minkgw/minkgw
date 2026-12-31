@@ -33,7 +33,7 @@ use rama::net::Protocol;
 use rama::net::address::Authority;
 use rama::net::client::{ConnectionError, ConnectionErrorDomain};
 use rama::net::stream::SocketInfo;
-use rama::net::uri::Uri;
+use rama::net::uri::{PathRef, Uri};
 use rama::rt::Executor;
 use rama::tls::SecureTransport;
 
@@ -55,6 +55,7 @@ use minkgw_dataplane_core::plan::{
     Forward, HeaderSink, ListenerResolution, Plan, Reply, RequestFacts,
     apply_cors_response_headers, plan_request_with_choices, resolve_listener, routing_host,
 };
+use minkgw_dataplane_core::request_path::forwarded_path;
 use minkgw_dataplane_core::router::{
     ProxySnapshot, RequestHeaders, SnapshotSlot, access_log_enabled, max_request_body_bytes,
     should_retry_status,
@@ -647,6 +648,16 @@ impl ProxyService {
             .unwrap_or("")
             .to_string();
         let method_owned = req.method().as_str().to_string();
+        // Routing, authorization servers and the backend all get the same path.
+        // Only `OPTIONS *` has none.
+        let forwarded = req.uri().path().and_then(|sent| {
+            let sent = sent.as_encoded_str();
+            let path = forwarded_path(&sent);
+            (path != sent).then(|| path.into_owned())
+        });
+        if let Some(path) = forwarded {
+            req.uri_mut().set_path(PathRef::from_raw_str(&path));
+        }
         let path_owned: String = req
             .uri()
             .path()
