@@ -27,50 +27,54 @@ pub fn dataplane_template() -> &'static super::provisioner::DataplaneTemplate {
     TEMPLATE.get_or_init(super::provisioner::DataplaneTemplate::from_env)
 }
 
-/// Check if two hostnames overlap according to Gateway API rules.
-///
-/// - (None, _) or (_, None) => true (empty hostname = match all)
-/// - Same string => true
-/// - Wildcard: *.example.com overlaps with foo.example.com (and vice versa)
-pub fn hostnames_overlap(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (None, _) | (_, None) => true,
-        (Some(a), Some(b)) => super::hostname_matches(a, b),
-    }
-}
-
-/// Detect hostname conflicts among listeners on the same port+protocol.
+/// Detect listeners that are not distinct: those with the same port, protocol
+/// and hostname. An exact hostname and a wildcard that covers it are distinct,
+/// and the more specific one gets the request.
 ///
 /// Input: Vec of (name, port, protocol, hostname)
 /// Returns map of listener_name -> conflicted (true = has conflict)
 pub fn detect_listener_conflicts(
     listeners: &[(String, u16, String, Option<String>)],
 ) -> HashMap<String, bool> {
-    let mut results: HashMap<String, bool> = HashMap::new();
-
-    // Group by (port, protocol) → [(listener name, hostname)]
-    type Groups<'a> = HashMap<(u16, &'a str), Vec<(&'a str, Option<&'a str>)>>;
+    type Groups<'a> = HashMap<(u16, &'a str, &'a str), Vec<&'a str>>;
     let mut groups: Groups<'_> = HashMap::new();
     for (name, port, protocol, hostname) in listeners {
         groups
-            .entry((*port, protocol.as_str()))
+            .entry((*port, protocol, hostname.as_deref().unwrap_or_default()))
             .or_default()
-            .push((name.as_str(), hostname.as_deref()));
+            .push(name);
     }
-
-    // Check each group for hostname conflicts
-    for members in groups.values() {
-        for (i, (name_a, host_a)) in members.iter().enumerate() {
-            for (name_b, host_b) in members.iter().skip(i + 1) {
-                if hostnames_overlap(*host_a, *host_b) {
-                    results.insert(name_a.to_string(), true);
-                    results.insert(name_b.to_string(), true);
-                }
-            }
-        }
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::overlapping_hostnames_conflict() {
+        return overlapping_hostnames(listeners);
     }
+    groups
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .flatten()
+        .map(|name| (name.to_string(), true))
+        .collect()
+}
 
-    results
+/// The listeners that conflicted up to 0.9.0: also those with an exact hostname
+/// and a wildcard that covers it.
+#[cfg(all(test, not(coverage)))]
+fn overlapping_hostnames(
+    listeners: &[(String, u16, String, Option<String>)],
+) -> HashMap<String, bool> {
+    let overlap = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => super::hostname_matches(a, b),
+        _ => true,
+    };
+    listeners
+        .iter()
+        .filter(|(name, port, protocol, hostname)| {
+            listeners.iter().any(|(n, p, proto, h)| {
+                n != name && (p, proto) == (port, protocol) && overlap(hostname, h)
+            })
+        })
+        .map(|(name, ..)| (name.clone(), true))
+        .collect()
 }
 
 /// Evaluate a Gateway resource against its GatewayClass and listener rules.
@@ -1110,6 +1114,54 @@ pub(crate) fn evaluate_gateway_with_policy(
     (gateway_state, per_listener_conditions, gc_accepted)
 }
 
+/// Count the HTTPRoutes and GRPCRoutes attached to `listener` of the Gateway or
+/// ListenerSet `parent`: those with an accepted parentRef to it that the
+/// listener's `allowedRoutes` admit. Whether the listener is accepted does not
+/// matter, as Gateway API requires.
+pub(crate) fn count_attached_http_and_grpc_routes(
+    store: &ConfigStore,
+    parent_kind: crate::store::ParentKind,
+    parent: &NamespacedName,
+    listener: &crate::store::ListenerState,
+) -> i64 {
+    let is_attached = |kind: RouteKind,
+                       parents: &[crate::store::ParentRefState],
+                       route_ns: &str,
+                       hostnames: &[String]| {
+        listener.admits_kind(kind)
+            && parents.iter().any(|pr| {
+                // A Gateway and a ListenerSet can have the same name.
+                pr.parent_kind == parent_kind
+                    && pr.accepted
+                    && pr.gateway_namespace == parent.namespace
+                    && pr.gateway_name == parent.name
+                    && pr
+                        .section_name
+                        .as_ref()
+                        .is_none_or(|section| *section == listener.name)
+                    && pr.port.is_none_or(|port| port == listener.port)
+            })
+            && super::http_route::hostnames_compatible(&listener.hostname, hostnames)
+            && super::http_route::namespace_allowed(
+                &listener.allowed_routes,
+                route_ns,
+                &parent.namespace,
+                store.cached_namespace_labels(route_ns).as_ref(),
+            )
+    };
+    let http = store
+        .http_routes
+        .iter()
+        .filter(|r| is_attached(RouteKind::Http, &r.parent_refs, &r.namespace, &r.hostnames))
+        .count();
+    let grpc = store
+        .grpc_routes
+        .iter()
+        .filter(|r| is_attached(RouteKind::Grpc, &r.parent_refs, &r.namespace, &r.hostnames))
+        .count();
+    (http + grpc) as i64
+}
+
 /// Count accepted `TLSRoute`s in `store` attached to `listener` of the Gateway
 /// or ListenerSet `parent`, whether or not the listener is accepted, as Gateway
 /// API requires.
@@ -1544,6 +1596,8 @@ pub(crate) enum ProvisioningOutcome {
     MissingGatewayRef,
     Provisioned {
         service: Box<k8s_openapi::api::core::v1::Service>,
+        /// Why its pods do not start, if Kubernetes says so.
+        pod_problem: Option<String>,
         static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
         uid: String,
     },
@@ -1666,85 +1720,16 @@ pub(crate) fn reconcile_gateway_post(
             // Count attached routes from the store — only routes that actually
             // match this specific listener (hostname intersection, protocol,
             // namespace, port, sectionName).
-            let takes_http = takes_kind(RouteKind::Http);
-            let attached_routes = store
-                .http_routes
-                .iter()
-                .filter(|_| takes_http)
-                .filter(|entry| {
-                    let route = entry.value();
-                    route.parent_refs.iter().any(|pr| {
-                        // Must target this gateway and be accepted. A
-                        // ListenerSet can have the same namespace and name.
-                        if pr.parent_kind != crate::store::ParentKind::Gateway
-                            || pr.gateway_namespace != gateway_key.namespace
-                            || pr.gateway_name != gateway_key.name
-                            || !pr.accepted
-                        {
-                            return false;
-                        }
-
-                        // If parentRef specifies a sectionName, it must match this listener
-                        if let Some(ref sn) = pr.section_name {
-                            return sn == listener_name;
-                        }
-
-                        // If parentRef specifies a port, it must match this listener's port
-                        if let Some(li) = listener_info {
-                            if let Some(requested_port) = pr.port
-                                && li.port != requested_port
-                            {
-                                return false;
-                            }
-                            // Hostname intersection check
-                            if !crate::reconcilers::http_route::hostnames_compatible(
-                                &li.hostname,
-                                &route.hostnames,
-                            ) {
-                                return false;
-                            }
-                            // Namespace check. Pull route-ns labels from the store
-                            // cache (populated by http_route reconciler). Empty
-                            // when the route hasn't been reconciled yet — in that
-                            // case Selector rejects, which is fine: the Gateway
-                            // will re-reconcile once labels land and the route is
-                            // accepted upstream.
-                            let route_ns_labels = store.cached_namespace_labels(&route.namespace);
-                            crate::reconcilers::http_route::namespace_allowed(
-                                &li.allowed_routes,
-                                &route.namespace,
-                                &gateway_key.namespace,
-                                route_ns_labels.as_ref(),
-                            )
-                        } else {
-                            false
-                        }
-                    })
+            let attached_http_and_grpc = listener_info
+                .map(|li| {
+                    count_attached_http_and_grpc_routes(
+                        store,
+                        crate::store::ParentKind::Gateway,
+                        gateway_key,
+                        li,
+                    )
                 })
-                .count() as i64;
-
-            // Also count GRPC routes attached to this listener
-            let takes_grpc = takes_kind(RouteKind::Grpc);
-            let attached_grpc = store
-                .grpc_routes
-                .iter()
-                .filter(|_| takes_grpc)
-                .filter(|entry| {
-                    let route = entry.value();
-                    route.parent_refs.iter().any(|pr| {
-                        if pr.parent_kind != crate::store::ParentKind::Gateway
-                            || pr.gateway_namespace != gateway_key.namespace
-                            || pr.gateway_name != gateway_key.name
-                            || !pr.accepted
-                        {
-                            return false;
-                        }
-                        pr.section_name
-                            .as_ref()
-                            .is_none_or(|sn| sn == listener_name)
-                    })
-                })
-                .count() as i64;
+                .unwrap_or(0);
 
             // Also count TLS routes attached to this listener
             let attached_tls = listener_info
@@ -1805,7 +1790,7 @@ pub(crate) fn reconcile_gateway_post(
             let attached_tcp = attached_l4(&store.tcp_routes, RouteKind::Tcp);
             let attached_udp = attached_l4(&store.udp_routes, RouteKind::Udp);
 
-            attached_routes + attached_grpc + attached_tls + attached_tcp + attached_udp
+            attached_http_and_grpc + attached_tls + attached_tcp + attached_udp
         })
         .collect();
 
@@ -1849,9 +1834,15 @@ pub(crate) fn reconcile_gateway_post(
         ProvisioningOutcome::MissingGatewayRef => Vec::new(),
         ProvisioningOutcome::Provisioned {
             service: svc,
+            pod_problem,
             static_addrs,
             uid,
         } => {
+            // Pods from before a rollout may still serve the Gateway.
+            if let Some(problem) = pod_problem.filter(|_| !is_programmed) {
+                log::warn!("Gateway {namespace}/{name}: {problem}");
+                programmed_failure = Some(("NoResources", problem));
+            }
             let svc_name = svc
                 .metadata
                 .name
@@ -2418,15 +2409,16 @@ pub(crate) fn plan_gateway_provisioning(
 }
 
 pub(crate) fn map_provision_result(
-    result: Result<k8s_openapi::api::core::v1::Service, super::provisioner::ProvisionError>,
+    result: Result<super::provisioner::Provisioned, super::provisioner::ProvisionError>,
     static_addrs: Vec<super::provisioner::RequestedStaticAddress>,
     uid: String,
     namespace: &str,
     name: &str,
 ) -> Result<ProvisioningOutcome, ReconcileError> {
     match result {
-        Ok(svc) => Ok(ProvisioningOutcome::Provisioned {
-            service: Box::new(svc),
+        Ok(applied) => Ok(ProvisioningOutcome::Provisioned {
+            service: Box::new(applied.service),
+            pod_problem: applied.pod_problem,
             static_addrs,
             uid,
         }),
@@ -2900,65 +2892,6 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 -----END PRIVATE KEY-----
 ";
 
-    // --- hostnames_overlap tests ---
-
-    #[test]
-    fn test_hostnames_overlap_same() {
-        assert!(hostnames_overlap(Some("example.com"), Some("example.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_different() {
-        assert!(!hostnames_overlap(Some("example.com"), Some("other.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_match() {
-        assert!(hostnames_overlap(
-            Some("*.example.com"),
-            Some("foo.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_reverse() {
-        assert!(hostnames_overlap(
-            Some("foo.example.com"),
-            Some("*.example.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_no_match() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("bar.other.com")
-        ));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_left() {
-        assert!(hostnames_overlap(None, Some("foo.example.com")));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_none_right() {
-        assert!(hostnames_overlap(Some("foo.example.com"), None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_both_none() {
-        assert!(hostnames_overlap(None, None));
-    }
-
-    #[test]
-    fn test_hostnames_overlap_wildcard_does_not_match_wildcard_different_domain() {
-        assert!(!hostnames_overlap(
-            Some("*.example.com"),
-            Some("*.other.com")
-        ));
-    }
-
     // --- detect_listener_conflicts tests ---
 
     #[test]
@@ -3002,41 +2935,33 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert!(conflicts.is_empty());
     }
 
+    /// Gateway API: listeners with different hostnames on a port are distinct.
     #[test]
-    fn test_conflict_wildcard_overlap() {
-        let listeners = vec![
+    fn test_no_conflict_between_hostnames_of_different_specificity() {
+        let listener = |name: &str, hostname: Option<&str>| {
             (
-                "l1".to_string(),
+                name.to_string(),
                 80,
                 "HTTP".to_string(),
-                Some("*.example.com".to_string()),
-            ),
-            (
-                "l2".to_string(),
-                80,
-                "HTTP".to_string(),
-                Some("foo.example.com".to_string()),
-            ),
+                hostname.map(str::to_string),
+            )
+        };
+        let distinct = [
+            listener("any", None),
+            listener("wildcard", Some("*.example.com")),
+            listener("narrow-wildcard", Some("*.foo.example.com")),
+            listener("exact", Some("a.foo.example.com")),
         ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
-    }
+        assert!(detect_listener_conflicts(&distinct).is_empty());
 
-    #[test]
-    fn test_conflict_none_hostname_with_specific() {
-        let listeners = vec![
-            ("l1".to_string(), 80, "HTTP".to_string(), None),
-            (
-                "l2".to_string(),
-                80,
-                "HTTP".to_string(),
-                Some("example.com".to_string()),
-            ),
-        ];
-        let conflicts = detect_listener_conflicts(&listeners);
-        assert!(*conflicts.get("l1").unwrap_or(&false));
-        assert!(*conflicts.get("l2").unwrap_or(&false));
+        // No hostname and an empty one are the same.
+        let conflicts = detect_listener_conflicts(&[
+            listener("any", None),
+            listener("empty", Some("")),
+            listener("exact", Some("a.foo.example.com")),
+        ]);
+        assert_eq!(conflicts.len(), 2);
+        assert!(conflicts["any"] && conflicts["empty"]);
     }
 
     #[test]
@@ -3333,6 +3258,133 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         assert_eq!(conflict_cond.reason, "HostnameConflict");
     }
 
+    /// A listener whose `ExternalAuth` filter is rejected keeps its hostname
+    /// from a less specific listener of the port, which has no such filter.
+    #[test]
+    fn a_rejected_auth_listener_is_not_bypassed_through_a_wildcard_listener() {
+        use crate::reconcilers::http_route::bind_to_parents;
+        use minkgw_dataplane_core::config_receiver::build_listener_buckets_from_proto_with_listeners;
+        use minkgw_dataplane_core::router::select_listener_bucket;
+
+        for (protocol, filter_accepted) in [("GRPC", true), ("HTTP", false)] {
+            for wildcard in [Some("*.example.com"), None] {
+                let store = make_store_with_class();
+                store.service_port_map.insert(
+                    crate::store::ServiceKey {
+                        namespace: "default".into(),
+                        name: "auth".into(),
+                        port: 9000,
+                    },
+                    9000,
+                );
+                let mut admin = make_listener_spec("admin", 80, "HTTP", Some("admin.example.com"));
+                admin.filters = serde_json::from_value(serde_json::json!({
+                    "requests": [{
+                        "type": "ExternalAuth",
+                        "externalAuth": {
+                            "protocol": protocol,
+                            "backendRef": {"name": "auth", "port": 9000}
+                        }
+                    }]
+                }))
+                .unwrap();
+                let listeners = [admin, make_listener_spec("shared", 80, "HTTP", wildcard)];
+                let (state, conditions, _) = evaluate_gateway(
+                    "gw",
+                    "default",
+                    1,
+                    "my-class",
+                    &listeners,
+                    &GatewayTlsState::default(),
+                    None,
+                    None,
+                    &store,
+                );
+                assert_eq!(state.listeners[0].accepted, filter_accepted);
+                assert!(state.listeners[1].accepted);
+                for (name, conditions, _) in &conditions {
+                    let conflicted = conditions.iter().find(|c| c.type_ == "Conflicted");
+                    assert_eq!(conflicted.unwrap().status, "False", "{name}");
+                }
+                store.gateways.insert(
+                    NamespacedName {
+                        namespace: "default".into(),
+                        name: "gw".into(),
+                    },
+                    state,
+                );
+
+                let route = |host: &str, backend: &str| crate::store::HTTPRouteState {
+                    namespace: "default".into(),
+                    hostnames: vec![host.into()],
+                    parent_refs: bind_to_parents(
+                        RouteKind::Http,
+                        &[serde_json::from_value(serde_json::json!({"name": "gw"})).unwrap()],
+                        "default",
+                        None,
+                        &[host.to_string()],
+                        &store,
+                    ),
+                    rules: vec![crate::store::HTTPRouteRuleState {
+                        matches: vec![crate::store::HTTPRouteMatchState {
+                            path: Some(("/".into(), "Prefix".into())),
+                            headers: vec![],
+                            method: None,
+                            query_params: vec![],
+                        }],
+                        filters: vec![],
+                        backend_refs: vec![crate::store::BackendRefState {
+                            namespace: "default".into(),
+                            name: backend.into(),
+                            port: 80,
+                            weight: 1,
+                            filters: vec![],
+                        }],
+                        request_timeout_ms: None,
+                        backend_request_timeout_ms: None,
+                        retry: None,
+                    }],
+                    generation: 1,
+                    creation_timestamp: None,
+                };
+                for name in ["admin", "open"] {
+                    store.http_routes.insert(
+                        NamespacedName {
+                            namespace: "default".into(),
+                            name: name.into(),
+                        },
+                        route(&format!("{name}.example.com"), name),
+                    );
+                }
+
+                let config = crate::compiler::compile_config(&store);
+                let (by_port, _) = build_listener_buckets_from_proto_with_listeners(
+                    &config.routes,
+                    &config.listeners,
+                );
+                let served = |host: &str| {
+                    let bucket = select_listener_bucket(host, &by_port[&80]).unwrap();
+                    let route =
+                        bucket.match_request(host, "/", "GET", &http::HeaderMap::new(), None);
+                    (
+                        bucket.external_auth_filters.len(),
+                        route.map(|r| r.service_name.to_string()),
+                    )
+                };
+                let case = format!("{protocol} next to {wildcard:?}");
+                let (filters, backend) = served("admin.example.com");
+                assert_eq!(filters, 1, "{case}: served without the auth filter");
+                assert_eq!(backend.is_some(), filter_accepted, "{case}");
+                // The other hostnames of the port are served as before.
+                assert_eq!(
+                    served("open.example.com"),
+                    (0, Some("open".into())),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_non_conflicting_listeners() {
         let store = make_store_with_class();
@@ -3555,52 +3607,17 @@ mlMFuOUI1YNH4Hyldg8G3cWE
     #[allow(unused_imports)]
     use crate::store::{HTTPRouteState, ParentKind, ParentRefState};
 
-    /// Count attached routes for a specific listener using the same logic
-    /// as the gateway reconciler (hostname intersection, protocol, namespace).
     fn count_attached_routes_for_listener(
         store: &ConfigStore,
         gateway_key: &NamespacedName,
         listener: &crate::store::ListenerState,
     ) -> i64 {
-        store
-            .http_routes
-            .iter()
-            .filter(|entry| {
-                let route = entry.value();
-                route.parent_refs.iter().any(|pr| {
-                    if pr.gateway_namespace != gateway_key.namespace
-                        || pr.gateway_name != gateway_key.name
-                        || !pr.accepted
-                    {
-                        return false;
-                    }
-                    if let Some(ref sn) = pr.section_name {
-                        return sn == &listener.name;
-                    }
-                    if let Some(requested_port) = pr.port
-                        && listener.port != requested_port
-                    {
-                        return false;
-                    }
-                    if listener.protocol != "HTTP" && listener.protocol != "HTTPS" {
-                        return false;
-                    }
-                    if !crate::reconcilers::http_route::hostnames_compatible(
-                        &listener.hostname,
-                        &route.hostnames,
-                    ) {
-                        return false;
-                    }
-                    let route_ns_labels = store.cached_namespace_labels(&route.namespace);
-                    crate::reconcilers::http_route::namespace_allowed(
-                        &listener.allowed_routes,
-                        &route.namespace,
-                        &gateway_key.namespace,
-                        route_ns_labels.as_ref(),
-                    )
-                })
-            })
-            .count() as i64
+        count_attached_http_and_grpc_routes(
+            store,
+            crate::store::ParentKind::Gateway,
+            gateway_key,
+            listener,
+        )
     }
 
     #[test]
@@ -6445,7 +6462,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             gw2_ref.static_addresses =
                 provisioner::resolve_static_addresses(&gw2_created.spec.addresses, &tpl).unwrap();
 
-            let svc2 = provisioner::apply(&client, &gw2_ref, &tpl).await.unwrap();
+            let svc2 = provisioner::apply(&client, &gw2_ref, &tpl)
+                .await
+                .unwrap()
+                .service;
             let svc2_name = svc2.metadata.name.clone().unwrap();
             let managers2: Vec<&str> = svc2
                 .metadata
@@ -6827,7 +6847,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         .unwrap();
         gw4_ref.static_addresses =
             provisioner::resolve_static_addresses(&gw4.spec.addresses, &tpl).unwrap();
-        let svc4_orig = provisioner::apply(&client, &gw4_ref, &tpl).await.unwrap();
+        let svc4_orig = provisioner::apply(&client, &gw4_ref, &tpl).await.unwrap().service;
         let svc4_orig_uid = svc4_orig.metadata.uid.clone().unwrap();
         assert_eq!(
             svc4_orig.spec.as_ref().unwrap().cluster_ip.as_deref(),
@@ -6924,7 +6944,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
             let svc5_init = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_eq!(
                 svc5_init.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.42")
@@ -6948,7 +6969,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc5_swapped = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_eq!(
                 svc5_swapped.spec.as_ref().unwrap().cluster_ip.as_deref(),
                 Some("10.96.0.44")
@@ -6976,7 +6998,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc5_pruned = provisioner::apply(&client, &gw5_ref, &tpl_np)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             let pruned_ports = svc5_pruned.spec.as_ref().unwrap().ports.as_ref().unwrap();
             assert_eq!(pruned_ports.len(), 1);
             assert_eq!(pruned_ports[0].port, 80);
@@ -7300,7 +7323,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 value: "10.96.0.42".into(),
                 ip: "10.96.0.42".parse().unwrap(),
             }];
-            let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            let svc7_init = provisioner::apply(&client, &gw7_ref, &tpl7)
+                .await
+                .unwrap()
+                .service;
             let svc7_init_uid = svc7_init.metadata.uid.clone().unwrap();
             let init7_ports = svc7_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
             let np7_80 = init7_ports
@@ -7353,7 +7379,10 @@ mlMFuOUI1YNH4Hyldg8G3cWE
                 value: "10.96.0.44".into(),
                 ip: "10.96.0.44".parse().unwrap(),
             }];
-            let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7).await.unwrap();
+            let svc7_swapped = provisioner::apply(&client, &gw7_ref, &tpl7)
+                .await
+                .unwrap()
+                .service;
             releaser.await.unwrap();
 
             assert_ne!(
@@ -7436,7 +7465,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             }];
             let svc8_init = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             let svc8_init_uid = svc8_init.metadata.uid.clone().unwrap();
             let init8_ports = svc8_init.spec.as_ref().unwrap().ports.as_ref().unwrap();
             let np8_80 = init8_ports
@@ -7510,7 +7540,8 @@ mlMFuOUI1YNH4Hyldg8G3cWE
 
             let svc8_swapped = provisioner::apply_with_store(&client, &store8, &gw8_ref, &tpl8)
                 .await
-                .unwrap();
+                .unwrap()
+                .service;
             assert_ne!(
                 svc8_swapped.metadata.uid.as_deref(),
                 Some(svc8_init_uid.as_str())
@@ -7545,6 +7576,104 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             let _ = gws_api.delete("gw-np-xrec", &DeleteParams::default()).await;
         })
         .await;
+    }
+
+    /// Kubernetes reports on the Deployment why it cannot start pods. Whoever made
+    /// the Gateway looks at its status, and may not know of the Deployment.
+    #[tokio::test]
+    async fn a_gateway_without_a_data_plane_says_why_its_pods_do_not_start() {
+        use kube::client::Body;
+        use std::sync::Mutex;
+
+        let forbidden = r#"pods "gw-1" is forbidden: violates PodSecurity "restricted:latest""#;
+        let refused = json!([
+            { "type": "Progressing", "status": "True", "reason": "NewReplicaSetCreated" },
+            {
+                "type": "ReplicaFailure", "status": "True", "reason": "FailedCreate",
+                "message": forbidden
+            },
+        ]);
+        let late = json!([
+            { "type": "Available", "status": "False", "message": "no minimum availability" },
+            {
+                "type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded",
+                "message": "ReplicaSet \"gw-1\" has timed out progressing."
+            },
+        ]);
+        let starting = json!([
+            { "type": "Available", "status": "False", "message": "no minimum availability" },
+            { "type": "Progressing", "status": "True", "message": "is progressing" },
+        ]);
+        let waiting = "Waiting for a data plane to apply the current configuration";
+        for (conditions, reason, message) in [
+            (refused, "NoResources", forbidden),
+            (late, "NoResources", "has timed out progressing"),
+            (starting, "Pending", waiting),
+            (json!(null), "Pending", waiting),
+        ] {
+            let statuses = Arc::new(Mutex::new(Vec::new()));
+            let written = Arc::clone(&statuses);
+            let api = tower::service_fn(move |req: http::Request<Body>| {
+                let (written, conditions) = (Arc::clone(&written), conditions.clone());
+                async move {
+                    let path = req.uri().path().to_string();
+                    let is_get = req.method() == http::Method::GET;
+                    let body = req.into_body().collect_bytes().await.unwrap();
+                    let mut object: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or_default();
+                    if path.ends_with("/status") {
+                        written.lock().unwrap().push(object["status"].clone());
+                        object["spec"] = json!({ "gatewayClassName": "minkgw", "listeners": [] });
+                    } else if path.contains("/deployments") {
+                        object["status"] = json!({ "conditions": conditions });
+                    } else if path.contains("/services") {
+                        object["spec"]["clusterIP"] = json!("10.96.1.10");
+                    }
+                    if is_get {
+                        object = json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "NotFound", "code": 404
+                        });
+                    } else {
+                        object["metadata"]["uid"] = json!("uid-of-it");
+                        object["metadata"]["resourceVersion"] = json!("1");
+                    }
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .status(if is_get { 404 } else { 200 })
+                            .body(Body::from(object.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let store = Arc::new(ConfigStore::new());
+            store.gateway_classes.insert(
+                "minkgw".into(),
+                crate::store::GatewayClassState {
+                    accepted: true,
+                    ..Default::default()
+                },
+            );
+            let ctx = Arc::new(ReconcileContext {
+                store,
+                client: kube::Client::new(api, "default"),
+            });
+            let mut template = crate::reconcilers::provisioner::DataplaneTemplate::from_env();
+            template.grpc_tls_secret = None;
+            let gw = Arc::new(make_pure_gw("infra", "gw", "minkgw", "uid-1", 1, false));
+            reconcile_gateway_with_template(gw, ctx, &template)
+                .await
+                .unwrap();
+
+            let statuses = statuses.lock().unwrap();
+            let conditions = statuses.last().unwrap()["conditions"].as_array().unwrap();
+            let programmed = conditions.iter().find(|c| c["type"] == "Programmed");
+            let programmed = programmed.unwrap();
+            assert_eq!(programmed["status"], "False");
+            assert_eq!(programmed["reason"], reason);
+            let text = programmed["message"].as_str().unwrap();
+            assert!(text.contains(message), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -8735,6 +8864,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         let status_of = |gw: &Gateway, svc: &k8s_openapi::api::core::v1::Service, probe| {
             let outcome = ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             };
@@ -8866,6 +8996,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8889,6 +9020,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8911,6 +9043,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8922,6 +9055,29 @@ mlMFuOUI1YNH4Hyldg8G3cWE
         );
         assert_eq!(post_ok.action, Action::await_change());
         assert!(store.provisioned_gateways.contains_key(&key));
+
+        // While a data plane serves the config, new pods that do not start
+        // leave the Gateway programmed.
+        store.compiled_fingerprint.store(1, Ordering::Release);
+        store.set_compiled_slice(&key, 1);
+        assert!(store.record_applied("infra/old-pod", key.clone(), 1));
+        let post_rollout = reconcile_gateway_post(
+            &gw,
+            &store,
+            &prepared,
+            &tpl,
+            ProvisioningOutcome::Provisioned {
+                service: Box::new(svc.clone()),
+                pod_problem: Some("quota".into()),
+                static_addrs: Vec::new(),
+                uid: "uid-1".into(),
+            },
+            ProbeOutcome::Probed(true),
+        );
+        let conditions = &post_rollout.desired_status["status"]["conditions"];
+        let mut conditions = conditions.as_array().unwrap().iter();
+        assert!(conditions.any(|c| c["type"] == "Programmed" && c["status"] == "True"));
+        store.forget_data_plane("infra/old-pod");
         assert!(store.gateway_dataplane_service.contains_key(&key));
 
         // Unchanged status diff (including attached route & ListenerSet counts).
@@ -8948,6 +9104,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc.clone()),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },
@@ -8971,6 +9128,7 @@ mlMFuOUI1YNH4Hyldg8G3cWE
             &tpl,
             ProvisioningOutcome::Provisioned {
                 service: Box::new(svc),
+                pod_problem: None,
                 static_addrs: Vec::new(),
                 uid: "uid-1".into(),
             },

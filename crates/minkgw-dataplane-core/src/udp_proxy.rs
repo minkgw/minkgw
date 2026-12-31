@@ -16,7 +16,7 @@
 //! datagrams, so that share of the traffic does not move to other backends.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -29,14 +29,16 @@ use tokio::time::Instant;
 use crate::drain::Drain;
 use crate::l4_proxy::{L4Backend, L4Config, L4ConfigSlot, L4RouteTarget, resolve_upstream};
 use crate::router::ServiceLbMap;
+use crate::share;
 
 /// Default idle timeout for a UDP session. Far shorter than the TCP default:
 /// there is no close to observe, so idle is the only way a session ends.
 /// Override with `UDP_IDLE_TIMEOUT_SECS`.
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Upper bound on live sessions per listener port; new clients beyond it are
-/// dropped until sessions expire.
+/// Upper bound on live sessions per listener port, which the clients' networks
+/// share. The datagrams of new clients beyond it are dropped until sessions
+/// expire.
 pub const MAX_UDP_SESSIONS: usize = 65_536;
 
 /// Largest UDP payload.
@@ -72,6 +74,8 @@ struct Activity {
 struct Session {
     activity: Arc<Activity>,
     route: SessionRoute,
+    /// Counts against the share of the client's network.
+    _of_network: Arc<()>,
 }
 
 enum SessionRoute {
@@ -129,6 +133,15 @@ fn unreachable(e: &io::Error) -> bool {
     )
 }
 
+/// Whose sessions are counted together: an IPv4 address, or the /64 of an IPv6
+/// address, which is the least that one host can have.
+fn network(peer: SocketAddr) -> IpAddr {
+    match peer.ip().to_canonical() {
+        IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64)).into(),
+        v4 => v4,
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if let SessionRoute::Forward { reply_pump, .. } = &self.route {
@@ -143,6 +156,10 @@ pub struct Sessions {
     idle: Duration,
     max: usize,
     table: HashMap<SocketAddr, Session>,
+    /// By [`network`], with a clone in each of its sessions.
+    networks: HashMap<IpAddr, Arc<()>>,
+    /// A client was refused since the last [`Self::reap`].
+    refused: bool,
     /// Only clients that have a session are served.
     draining: bool,
     /// Returned once instead of sending through a session that exists.
@@ -157,6 +174,8 @@ impl Sessions {
             idle,
             max,
             table: HashMap::new(),
+            networks: HashMap::new(),
+            refused: false,
             draining: false,
             #[cfg(test)]
             send_error: None,
@@ -188,6 +207,8 @@ impl Sessions {
     /// for a peer that has none. A new session takes its backend and endpoint
     /// from the route for `port` in `cfg`. The first datagram dropped for want
     /// of a backend address is an error; later ones of that session are silent.
+    /// So are those after the first one that is dropped for want of a place,
+    /// until the next [`Self::reap`].
     pub async fn forward(
         &mut self,
         listener: &Arc<UdpSocket>,
@@ -252,12 +273,22 @@ impl Sessions {
         }
         self.table.remove(&peer);
 
-        if self.table.len() >= self.max {
+        let network = network(peer);
+        let of_network = self.networks.get(&network).cloned().unwrap_or_default();
+        // Without the clones in the map and here.
+        let held = Arc::strong_count(&of_network).saturating_sub(2);
+        if !share::may_take(held, self.max.saturating_sub(self.table.len())) {
+            if std::mem::replace(&mut self.refused, true) {
+                return Ok(());
+            }
             return Err(format!(
-                "UDP session limit ({}) reached on port {port}; dropping datagram from {peer}",
+                "UDP session limit reached on port {port}: {} of {} sessions, {held} of them of \
+                 the network of {peer}; dropping datagrams of new clients",
+                self.table.len(),
                 self.max
             ));
         }
+        self.networks.insert(network, Arc::clone(&of_network));
         let activity = Arc::new(Activity {
             last_ms: AtomicU64::new(now),
             dead: AtomicBool::new(false),
@@ -273,7 +304,12 @@ impl Sessions {
                     if let Some(slot) = slots.position(|b| std::ptr::eq(b, backend)) {
                         let target = Arc::clone(target);
                         let route = SessionRoute::Reject { target, slot };
-                        self.table.insert(peer, Session { activity, route });
+                        let session = Session {
+                            activity,
+                            route,
+                            _of_network: of_network,
+                        };
+                        self.table.insert(peer, session);
                     }
                     return Err(format!(
                         "no endpoints for UDP backend {}/{}:{}; dropping datagrams from {peer}",
@@ -322,6 +358,7 @@ impl Sessions {
                     upstream,
                     reply_pump,
                 },
+                _of_network: of_network,
             },
         );
         Ok(())
@@ -337,6 +374,8 @@ impl Sessions {
             !s.activity.dead.load(Ordering::Relaxed)
                 && now.saturating_sub(s.activity.last_ms.load(Ordering::Relaxed)) < idle_ms
         });
+        self.networks.retain(|_, n| Arc::strong_count(n) > 1);
+        self.refused = false;
         before - self.table.len()
     }
 }
@@ -599,6 +638,54 @@ mod tests {
         assert_eq!(sessions.len(), 1);
     }
 
+    /// One client with many source ports must not take all sessions.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_leaves_sessions_for_the_others() {
+        // As an IPv6 socket reports them.
+        let v4 = |last: u8, port: u16| {
+            let ip = std::net::Ipv4Addr::new(192, 0, 2, last).to_ipv6_mapped();
+            SocketAddr::from((ip, port))
+        };
+        let v6 = |subnet: u16, host: u16| {
+            SocketAddr::from(([0x2001, 0xdb8, 0, subnet, 0, 0, 0, host], 5000))
+        };
+        let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lbs = lbs_for(&[("b", 1, backend.local_addr().unwrap())]);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let cfg = routed(1, &[("b", 1, 1)]);
+        // Returns the number of sessions.
+        let open = async |sessions: &mut Sessions, peer| {
+            let sent = sessions.forward(&socket, 1, peer, b"a", &cfg, &lbs).await;
+            sent.map(|()| sessions.len())
+        };
+        let by_port = |port| v4(1, port);
+        let by_host = |host| v6(1, host);
+        let flood: [&dyn Fn(u16) -> SocketAddr; 2] = [&by_port, &by_host];
+        for client in flood {
+            let mut sessions = Sessions::new(Duration::from_millis(50), 20);
+            for n in 1..=18 {
+                assert_eq!(open(&mut sessions, client(n)).await, Ok(usize::from(n)));
+            }
+            let refused = open(&mut sessions, client(19)).await.unwrap_err();
+            assert!(refused.contains("18 of 20 sessions"), "{refused}");
+            // Only one of them is logged until the next `reap`.
+            assert_eq!(open(&mut sessions, client(19)).await, Ok(18));
+            assert_eq!(sessions.reap(), 0);
+            assert!(open(&mut sessions, client(19)).await.is_err());
+
+            // The clients that have a session keep it, and others get one.
+            assert_eq!(open(&mut sessions, client(1)).await, Ok(18));
+            assert_eq!(open(&mut sessions, v4(2, 1)).await, Ok(19));
+            assert_eq!(open(&mut sessions, v6(2, 1)).await, Ok(20));
+
+            // Sessions that ended do not count.
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert_eq!(sessions.reap(), 20);
+            assert!(sessions.networks.is_empty());
+            assert_eq!(open(&mut sessions, client(19)).await, Ok(1));
+        }
+    }
+
     /// Receive within a real time limit.
     async fn receive(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
         let mut buf = [0u8; 64];
@@ -675,7 +762,8 @@ mod tests {
         let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = backend.local_addr().unwrap();
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut sessions = Sessions::new(Duration::from_millis(500), 50);
+        // Of these, the network of the clients can have 50.
+        let mut sessions = Sessions::new(Duration::from_millis(500), 55);
         let peers = peers(50);
 
         // One placeholder for a rejected ref and one Service without endpoints.
@@ -843,7 +931,7 @@ mod tests {
             let (backend, addr) = silent_backend();
             let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let peer: SocketAddr = "127.0.0.1:40007".parse().unwrap();
-            let mut sessions = Sessions::new(Duration::from_secs(60), 10);
+            let mut sessions = Sessions::new(Duration::from_secs(60), 20);
             let cfg = routed(1, &[("b", 1, 1)]);
             let lbs = lbs_for(&[("b", 1, old.local_addr().unwrap())]);
             let sent = sessions.forward(&socket, 1, peer, b"1", &cfg, &lbs).await;
@@ -913,7 +1001,7 @@ mod tests {
         let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let lbs = lbs_for(&[("a", 1, backend.local_addr().unwrap())]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut sessions = Sessions::new(Duration::from_secs(60), 10);
+        let mut sessions = Sessions::new(Duration::from_secs(60), 20);
         // Both refs lack a grant, then only the first one gets it.
         let invalid = routed(1, &[("", 0, 1), ("", 0, 1)]);
         let repaired = routed(1, &[("a", 1, 1), ("", 0, 1)]);
@@ -936,7 +1024,7 @@ mod tests {
         let [to_a, to_c] = [&a, &c].map(|s| s.local_addr().unwrap());
         let lbs = lbs_for(&[("a", 1, to_a), ("c", 1, to_c)]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut sessions = Sessions::new(Duration::from_secs(60), 100);
+        let mut sessions = Sessions::new(Duration::from_secs(60), 200);
         let invalid = routed(1, &[("c", 1, 80), ("", 0, 10), ("", 0, 10)]);
         let repaired = routed(1, &[("c", 1, 80), ("a", 1, 10), ("", 0, 10)]);
         for (cfg, to_a) in [(&invalid, 0), (&repaired, 10), (&repaired, 10)] {
@@ -955,7 +1043,7 @@ mod tests {
         let only_a = lbs_for(&[("a", 1, to_a)]);
         let both = lbs_for(&[("a", 1, to_a), ("b", 1, to_b)]);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let mut sessions = Sessions::new(Duration::from_secs(60), 100);
+        let mut sessions = Sessions::new(Duration::from_secs(60), 200);
         let before = routed(1, &[("a", 1, 1), ("b", 1, 1)]);
         let swapped = routed(1, &[("b", 1, 1), ("a", 1, 1)]);
         let rounds = [

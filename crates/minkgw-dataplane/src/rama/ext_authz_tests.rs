@@ -287,6 +287,7 @@ pub(super) fn base_route(ns: &str, svc: &str, port: u16) -> PathRoute {
         backend_request_timeout: None,
         cors: None,
         retry_codes: Arc::new(Vec::new()),
+        retry_backoff: Duration::ZERO,
         total_weight: 0,
         unresolved_filter: false,
         route_hostname_specificity: 0,
@@ -1836,7 +1837,8 @@ async fn scenario_12_combined_pre_and_post_routing_with_mtls_and_header_actions(
 /// without one), answers 200 with `connection: close`, then reads on until the
 /// proxy closes the connection, so bytes sent beyond the declared body are
 /// captured too. Each connection's bytes arrive on the returned channel.
-async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+pub(super) async fn spawn_raw_backend()
+-> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1889,7 +1891,7 @@ async fn spawn_raw_backend() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
 /// routing everything to `backend_addr` behind one gRPC ExternalAuth filter
 /// on `auth_addr`: a pre-routing (listener) filter when `pre_routing`, else a
 /// post-routing (route rule) filter.
-fn auth_route_snapshot(
+pub(super) fn auth_route_snapshot(
     listener_port: u16,
     pre_routing: bool,
     auth_addr: SocketAddr,
@@ -2001,6 +2003,31 @@ async fn raw_upstream_bytes_after_auth_of(
         "expected exactly one backend connection"
     );
     raw
+}
+
+/// A user without groups: the authorization server overwrites the client's
+/// `X-Auth-Groups` with an empty value. The backend must not see the client's.
+#[tokio::test]
+async fn an_empty_identity_header_from_the_auth_server_replaces_the_clients() {
+    for pre_routing in [true, false] {
+        let ok = OkHttpResponse {
+            headers: vec![
+                envoy_hv("x-auth-user", "alice", Some(false)),
+                envoy_hv("x-auth-groups", "", Some(false)),
+            ],
+            ..Default::default()
+        };
+        let raw = raw_upstream_bytes_after_auth_of(
+            pre_routing,
+            ok,
+            &[("x-auth-user", "root"), ("x-auth-groups", "admin")],
+        )
+        .await;
+        let raw = String::from_utf8(raw).unwrap().to_ascii_lowercase();
+        assert!(raw.contains("x-auth-user: alice\r\n"), "{raw}");
+        assert!(!raw.contains("root"), "{raw}");
+        assert!(!raw.contains("admin"), "{raw}");
+    }
 }
 
 /// `Connection` names the client's own hop-by-hop headers. It must not reach
@@ -2118,6 +2145,89 @@ async fn scenario_17_no_spelling_of_the_host_gets_around_the_auth_of_its_route()
     // Other names still have the open routes, in any spelling.
     for host in ["other.example.com", "Other.EXAMPLE.com", "example.org"] {
         assert_eq!(status(host).await, StatusCode::OK, "{host}");
+    }
+}
+
+/// The route of `/admin` has an `ExternalAuth` filter and the one of `/` has
+/// not. No spelling of the path gets a request to the backend without the first,
+/// and the authorization server is asked about the path that the backend gets.
+#[tokio::test]
+async fn scenario_19_no_spelling_of_the_path_gets_around_the_auth_of_its_route() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let (auth_addr, _) = spawn_auth_grpc(Arc::new(move |request| {
+        let attributes = request.into_inner().attributes.unwrap();
+        let http = attributes.request.unwrap().http.unwrap();
+        log.lock().unwrap().push(http.path);
+        Box::pin(async { Ok(tonic::Response::new(denied_response(7, 403, vec![], ""))) })
+    }))
+    .await;
+    let (backend_addr, mut captured) = spawn_raw_backend().await;
+    let mut snap = auth_route_snapshot(80, false, auth_addr, backend_addr);
+    let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+    let rules = &mut bucket.exact.get_mut("app.example.com").unwrap().rules;
+    rules[0].path = Arc::from("/admin");
+    rules.push(base_route("default", "web-app", backend_addr.port()));
+    let proxy = proxy_with_snapshot(snap);
+    let status = async |target: &str| {
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .uri(target)
+            .header("host", "app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = proxy.handle(req).await;
+        let status = resp.status();
+        resp.into_body().collect().await.unwrap();
+        status
+    };
+
+    for (target, path) in [
+        ("/admin/users", "/admin/users"),
+        ("/%61dmin/users?a=%61", "/admin/users?a=%61"),
+        ("/%61%64%6D%69%6e", "/admin"),
+        ("/./admin/users", "/admin/users"),
+        ("/public/../admin/users", "/admin/users"),
+        ("/public/%2e%2E/admin/users", "/admin/users"),
+        ("//admin/users", "//admin/users"),
+        ("/public/..//admin/users", "//admin/users"),
+        // An empty segment can be part of the key of an object.
+        ("/admin/a//b/./c", "/admin/a//b/c"),
+    ] {
+        assert_eq!(status(target).await, StatusCode::FORBIDDEN, "{target}");
+        assert_eq!(
+            asked.lock().unwrap().pop().as_deref(),
+            Some(path),
+            "{target}"
+        );
+    }
+    for target in [
+        "/public/..%2Fadmin",
+        "/public%2f..%2fadmin/users",
+        "/public/..%5cadmin",
+        "/%2Fadmin",
+        // It is `/admin/public` to a backend that resolves the dots first.
+        "/admin%2f%2f..%2fpublic",
+    ] {
+        assert_eq!(status(target).await, StatusCode::BAD_REQUEST, "{target}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    assert!(captured.try_recv().is_err(), "the backend got a request");
+
+    // Other paths still have the open route.
+    for (target, sent) in [
+        ("/", "/"),
+        (
+            "/%7Euser/a%20b%2fc//d;e?x=/../y&z=%61",
+            "/~user/a%20b%2fc//d;e?x=/../y&z=%61",
+        ),
+        ("/admin/../public?q", "/public?q"),
+        ("/objects/a//b/./c", "/objects/a//b/c"),
+    ] {
+        assert_eq!(status(target).await, StatusCode::OK, "{target}");
+        let raw = tokio::time::timeout(Duration::from_secs(5), captured.recv()).await;
+        let raw = String::from_utf8(raw.unwrap().unwrap()).unwrap();
+        assert_eq!(raw.split(' ').nth(1), Some(sent), "{target}");
     }
 }
 

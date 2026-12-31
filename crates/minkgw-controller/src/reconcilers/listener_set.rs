@@ -20,7 +20,7 @@ use crate::reconcilers::{ReconcileContext, ReconcileError};
 use crate::status;
 use crate::store::{
     AllowedRoutesState, ConfigStore, Event, ListenerSetState, ListenerState, NamespacedName,
-    ParentKind, ParentRefState, RouteKind,
+    ParentKind,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::api::Api;
@@ -822,55 +822,18 @@ async fn gateway_exists(client: &kube::Client, key: &NamespacedName) -> Result<b
 }
 
 /// Count the TLSRoutes, or HTTPRoutes and GRPCRoutes, attached to `listener` of
-/// the ListenerSet `key`: those with an accepted parentRef to it that the
-/// listener's `allowedRoutes` admit. Whether the listener is accepted does not
-/// matter, as Gateway API requires.
+/// the ListenerSet `key`.
 pub(crate) fn count_attached_routes(
     store: &ConfigStore,
     key: &NamespacedName,
     listener: &ListenerState,
 ) -> i64 {
-    if listener.protocol == "TLS" {
-        return super::gateway::count_attached_tls_routes(
-            store,
-            ParentKind::ListenerSet,
-            key,
-            listener,
-        );
-    }
-    let is_attached =
-        |kind: RouteKind, parents: &[ParentRefState], route_ns: &str, hostnames: &[String]| {
-            listener.admits_kind(kind)
-                && parents.iter().any(|pr| {
-                    pr.parent_kind == ParentKind::ListenerSet
-                        && pr.accepted
-                        && pr.gateway_namespace == key.namespace
-                        && pr.gateway_name == key.name
-                        && pr
-                            .section_name
-                            .as_ref()
-                            .is_none_or(|section| *section == listener.name)
-                        && pr.port.is_none_or(|port| port == listener.port)
-                })
-                && super::http_route::hostnames_compatible(&listener.hostname, hostnames)
-                && super::http_route::namespace_allowed(
-                    &listener.allowed_routes,
-                    route_ns,
-                    &key.namespace,
-                    store.cached_namespace_labels(route_ns).as_ref(),
-                )
-        };
-    let http = store
-        .http_routes
-        .iter()
-        .filter(|r| is_attached(RouteKind::Http, &r.parent_refs, &r.namespace, &r.hostnames))
-        .count();
-    let grpc = store
-        .grpc_routes
-        .iter()
-        .filter(|r| is_attached(RouteKind::Grpc, &r.parent_refs, &r.namespace, &r.hostnames))
-        .count();
-    (http + grpc) as i64
+    let count = if listener.protocol == "TLS" {
+        super::gateway::count_attached_tls_routes
+    } else {
+        super::gateway::count_attached_http_and_grpc_routes
+    };
+    count(store, ParentKind::ListenerSet, key, listener)
 }
 
 /// Condition types owned by minkgw on `ListenerSet.status.conditions`.

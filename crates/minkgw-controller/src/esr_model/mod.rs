@@ -14,6 +14,7 @@ pub(crate) mod identity;
 mod identity_scenarios;
 pub(crate) mod kinds;
 pub(crate) mod properties;
+mod request_scenarios;
 pub(crate) mod scenarios;
 pub(crate) mod scheduler;
 pub(crate) mod world;
@@ -49,6 +50,12 @@ pub(crate) mod mutations {
         static ONE_SLICE_PER_PORT_NAME: Cell<bool> = const { Cell::new(false) };
         static PORT_NAMES_CHANGE_SILENTLY: Cell<bool> = const { Cell::new(false) };
         static SLICES_STAND_FOR_THEIR_SERVICE: Cell<bool> = const { Cell::new(false) };
+        static OVERLAPPING_HOSTNAMES_CONFLICT: Cell<bool> = const { Cell::new(false) };
+        static REJECTED_LISTENERS_ARE_LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+        static UNREADABLE_OBJECT_FAILS_THE_WATCH: Cell<bool> = const { Cell::new(false) };
+        static ROUTES_HAVE_NO_BUDGET: Cell<bool> = const { Cell::new(false) };
+        static ROUTES_OVER_BUDGET_ARE_DROPPED: Cell<bool> = const { Cell::new(false) };
+        static SMALL_BUDGETS: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) struct MutationGuard {
@@ -245,6 +252,55 @@ pub(crate) mod mutations {
 
     pub(crate) fn with_slices_stand_for_their_service() -> MutationGuard {
         set(&SLICES_STAND_FOR_THEIR_SERVICE)
+    }
+
+    pub(crate) fn overlapping_hostnames_conflict() -> bool {
+        OVERLAPPING_HOSTNAMES_CONFLICT.with(Cell::get)
+    }
+
+    pub(crate) fn with_overlapping_hostnames_conflict() -> MutationGuard {
+        set(&OVERLAPPING_HOSTNAMES_CONFLICT)
+    }
+
+    pub(crate) fn rejected_listeners_are_left_out() -> bool {
+        REJECTED_LISTENERS_ARE_LEFT_OUT.with(Cell::get)
+    }
+
+    pub(crate) fn with_rejected_listeners_are_left_out() -> MutationGuard {
+        set(&REJECTED_LISTENERS_ARE_LEFT_OUT)
+    }
+
+    pub(crate) fn unreadable_object_fails_the_watch() -> bool {
+        UNREADABLE_OBJECT_FAILS_THE_WATCH.with(Cell::get)
+    }
+
+    pub(crate) fn with_unreadable_object_fails_the_watch() -> MutationGuard {
+        set(&UNREADABLE_OBJECT_FAILS_THE_WATCH)
+    }
+
+    pub(crate) fn routes_have_no_budget() -> bool {
+        ROUTES_HAVE_NO_BUDGET.with(Cell::get)
+    }
+
+    pub(crate) fn with_routes_have_no_budget() -> MutationGuard {
+        set(&ROUTES_HAVE_NO_BUDGET)
+    }
+
+    pub(crate) fn routes_over_budget_are_dropped() -> bool {
+        ROUTES_OVER_BUDGET_ARE_DROPPED.with(Cell::get)
+    }
+
+    pub(crate) fn with_routes_over_budget_are_dropped() -> MutationGuard {
+        set(&ROUTES_OVER_BUDGET_ARE_DROPPED)
+    }
+
+    pub(crate) fn small_budgets() -> bool {
+        SMALL_BUDGETS.with(Cell::get)
+    }
+
+    /// Not a fault: a model reaches limits a thousand times smaller with few routes.
+    pub(crate) fn with_small_budgets() -> MutationGuard {
+        set(&SMALL_BUDGETS)
     }
 
     pub(crate) fn compiling_fresh_oracle() -> bool {

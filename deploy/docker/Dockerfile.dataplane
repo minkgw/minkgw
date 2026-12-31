@@ -1,5 +1,5 @@
-# syntax=docker/dockerfile:1.7
-FROM rust:1.100.1-alpine AS builder
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
 RUN apk add --no-cache musl-dev cmake make perl build-base protoc
 
 WORKDIR /src
@@ -14,7 +14,7 @@ COPY proto/ proto/
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=cargo-target-dataplane-release,target=/src/target \
-    cargo build --release -p minkgw-dataplane \
+    cargo build --locked --release -p minkgw-dataplane \
     && mkdir -p /out && cp /src/target/release/minkgw-dataplane /out/minkgw-dataplane
 
 # The binary contains Rust's standard library.

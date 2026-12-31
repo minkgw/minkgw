@@ -544,17 +544,11 @@ pub(crate) async fn spawn_test_config_server(
     let server = ConfigServer {
         tx,
         store,
-        shutdown: shutdown.clone(),
+        shutdown,
         auth: crate::dataplane_auth::fake::authenticator(),
     };
     tokio::spawn(async move {
-        let incoming =
-            tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
-        ConfigServer::transport()
-            .add_service(server.into_service())
-            .serve_with_incoming_shutdown(incoming, shutdown.cancelled())
-            .await
-            .unwrap();
+        server.serve(listener, None).await.unwrap();
         if let Some(events) = events {
             events.lock().unwrap().push("grpc_server_stopped");
         }

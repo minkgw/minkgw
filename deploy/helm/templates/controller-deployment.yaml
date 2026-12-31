@@ -206,9 +206,18 @@ spec:
             {{- end }}
             - name: MINKGW_DATAPLANE_SERVICE_TYPE
               value: {{ .Values.dataplane.service.type | default "LoadBalancer" | quote }}
-            {{- if .Values.dataplane.service.annotations }}
+            {{- with .Values.dataplane.service.annotations }}
+            {{- $annotations := dict }}
+            {{- $pairs := "" }}
+            {{- range $k, $v := . }}
+            {{- $_ := set $annotations $k (toString $v) }}
+            {{- $pairs = printf "%s%s=%s," $pairs $k (toString $v) }}
+            {{- end }}
+            - name: MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON
+              value: {{ $annotations | toJson | quote }}
+            # Only for controller images up to 0.9.0, which do not read the JSON.
             - name: MINKGW_DATAPLANE_SERVICE_ANNOTATIONS
-              value: {{ range $k, $v := .Values.dataplane.service.annotations }}{{ $k }}={{ $v }},{{ end }}
+              value: {{ $pairs | quote }}
             {{- end }}
             {{- if .Values.dataplane.service.loadBalancerIpAnnotation }}
             - name: MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION
@@ -260,7 +269,7 @@ spec:
               value: /etc/grpc-tls/tls.crt
             - name: GRPC_TLS_KEY
               value: /etc/grpc-tls/tls.key
-            # Checked at start, because the dataplanes verify the controller with it.
+            # Checked here too, because the dataplanes verify the controller with it.
             - name: GRPC_TLS_CA
               value: /etc/grpc-tls/ca.crt
             {{- end }}

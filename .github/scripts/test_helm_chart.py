@@ -142,11 +142,9 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertTrue(VALUES_SCHEMA.is_file(), "missing deploy/helm/values.schema.json")
         schema = json.loads(VALUES_SCHEMA.read_text(encoding="utf-8"))
         self.assertEqual(schema.get("type"), "object")
-        self.assertNotIn("additionalProperties", schema)
         self.assertNotIn("required", schema)
 
         ctrl_props = schema["properties"]["controller"]["properties"]
-        self.assertNotIn("replicas", ctrl_props)
         self.assertIs(ctrl_props["leaderSelector"].get("additionalProperties"), False)
         self.assertEqual(
             ctrl_props["leaderSelector"]["properties"]["enabled"],
@@ -195,8 +193,6 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertEqual(ctrl_props["priorityClassName"], {"type": "string"})
 
         dp_props = schema["properties"]["dataplane"]["properties"]
-        self.assertNotIn("replicasPerGateway", dp_props)
-        self.assertNotIn("staleConfigGraceSeconds", dp_props)
         self.assertEqual(dp_props["manageReplicas"], {"type": "boolean"})
         self.assertIs(dp_props["autoscaling"].get("additionalProperties"), False)
         hpa_props = dp_props["autoscaling"]["properties"]
@@ -244,11 +240,40 @@ class HelmStaticContractTests(unittest.TestCase):
         self.assertEqual(dp_props["tolerations"], {"type": "array", "items": {"type": "object"}})
         self.assertEqual(dp_props["priorityClassName"], {"type": "string"})
         self.assertEqual(
-            dp_props["service"],
-            {
-                "type": "object",
-                "properties": {"loadBalancerIpAnnotation": {"type": "string"}},
-            },
+            dp_props["service"]["properties"]["loadBalancerIpAnnotation"], {"type": "string"}
+        )
+
+    def test_values_schema_knows_every_key(self) -> None:
+        """An unknown key is a mistake, except in values that Kubernetes defines.
+
+        Helm checks values.yaml itself too, so a new value needs an entry here.
+        """
+        open_objects = []
+
+        def visit(node: dict, path: str) -> None:
+            if node.get("type") != "object":
+                return
+            if "properties" not in node:
+                open_objects.append(path)
+                return
+            self.assertIs(node.get("additionalProperties"), False, path)
+            for name, child in node["properties"].items():
+                visit(child, f"{path}.{name}".lstrip("."))
+
+        visit(json.loads(VALUES_SCHEMA.read_text(encoding="utf-8")), "")
+        self.assertEqual(
+            open_objects,
+            [
+                "global",
+                "controller.securityContext",
+                "controller.containerSecurityContext",
+                "controller.resources",
+                "controller.affinity",
+                "controller.nodeSelector",
+                "dataplane.nodeSelector",
+                "dataplane.service.annotations",
+                "serviceAccount.annotations",
+            ],
         )
 
     def test_controller_templates_preserve_zero_false_and_helpers(self) -> None:
@@ -292,13 +317,6 @@ class HelmStaticContractTests(unittest.TestCase):
                 rbac_text,
             ),
             "leader-election leases Role rule must grant exactly get/create/update without patch",
-        )
-        self.assertIsNotNone(
-            re.search(
-                r'apiGroups:\s*\["autoscaling"\]\s*\n\s*resources:\s*\n\s*-\s*horizontalpodautoscalers\s*\n\s*verbs:\s*\["get",\s*"list",\s*"watch",\s*"create",\s*"patch",\s*"update",\s*"delete"\]',
-                rbac_text,
-            ),
-            "controller ClusterRole must grant autoscaling/horizontalpodautoscalers CRUD+watch verbs",
         )
 
         for env_name in (
@@ -561,6 +579,21 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         own = self._template_controller_env("--set", "grpcTls.secretName=own")
         self.assertEqual(own["MINKGW_GRPC_TLS_SECRET"], "own")
 
+    def test_controller_pod_meets_the_restricted_pod_security_standard(self) -> None:
+        # A namespace with the Pod Security level "restricted" refuses other pods.
+        deployment = self._template_controller_raw()
+        for line in (
+            "runAsNonRoot: true",
+            "runAsUser: 1000",
+            "seccompProfile:\n          type: RuntimeDefault",
+            "allowPrivilegeEscalation: false",
+            "drop:\n              - ALL",
+        ):
+            self.assertIn(f"{line}\n", deployment)
+        self.assertNotRegex(deployment, r"hostNetwork|hostPID|hostIPC|hostPort|hostPath|privileged")
+        volumes = deployment.split("\n      volumes:\n")[1]
+        self.assertEqual(re.findall(r"^          (\w+):$", volumes, re.M), ["secret"])
+
     def test_controller_network_policy_is_opt_in(self) -> None:
         name = "controller-networkpolicy.yaml"
         self.assertIsNone(_find_doc_by_source(self._template_full_docs(), name))
@@ -696,6 +729,40 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             rbac,
             r'resources: \["gatewayclasses"\]\n\s+resourceNames: \["edge"\]\n\s+verbs: \["patch"\]',
         )
+
+    def test_controller_has_only_the_permissions_that_it_uses(self) -> None:
+        """A new entry needs a call in the controller that makes it necessary."""
+        docs = _find_docs_by_source(self._template_full_docs(), "controller-rbac.yaml")
+        role = next(doc for doc in docs if re.search(r"(?m)^kind: ClusterRole$", doc))
+        granted: dict[str, set[str]] = {}
+        for rule in role.split("- apiGroups:")[1:]:
+            rule = re.sub(r"(?m)^\s*#.*$", "", rule)
+            named = " (named)" if "resourceNames:" in rule else ""
+            resources = re.search(r"resources:(.*?)(?:resourceNames|verbs):", rule, re.S).group(1)
+            verbs = re.search(r"verbs: \[(.*?)\]", rule).group(1)
+            for resource in re.findall(r"[a-z]+(?:/status)?", resources):
+                granted.setdefault(resource + named, set()).update(re.findall(r"[a-z]+", verbs))
+        status = (
+            "gatewayclasses gateways httproutes grpcroutes tlsroutes tcproutes udproutes"
+            " backendtlspolicies listenersets"
+        ).split()
+        read = [*status, "referencegrants", "configmaps", "namespaces", "endpointslices"]
+        expected = {resource: "get list watch" for resource in read}
+        expected |= {f"{resource}/status": "patch" for resource in status}
+        expected |= {
+            "gatewayclasses": "get list watch create",
+            "gatewayclasses (named)": "patch",
+            "services": "get list watch create patch delete",
+            "secrets": "get list watch create patch delete",
+            "deployments": "get list watch create patch",
+            "poddisruptionbudgets": "get create patch delete",
+            "horizontalpodautoscalers": "get create patch delete",
+            "tokenreviews": "create",
+            "clusterrolebindings": "list",
+            "leases (named)": "get",
+            "events": "create patch",
+        }
+        self.assertEqual(granted, {name: set(verbs.split()) for name, verbs in expected.items()})
 
     def test_installs_can_detect_each_other(self) -> None:
         # The labels, the Lease name and the permissions that the controller relies on.
@@ -1010,6 +1077,37 @@ class HelmTemplateMatrixTests(unittest.TestCase):
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_ENABLED"], "true")
         self.assertEqual(cli_envs["MINKGW_DATAPLANE_PDB_MAX_UNAVAILABLE"], "1")
 
+    def test_values_that_only_other_charts_or_kubernetes_know_are_accepted(self) -> None:
+        env = self._template_controller_env(
+            # From a parent chart that has minkgw as a dependency.
+            *("--set", "global.region=eu", "--set", "enabled=true"),
+            *("--set", "controller.resources.limits.cpu=1"),
+            *("--set", "controller.securityContext.fsGroupChangePolicy=OnRootMismatch"),
+            *("--set", "dataplane.service.annotations.internal=true"),
+            *("--set", "dataplane.resources.requests.cpu=0.5"),
+            *("--set", "dataplane.tracing.endpoint=http://otel:4317"),
+            *("--set", "dataplane.tracing.samplerArg=0.1"),
+            *("--set-string", "dataplane.threads=4,dataplane.accessLog=true"),
+            *("--set-string", "controller.grpcPort=443,serviceAccount.annotations.a=1"),
+        )
+        self.assertEqual(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON"], '{"internal":"true"}')
+        self.assertEqual(env["MINKGW_DATAPLANE_CPU_REQUEST"], "0.5")
+        self.assertEqual(env["MINKGW_DATAPLANE_TRACES_SAMPLER_ARG"], "0.1")
+        self.assertEqual(env["MINKGW_DATAPLANE_THREADS"], "4")
+        self.assertEqual(env["MINKGW_DATAPLANE_ACCESS_LOG"], "true")
+        self.assertRegex(env["MINKGW_CONTROLLER_ADDR"], ":443$")
+
+    def test_service_annotations_keep_their_commas(self) -> None:
+        annotations = {"example.com/subnets": "a,b", "example.com/tags": 'x=1,y="2": #3'}
+        env = self._template_controller_env(
+            "--set-json", f"dataplane.service.annotations={json.dumps(annotations)}"
+        )
+        self.assertEqual(json.loads(env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON"]), annotations)
+        self.assertEqual(
+            env["MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"],
+            'example.com/subnets=a,b,example.com/tags=x=1,y="2": #3,',
+        )
+
     def test_custom_overrides_and_json_serialization(self) -> None:
         custom = self._template_controller_env(
             "--set",
@@ -1264,6 +1362,27 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             ("--set", "dataplane.autoscaling.bogus=1"),
             ("--set", "controller.pdb.bogus=1"),
             ("--set", "controller.leaderSelector.bogus=true"),
+            ("--set", "dataplan.replicasPerGateway=3"),
+            ("--set", "controller.replcas=2"),
+            ("--set", "dataplane.replicaPerGateway=3"),
+            ("--set", "dataplane.pdb.minAvailable=1"),
+            ("--set", "dataplane.service.loadBalancerIP=192.0.2.1"),
+            ("--set", "dataplane.topologySpread.enable=false"),
+            ("--set", "dataplane.tracing.endpont=http://otel:4317"),
+            # The data plane pods never get a CPU limit.
+            ("--set", "dataplane.resources.limits.cpu=1"),
+            ("--set", "grpcTls.enable=false"),
+            ("--set", "serviceAccount.annotation.a=b"),
+            # Any string would switch these on.
+            ("--set-string", "grpcTls.enabled=false"),
+            ("--set-string", "serviceAccount.create=false"),
+            # A number would end up as "%!s(int64=1234567)" in the image.
+            ("--set", "controller.image.tag=1234567"),
+            ("--set", "dataplane.image.pullPolicy=never"),
+            ("--set", "dataplane.service.type=Loadbalancer"),
+            # These were replaced by the default.
+            ("--set", "dataplane.replicasPerGateway=0"),
+            ("--set", "dataplane.threads=many"),
         )
         for bad_args in schema_only_bad_cases:
             with self.subTest(args=bad_args, schema_validation=True):

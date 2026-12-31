@@ -7,6 +7,7 @@
 //! isolation, misdirected-request detection, redirects, CORS, body limits,
 //! weighted backend choice, timeouts, URL rewrites and mirrors.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use crate::ext_authz::ExternalAuthFilter;
 use crate::metrics::{ProxyMetrics, RouteMetrics};
 use crate::mirror::{Mirror, select_mirrors_with_choices};
 use crate::pool::Pool;
+use crate::request_path::{has_dot_segment, is_plain, matching_path, with_decoded_slashes};
 use crate::router::{
     BackendTlsEntry, BackendTlsInfo, ClientIdentity, CorsConfig, ListenerBucket, MirrorTarget,
     PathRoute, ProxySnapshot, RequestHeaders, WeightedSelection, cors_allow_origin_value,
@@ -74,8 +76,9 @@ fn is_port_suffix(suffix: &str) -> bool {
 pub struct RequestFacts<'a, H: RequestHeaders + ?Sized> {
     /// The request's [`routing_host`] (from `Host`, else the URI authority).
     pub host: &'a str,
+    /// The [`forwarded_path`](crate::request_path::forwarded_path).
     pub path: &'a str,
-    /// Path plus query as it appeared on the request line.
+    /// That path plus the query.
     pub path_and_query: &'a str,
     pub query: Option<&'a str>,
     /// Method name as it appeared on the request line (`GET`, `POST`, ...).
@@ -336,7 +339,8 @@ fn appended_value<'a>(
 pub struct Forward {
     pub service_name: Arc<str>,
     pub port: u16,
-    /// The endpoint pool for the chosen backend, if it has endpoints.
+    /// The endpoint pool for the chosen backend. It is empty while the Service
+    /// has no ready endpoint, and `None` if there is no such Service or port.
     pub pool: Option<Arc<Pool>>,
     /// BackendTLSPolicy for the chosen backend; overrides `upstream_tls`.
     pub backend_tls: Option<Arc<BackendTlsInfo>>,
@@ -365,6 +369,7 @@ pub struct Forward {
     pub has_timeout: bool,
     pub max_retries: u32,
     pub retry_codes: Arc<Vec<u16>>,
+    pub retry_backoff: Duration,
     /// Request body limit.
     pub max_request_body_bytes: u64,
     pub request_headers: HeaderMutations,
@@ -581,9 +586,29 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         local_port,
         bucket.map(|b| b.listener_hostname.as_ref())
     );
-    let Some(pr) = bucket
-        .and_then(|b| b.match_request(host, facts.path, facts.method, facts.headers, facts.query))
-    else {
+    let plain = is_plain(facts.path);
+    let path = if plain {
+        Cow::Borrowed(facts.path)
+    } else {
+        matching_path(facts.path)
+    };
+    let route_for = |path: &str| {
+        bucket.and_then(|b| b.match_request(host, path, facts.method, facts.headers, facts.query))
+    };
+    let matched = route_for(&path);
+    // A backend can take an encoded slash for a slash. The route of the path that
+    // it then sees must be the same, or its filters could be avoided this way.
+    if !plain
+        && let Some(path) = with_decoded_slashes(&path)
+        && (has_dot_segment(&path)
+            || matched.map(std::ptr::from_ref) != route_for(&path).map(std::ptr::from_ref))
+    {
+        log::debug!(
+            "the encoded slashes in the path of a request to {host} make its route unclear"
+        );
+        return Plan::Respond(Reply::empty(400));
+    }
+    let Some(pr) = matched else {
         let mut reply = Reply::text(404, "no route");
         reply.keepalive = false;
         return Plan::Respond(reply);
@@ -619,8 +644,7 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
     });
 
     if let Some(redirect) = &pr.redirect {
-        let location =
-            redirect_location(pr, redirect, host, facts.path, original_scheme, local_port);
+        let location = redirect_location(pr, redirect, &facts, original_scheme, local_port);
         return respond_after_auth(
             pr,
             Reply::empty(redirect.status_code)
@@ -859,6 +883,7 @@ pub fn plan_request_with_choices<H: RequestHeaders + ?Sized>(
         has_timeout,
         max_retries: pr.max_retries,
         retry_codes: Arc::clone(&pr.retry_codes),
+        retry_backoff: pr.retry_backoff,
         max_request_body_bytes,
         request_headers,
         response_headers,
@@ -929,20 +954,21 @@ fn header_value(s: &str) -> HeaderValue {
     HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// `Location` for an HTTPRoute RequestRedirect filter.
-fn redirect_location(
+/// `Location` for an HTTPRoute RequestRedirect filter. The query of the request
+/// is kept, unless the path of the filter has a query or a fragment of its own.
+fn redirect_location<H: RequestHeaders + ?Sized>(
     pr: &PathRoute,
     redirect: &crate::router::RedirectConfig,
-    host: &str,
-    path: &str,
+    request: &RequestFacts<'_, H>,
     original_scheme: &str,
     original_port: u16,
 ) -> String {
+    let path = request.path;
     let mut location = String::new();
     let effective_scheme = redirect.scheme.as_deref().unwrap_or(original_scheme);
     location.push_str(effective_scheme);
     location.push_str("://");
-    location.push_str(redirect.hostname.as_deref().unwrap_or(host));
+    location.push_str(redirect.hostname.as_deref().unwrap_or(request.host));
 
     // Port: explicit wins; a scheme change defaults to the new scheme's port
     // (omitted); a kept scheme keeps the listener port.
@@ -975,6 +1001,12 @@ fn redirect_location(
             _ => location.push_str(path),
         },
         None => location.push_str(path),
+    }
+    if let Some(query) = request.query
+        && !location.contains(['?', '#'])
+    {
+        location.push('?');
+        location.push_str(query);
     }
     location
 }
@@ -1329,6 +1361,50 @@ mod tests {
             socket_is_tls: tls,
             sni: None,
             peer_ip: None,
+        }
+    }
+
+    /// The query of the request can hold what the target needs, such as the
+    /// `code` of a login. One in the path of the filter was put there on purpose.
+    #[tokio::test]
+    async fn a_redirect_keeps_the_query_of_the_request() {
+        for (path, path_type, query, expected) in [
+            (None, "", Some("a=1&b=%2F"), "/docs/intro?a=1&b=%2F"),
+            (None, "", Some(""), "/docs/intro?"),
+            (None, "", None, "/docs/intro"),
+            (Some("/new"), "ReplaceFullPath", Some("a=1"), "/new?a=1"),
+            (
+                Some("/new"),
+                "ReplacePrefixMatch",
+                Some("a=1"),
+                "/new/intro?a=1",
+            ),
+            (Some("/new?v=2"), "ReplaceFullPath", Some("a=1"), "/new?v=2"),
+            (Some("/new#top"), "ReplaceFullPath", Some("a=1"), "/new#top"),
+        ] {
+            let mut snap = catch_all_snapshot("app.example.com", "docs");
+            let bucket = &mut snap.listeners_by_port.get_mut(&80).unwrap()[0];
+            let route = &mut bucket.exact.get_mut("app.example.com").unwrap().rules[0];
+            route.path = Arc::from("/docs");
+            route.redirect = Some(crate::router::RedirectConfig {
+                scheme: Some("https".to_string()),
+                hostname: None,
+                port: None,
+                path: path.map(str::to_string),
+                path_type: path_type.to_string(),
+                status_code: 301,
+            });
+            let hdrs = HeaderMap::new();
+            let facts = RequestFacts {
+                query,
+                ..request_facts(&hdrs, "/docs/intro", false)
+            };
+            let Plan::Respond(reply) = plan_request(&snap, facts, metrics()).await else {
+                panic!("expected a redirect for {path:?} {query:?}");
+            };
+            let location = reply.headers.iter().find(|(name, _)| name == "location");
+            let expected = format!("https://app.example.com{expected}");
+            assert_eq!(location.unwrap().1, expected, "{path:?} {query:?}");
         }
     }
 
@@ -1773,6 +1849,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-b".into(),
@@ -1788,6 +1865,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: true,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-c".into(),
@@ -1798,6 +1876,7 @@ mod tests {
                         port: 8443,
                     }],
                     backend_tls: None,
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-d".into(),
@@ -1813,6 +1892,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()
@@ -2302,6 +2382,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-mirror".into(),
@@ -2317,6 +2398,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()

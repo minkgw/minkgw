@@ -107,6 +107,12 @@ pub const fn is_reserved_port(port: u16) -> bool {
     matches!(port, HEALTH_PORT | METRICS_PORT)
 }
 
+/// The regular expression for a whole gRPC service or method name that `pattern`
+/// from a GRPCRoute matches. The controller checks it, and data planes use it.
+pub fn whole_name_pattern(pattern: &str) -> String {
+    format!("^(?:{pattern})$")
+}
+
 /// Hostname specificity score used by `GatewayRouteHostnameIntersectionPrecedence`
 /// across the controller and dataplane:
 /// exact hostname > more-specific wildcard (`*.a.b`) > less-specific wildcard (`*.b`) > empty/`*`.

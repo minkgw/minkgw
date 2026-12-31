@@ -78,6 +78,10 @@ async fn settle(expected: Instant) {
 /// Send `body` through the proxy and compare the outcome with the case.
 /// Returns how many attempts the backend saw.
 async fn run(case: &Case, body: Body) -> usize {
+    run_with_backoff(case, body, 0).await
+}
+
+async fn run_with_backoff(case: &Case, body: Body, backoff: u64) -> usize {
     let addr: SocketAddr = "10.0.0.1:8080".parse().unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let (near, far) = tokio::io::duplex(1 << 16);
@@ -90,6 +94,7 @@ async fn run(case: &Case, body: Body) -> usize {
     route.backend_request_timeout = case.backend_request.map(ms);
     route.max_retries = 5;
     route.retry_codes = Arc::new(vec![503]);
+    route.retry_backoff = ms(backoff);
     let snap = snapshot(
         vec![listener(HOST, vec![route])],
         &[("default", "primary", addr)],
@@ -216,4 +221,39 @@ async fn the_request_deadline_covers_buffering_for_a_retry() {
         expected: (504, true, 250),
     };
     assert_eq!(run(&case, Body::new(StalledBody)).await, 0);
+}
+
+/// `retry.backoff` is between two attempts, not before the first one, and does
+/// not count for the timeout of an attempt. The request deadline ends it.
+#[tokio::test(start_paused = true)]
+async fn a_retry_waits_for_its_backoff_within_the_request_deadline() {
+    for (request, answers, expected, attempts) in [
+        (None, &[(200, 10, 0)][..], (200, true, 10), 1),
+        (
+            None,
+            &[(503, 10, 0), (503, 10, 0), (200, 90, 0)],
+            (200, true, 210),
+            3,
+        ),
+        (
+            Some(211),
+            &[(503, 10, 0), (503, 10, 0), (200, 90, 0)],
+            (200, true, 210),
+            3,
+        ),
+        (
+            Some(100),
+            &[(503, 10, 0), (503, 10, 0), (200, 90, 0)],
+            (504, true, 100),
+            2,
+        ),
+    ] {
+        let case = Case {
+            request,
+            backend_request: Some(100),
+            answers,
+            expected,
+        };
+        assert_eq!(run_with_backoff(&case, Body::empty(), 50).await, attempts);
+    }
 }

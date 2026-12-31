@@ -391,6 +391,15 @@ Require a sampled mirror to carry the same body bytes as the primary. Before Pha
 
 Use a healthy mirror and 100% sampling. Send a five-byte POST, then repeat with a chunked body. Test immediate selection and selection after route auth. At both peers, parse the wire framing and compare the complete decoded payload with the fixture. Check the length when present, the terminating chunk for chunked encoding and any promised trailers. Fail on a missing request or premature EOF even when dispatch was recorded. Keep the denied case at zero sends.
 
+#### Empty values and spellings of a path
+
+Two bugs of 0.9.0 let a client past what its route asks for, and the [request model](../crates/minkgw-dataplane/src/rama/dp_model/scenarios.rs) now has a scenario and deliberate faults for each.
+
+- **An authorization server overwrites a header with an empty value.** The backend must get none of what the client sent under that name, on the first attempt and on a retry. Without an authorization server it gets the client's value.
+- **A client spells `/admin` in another way,** such as `/public/../admin`, `//admin` or `/%61dmin/%2e/x`. The route for `/admin` and its authorization servers get the request, never the open route for `/`. The authorization servers and the backend are told the same path. `/public%2F..%2Fadmin` leads to one route or the other, depending on who reads it, and gets 400.
+
+The faults are an adapter that skips the empty value, one that uses the path as it was sent, and one that shows only the backend that path. How the core matches a doubled or an encoded slash has no deliberate fault, because the test hooks of the core are not in the build that the adapter links. The scenarios do check the result.
+
 ### 4.4 One clock for deadlines
 
 Use Tokio's monotonic clock for decisions driven by Tokio timers. Preserve existing `std::time::Instant` arguments by reading `tokio::time::Instant::now().into_std()` at the decision sites. Keep the existing `from_std` conversions at `timeout_at`. This needs no clock trait on the hot path.
@@ -424,6 +433,18 @@ Give `a/db` and `b/db` the same port and distinct peers. Route to each in turn a
 **Weighted position.** Today `l4_targets` rebuilds each target with its counter at zero. Preserve the counter across applies when the Gateway, listener name, transport, port and ordered list of `(namespace, Service, port, weight)` tuples are unchanged. Retain this identity alongside the target. Reuse the target `Arc` and resolve endpoints from the current snapshot. A changed list starts at position zero. TCP and UDP have independent counters.
 
 For each transport, start at zero with weights `[1, 1]`. Open four sequential TCP connections or four new UDP sessions. Publish an unrelated HTTP change between each pair of selections. Require `A, B, A, B` with and without the updates. An extra datagram on a live session between selections keeps its backend and consumes no position. Also check a weight change and a zero-total list, for which `L4RouteTarget::select` returns `None`.
+
+### 4.6 Which listener gets a TLS name
+
+HTTPS and TLS listeners can share a port. The most specific hostname gets the connection, whichever protocol its listener has. At the same hostname it is the TLS listener. Up to 0.9.0 a TLS listener got every name that it matches, so a TLSRoute on `*.example.com` took over the connections of an HTTPS listener for `shop.example.com`.
+
+The model adds and removes nine listeners in every order. The production `apply_config` installs each config on top of the one before, and clients ask for three names. Two of the listeners are on another port and must never have a say. Which listener gets a name stands in a table of the scenario, so the harness does not repeat the comparison of the [mux](../crates/minkgw-dataplane-core/src/l4_proxy.rs).
+
+### 4.7 An accept loop without files
+
+An accept that fails because the process has no file left leaves the connection in the queue. The next one would fail at once, so the loop waits for 250 ms. It does not wait if only the client of one connection has gone, and the drain ends the wait.
+
+The model runs the production `accept_until_drained` over a scripted listening socket. Like Linux, the socket needs a file before it looks at its queue. Clients connect, some of them close the connection before it is accepted, files run out and become free, and the drain starts. After every step, each client that has not closed its connection must be served or still wait, in the order of arrival. The model cannot reach how the limit of open files is raised at the start, because that is a property of the process. A [test](../crates/minkgw-dataplane/tests/open_files.rs) starts the binary with a low limit instead.
 
 ## 5. Concurrent workers and connection lifetimes
 

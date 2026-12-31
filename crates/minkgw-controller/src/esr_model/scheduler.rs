@@ -1098,6 +1098,15 @@ impl Sim {
         (("endpointslices".into(), ns.clone(), slice_name), slice)
     }
 
+    /// A fault: as up to 0.9.0, the watch of a kind lists again and again while
+    /// the cluster has an object of it that cannot be read.
+    fn watch_fails(&self, kind: Kind) -> bool {
+        super::mutations::unreadable_object_fails_the_watch()
+            && self.cluster.objects.iter().any(|(key, obj)| {
+                Kind::of_resource(&key.0) == Some(kind) && !self.kind(kind).can_read(obj)
+            })
+    }
+
     pub(crate) fn enabled(&self) -> Vec<Step> {
         let mut steps = Vec::new();
         if self.user_budget > 0 {
@@ -1142,7 +1151,9 @@ impl Sim {
         }
         steps.extend(self.unfinished_rollouts().map(Step::Rollout));
         for &kind in self.kinds.keys() {
-            if self.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty()) {
+            if self.cluster.watch.get(&kind).is_some_and(|q| !q.is_empty())
+                && !self.watch_fails(kind)
+            {
                 steps.push(Step::Watch(kind));
             }
         }
@@ -1290,46 +1301,7 @@ impl Sim {
                 self.settled_initial_listener_sets.clear();
                 self.ls_pending_before_stage2 = 0;
             }
-            Step::Watch(kind) => {
-                let (key, obj) = self
-                    .cluster
-                    .watch
-                    .get_mut(kind)
-                    .and_then(std::collections::VecDeque::pop_front)
-                    .expect("enabled");
-                let short = (key.1.clone(), key.2.clone());
-                if let Some(left) = self.listing.get_mut(kind) {
-                    *left -= 1;
-                    if *left == 0 {
-                        self.listing.remove(kind);
-                    }
-                }
-                for (owner_kind, owner) in self.kind(*kind).owners(&short, obj.as_ref()) {
-                    if let Some(model) = self.kinds.get_mut(&owner_kind) {
-                        model.sched_mut().queue.insert(owner);
-                    }
-                }
-                let woken = {
-                    let gcs = || self.cached_of::<GatewayClass>(Kind::GatewayClass);
-                    let gws = || self.cached_gateways();
-                    let btls = || self.cached_of::<BackendTLSPolicy>(Kind::BackendTLSPolicy);
-                    let caches = WatchCaches {
-                        gateway_classes: &gcs,
-                        gateways: &gws,
-                        backend_tls_policies: &btls,
-                        template: &h.template,
-                    };
-                    self.kind(*kind)
-                        .cache_then(&short, obj.as_ref(), &self.store, &caches)
-                };
-                for (dep_kind, dep_key) in woken {
-                    if let Some(model) = self.kinds.get_mut(&dep_kind) {
-                        model.sched_mut().queue.insert(dep_key);
-                    }
-                }
-                let store = Arc::clone(&self.store);
-                self.kind_mut(*kind).deliver(short, obj, &store);
-            }
+            Step::Watch(kind) => self.apply_watch(*kind, h),
             Step::Bus(kind) => {
                 let store = Arc::clone(&self.store);
                 let woken = self.kind_mut(*kind).bus(&store);
@@ -1400,6 +1372,61 @@ impl Sim {
         }
         self.drain_tap();
         self.advance_startup_stages();
+    }
+
+    /// Take the next watch event of `kind` to its reflector, and wake whom it wakes.
+    fn apply_watch(&mut self, kind: Kind, h: &Harness) {
+        let (key, obj) = self
+            .cluster
+            .watch
+            .get_mut(&kind)
+            .and_then(std::collections::VecDeque::pop_front)
+            .expect("enabled");
+        let short = (key.1.clone(), key.2.clone());
+        let listed = self.listing.contains_key(&kind);
+        if let Some(left) = self.listing.get_mut(&kind) {
+            *left -= 1;
+            if *left == 0 {
+                self.listing.remove(&kind);
+            }
+        }
+        if let Some(obj) = &obj
+            && !self.kind(kind).passes_on(obj, listed)
+        {
+            // The startup waits only for the objects that the reflector has.
+            match kind {
+                Kind::GatewayClass => self.initial_gateway_classes.remove(&short),
+                Kind::Gateway => self.initial_gateways.remove(&short),
+                Kind::ListenerSet => self.initial_listener_sets.remove(&short),
+                _ => false,
+            };
+            return;
+        }
+        for (owner_kind, owner) in self.kind(kind).owners(&short, obj.as_ref()) {
+            if let Some(model) = self.kinds.get_mut(&owner_kind) {
+                model.sched_mut().queue.insert(owner);
+            }
+        }
+        let woken = {
+            let gcs = || self.cached_of::<GatewayClass>(Kind::GatewayClass);
+            let gws = || self.cached_gateways();
+            let btls = || self.cached_of::<BackendTLSPolicy>(Kind::BackendTLSPolicy);
+            let caches = WatchCaches {
+                gateway_classes: &gcs,
+                gateways: &gws,
+                backend_tls_policies: &btls,
+                template: &h.template,
+            };
+            self.kind(kind)
+                .cache_then(&short, obj.as_ref(), &self.store, &caches)
+        };
+        for (dep_kind, dep_key) in woken {
+            if let Some(model) = self.kinds.get_mut(&dep_kind) {
+                model.sched_mut().queue.insert(dep_key);
+            }
+        }
+        let store = Arc::clone(&self.store);
+        self.kind_mut(kind).deliver(short, obj, &store);
     }
 
     fn record_settlement(&mut self, kind: Kind, key: &Key) {

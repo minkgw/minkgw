@@ -156,17 +156,114 @@ impl ProxyState {
 // Proto -> internal type conversion helpers
 // ---------------------------------------------------------------------------
 
-fn parse_match_type(match_type: &str, path: &str) -> Option<PathMatchType> {
+/// How `rule` of `route` matches a path, or why it cannot.
+fn path_match(
+    route: &minkgw_types::RouteConfig,
+    rule: &minkgw_types::PathRule,
+) -> Result<PathMatchType, String> {
+    match &route.grpc_match {
+        Some(grpc) if rule.match_type == "RegularExpression" => parse_grpc_names(grpc),
+        _ => parse_match_type(&rule.match_type, &rule.path),
+    }
+}
+
+fn parse_match_type(match_type: &str, path: &str) -> Result<PathMatchType, String> {
     match match_type {
-        "Exact" => Some(PathMatchType::Exact),
-        "RegularExpression" => match regex::RegexBuilder::new(path).size_limit(64 * 1024).build() {
-            Ok(re) => Some(PathMatchType::RegularExpression(re)),
-            Err(e) => {
-                warn!("invalid regex path '{}': {}, skipping route", path, e);
-                None
-            }
-        },
-        _ => Some(PathMatchType::Prefix), // default
+        "Exact" => Ok(PathMatchType::Exact),
+        "RegularExpression" => regex::RegexBuilder::new(path)
+            .size_limit(64 * 1024)
+            .build()
+            .map(PathMatchType::RegularExpression)
+            .map_err(|e| format!("invalid regex path '{path}': {e}")),
+        "" | "Prefix" => Ok(PathMatchType::Prefix),
+        other => Err(format!("unknown path match type '{other}' for '{path}'")),
+    }
+}
+
+/// What a route asks of a request besides its host and path.
+struct Conditions {
+    header_matches: Vec<HeaderMatchEntry>,
+    method_match: Option<http::Method>,
+    query_param_matches: Vec<QueryParamMatchEntry>,
+}
+
+impl Conditions {
+    /// Fails if a condition cannot be evaluated. Without it the route would match
+    /// more requests than it should.
+    fn parse(spec: &minkgw_types::RouteConfig) -> Result<Self, String> {
+        let expression = |match_type: &str, name: &str, value: &str| match match_type {
+            "" | "Exact" => Ok(None),
+            "RegularExpression" => regex::RegexBuilder::new(value)
+                .size_limit(64 * 1024)
+                .build()
+                .map(Some)
+                .map_err(|e| format!("invalid regex '{value}' for '{name}': {e}")),
+            other => Err(format!("unknown match type '{other}' for '{name}'")),
+        };
+        let header_matches = spec.header_matches.iter().map(|hm| {
+            let name = HeaderName::from_bytes(hm.name.as_bytes())
+                .map_err(|e| format!("invalid header match name '{}': {e}", hm.name))?;
+            let regex = expression(&hm.match_type, &hm.name, &hm.value)?;
+            Ok(HeaderMatchEntry {
+                name,
+                value: hm.value.clone(),
+                match_type: regex
+                    .map_or(HeaderMatchType::Exact, HeaderMatchType::RegularExpression),
+            })
+        });
+        let query_param_matches = spec.query_param_matches.iter().map(|qm| {
+            let regex = expression(&qm.match_type, &qm.name, &qm.value)?;
+            Ok(QueryParamMatchEntry {
+                name: qm.name.clone(),
+                value: qm.value.clone(),
+                match_type: regex.map_or(
+                    QueryParamMatchType::Exact,
+                    QueryParamMatchType::RegularExpression,
+                ),
+            })
+        });
+        let method_match = (!spec.method_match.is_empty())
+            .then(|| http::Method::from_bytes(spec.method_match.as_bytes()))
+            .transpose()
+            .map_err(|e| format!("invalid method '{}': {e}", spec.method_match))?;
+        Ok(Self {
+            header_matches: header_matches.collect::<Result<_, String>>()?,
+            method_match,
+            query_param_matches: query_param_matches.collect::<Result<_, String>>()?,
+        })
+    }
+}
+
+/// The match of a gRPC call by a regular expression, or by its method alone. The
+/// names are matched one by one, because a regular expression can have anchors.
+fn parse_grpc_names(grpc: &minkgw_types::GrpcRouteMatch) -> Result<PathMatchType, String> {
+    let whole = |name: &str| {
+        let pattern = match (name, grpc.match_type.as_str()) {
+            ("", _) => return Ok(None),
+            (_, "RegularExpression") => minkgw_types::whole_name_pattern(name),
+            _ => minkgw_types::whole_name_pattern(&regex::escape(name)),
+        };
+        regex::RegexBuilder::new(&pattern)
+            .size_limit(64 * 1024)
+            .build()
+            .map(Some)
+            .map_err(|e| format!("invalid regex '{name}' in a gRPC match: {e}"))
+    };
+    Ok(PathMatchType::GrpcNames {
+        service: whole(&grpc.service)?,
+        method: whole(&grpc.method)?,
+    })
+}
+
+/// How specific the path of a route is. The Gateway API orders gRPC matches by
+/// their service first and then by their method.
+fn path_precedence(
+    grpc: Option<&minkgw_types::GrpcRouteMatch>,
+    route: &PathRoute,
+) -> (usize, usize) {
+    match grpc {
+        Some(grpc) => ("/".len() + grpc.service.len(), grpc.method.len()),
+        None => (route.precedence_path_len(), 0),
     }
 }
 
@@ -488,7 +585,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
 
     for ((port, lh, host), specs) in by_group {
         let mut exact_rules: Vec<PathRoute> = Vec::new();
-        let mut prefix_rules: Vec<PathRoute> = Vec::new();
+        let mut prefix_rules: Vec<((usize, usize), PathRoute)> = Vec::new();
         let catch_all: Option<PathRoute> = None;
 
         for spec in specs {
@@ -515,85 +612,17 @@ pub fn build_listener_buckets_from_proto_with_listeners(
             let port = spec.port as u16;
             let protocol = parse_protocol(&spec.protocol);
 
-            // Parse header matches from proto
-            let header_matches: Vec<HeaderMatchEntry> = spec
-                .header_matches
-                .iter()
-                .filter_map(|hm| {
-                    let name = match HeaderName::from_bytes(hm.name.as_bytes()) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            warn!("invalid header match name '{}': {}, skipping", hm.name, e);
-                            return None;
-                        }
-                    };
-                    let match_type = match hm.match_type.as_str() {
-                        "RegularExpression" => match regex::RegexBuilder::new(&hm.value)
-                            .size_limit(64 * 1024)
-                            .build()
-                        {
-                            Ok(re) => HeaderMatchType::RegularExpression(re),
-                            Err(e) => {
-                                warn!("invalid regex header '{}': {}, using exact", hm.value, e);
-                                HeaderMatchType::Exact
-                            }
-                        },
-                        _ => HeaderMatchType::Exact,
-                    };
-                    Some(HeaderMatchEntry {
-                        name,
-                        value: hm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
-
-            // Parse method match from proto
-            let method_match = if spec.method_match.is_empty() {
-                None
-            } else {
-                match http::Method::from_bytes(spec.method_match.as_bytes()) {
-                    Ok(m) => Some(m),
-                    Err(e) => {
-                        warn!(
-                            "invalid method_match '{}': {}, ignoring",
-                            spec.method_match, e
-                        );
-                        None
-                    }
+            let Conditions {
+                header_matches,
+                method_match,
+                query_param_matches,
+            } = match Conditions::parse(spec) {
+                Ok(conditions) => conditions,
+                Err(why) => {
+                    warn!("skipping a route for host '{host}': {why}");
+                    continue;
                 }
             };
-
-            // Parse query param matches from proto (pre-compile regex at config time)
-            let query_param_matches: Vec<QueryParamMatchEntry> = spec
-                .query_param_matches
-                .iter()
-                .filter_map(|qm| {
-                    let match_type = match qm.match_type.as_str() {
-                        "RegularExpression" => {
-                            match regex::RegexBuilder::new(&qm.value)
-                                .size_limit(64 * 1024)
-                                .build()
-                            {
-                                Ok(re) => QueryParamMatchType::RegularExpression(re),
-                                Err(e) => {
-                                    warn!(
-                                        "invalid regex query param '{}': {}, skipping",
-                                        qm.value, e
-                                    );
-                                    return None;
-                                }
-                            }
-                        }
-                        _ => QueryParamMatchType::Exact,
-                    };
-                    Some(QueryParamMatchEntry {
-                        name: qm.name.clone(),
-                        value: qm.value.clone(),
-                        match_type,
-                    })
-                })
-                .collect();
 
             // Parse redirect from proto
             let redirect = spec.redirect.as_ref().map(|r| RedirectConfig {
@@ -743,6 +772,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                             .filter_map(|c| u16::try_from(*c).ok())
                             .collect(),
                     ),
+                    retry_backoff: Duration::from_millis(spec.retry_backoff_ms),
                     // PERF-10: Pre-compute total weight to avoid per-request summation
                     total_weight: spec.weighted_backends.iter().map(|wb| wb.weight).sum(),
                     unresolved_filter: spec.unresolved_filter,
@@ -761,18 +791,30 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                 // No explicit path: treat as prefix "/" rule (not catch-all) so
                 // multiple header-only or method-only rules can coexist under the
                 // same host without overwriting each other.
-                prefix_rules.push(make_route(Arc::from("/"), PathMatchType::Prefix));
+                let route = make_route(Arc::from("/"), PathMatchType::Prefix);
+                prefix_rules.push((path_precedence(None, &route), route));
             } else {
                 for pr in &spec.paths {
-                    let mt = match parse_match_type(&pr.match_type, &pr.path) {
-                        Some(mt) => mt,
-                        None => continue, // skip routes with invalid regex
+                    let grpc = spec.grpc_match.as_ref();
+                    let mt = match path_match(spec, pr) {
+                        Ok(mt) => mt,
+                        Err(e) => {
+                            warn!("{e}, skipping route");
+                            continue;
+                        }
                     };
-                    let route = make_route(Arc::from(pr.path.as_str()), mt);
+                    let path = match mt {
+                        PathMatchType::Exact | PathMatchType::Prefix => {
+                            crate::request_path::matching_path(&pr.path)
+                        }
+                        PathMatchType::RegularExpression(_) | PathMatchType::GrpcNames { .. } => {
+                            pr.path.as_str().into()
+                        }
+                    };
+                    let route = make_route(Arc::from(path), mt);
                     match route.match_type {
                         PathMatchType::Exact => exact_rules.push(route),
-                        PathMatchType::Prefix => prefix_rules.push(route),
-                        PathMatchType::RegularExpression(_) => prefix_rules.push(route),
+                        _ => prefix_rules.push((path_precedence(grpc, &route), route)),
                     }
                 }
             }
@@ -801,10 +843,10 @@ pub fn build_listener_buckets_from_proto_with_listeners(
                         .cmp(&a.query_param_matches.len())
                 })
         };
-        prefix_rules.sort_by(|a, b| {
+        prefix_rules.sort_by(|(a_path, a), (b_path, b)| {
             b.route_hostname_specificity
                 .cmp(&a.route_hostname_specificity)
-                .then_with(|| b.precedence_path_len().cmp(&a.precedence_path_len()))
+                .then_with(|| b_path.cmp(a_path))
                 .then_with(|| specificity_cmp(a, b))
         });
 
@@ -826,7 +868,7 @@ pub fn build_listener_buckets_from_proto_with_listeners(
 
         let host_routes = HostRoutes {
             exact_map,
-            rules: prefix_rules,
+            rules: prefix_rules.into_iter().map(|(_, route)| route).collect(),
             catch_all,
         };
 
@@ -992,6 +1034,9 @@ pub fn build_lb_map_from_proto(
 /// Build per-`(namespace, service_name, port)` `Pool` map with pool reuse across
 /// snapshots so identically named Services in different namespaces stay isolated
 /// while preserving round-robin position and outlier state across reloads.
+///
+/// An existing Service without endpoints has an empty `Pool`. One that does not
+/// exist has none.
 pub fn build_namespaced_lb_map_from_proto_with_reuse(
     backends: &[minkgw_types::BackendGroup],
     existing: &HashMap<crate::router::NamespacedBackendKey, Arc<Pool>>,
@@ -1004,6 +1049,9 @@ pub fn build_namespaced_lb_map_from_proto_with_reuse(
     let mut signatures = HashMap::new();
 
     for group in backends {
+        if group.endpoints.is_empty() && !group.service_exists {
+            continue;
+        }
         let key: crate::router::NamespacedBackendKey = (
             Arc::from(group.service_namespace.as_str()),
             Arc::from(group.service_name.as_str()),
@@ -1032,10 +1080,6 @@ pub fn build_namespaced_lb_map_from_proto_with_reuse(
                 }
             })
             .collect();
-        if addrs.is_empty() {
-            continue;
-        }
-
         signatures.insert(key.clone(), sig);
         lb_map.insert(key, Arc::new(Pool::new(addrs)));
     }
@@ -1539,7 +1583,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
     policies: &HashMap<(String, String), Arc<crate::tls_policy::CompiledTlsPolicy>>,
     recorder: Option<&Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) -> L4Config {
-    use crate::l4_proxy::{TerminateConfigKey, TlsBackendTarget, TlsMode, TlsPassthroughListener};
+    use crate::l4_proxy::{L4RouteTarget, TerminateConfigKey, TlsMode, TlsPassthroughListener};
     use crate::tls::{
         build_deny_all_server_config, build_tls_terminate_server_config_with_audit,
         load_certified_key_from_pem,
@@ -1550,8 +1594,7 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
     // Group routes by (listener_port, listener_hostname), tracking mode/cert/ServerConfig per listener
     type TlsListenerKey = (u16, String);
     struct ListenerBuild {
-        routes: HashMap<String, TlsBackendTarget>,
-        route_specs: HashMap<String, u32>,
+        routes: HashMap<String, Arc<L4RouteTarget>>,
         tls_mode: TlsMode,
         cert: Option<Arc<rustls::sign::CertifiedKey>>,
         cert_info: Option<crate::tls_policy::CertKeyInfo>,
@@ -1561,13 +1604,10 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
         terminate_config_key: Option<Arc<TerminateConfigKey>>,
     }
     let mut listeners_map: HashMap<TlsListenerKey, ListenerBuild> = HashMap::new();
+    let hostname_owners = tls_hostname_owners(&config.tls_passthrough_routes);
+    let mut taken_targets = hashbrown::HashSet::new();
 
-    for tls_route in &config.tls_passthrough_routes {
-        let backend = TlsBackendTarget::new(
-            tls_route.backend_namespace.clone(),
-            tls_route.backend_service.clone(),
-            tls_route.backend_port as u16,
-        );
+    for (index, tls_route) in config.tls_passthrough_routes.iter().enumerate() {
         let listener_port = tls_route.listener_port as u16;
         let listener_key = (listener_port, tls_route.listener_hostname.clone());
 
@@ -1592,7 +1632,6 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
             .entry(listener_key)
             .or_insert_with(|| ListenerBuild {
                 routes: HashMap::new(),
-                route_specs: HashMap::new(),
                 tls_mode: tls_mode.clone(),
                 cert: None,
                 cert_info: None,
@@ -1724,23 +1763,28 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                 }
             }
         }
-        for (idx, hostname) in tls_route.sni_hostnames.iter().enumerate() {
-            let source = tls_route
-                .route_hostnames
-                .get(idx)
-                .filter(|s| !s.is_empty())
-                .map(String::as_str)
-                .unwrap_or(hostname.as_str());
-            let spec = minkgw_types::route_hostname_specificity(source);
-            let should_insert = match entry.route_specs.get(hostname) {
-                None => true,
-                Some(&existing_spec) => spec > existing_spec,
-            };
-            if should_insert {
-                entry.route_specs.insert(hostname.clone(), spec);
-                entry.routes.insert(hostname.clone(), backend.clone());
-            }
-        }
+        let listener_hostname = tls_route.listener_hostname.as_str();
+        let is_owned = |hostname: &&String| {
+            let key = (listener_port, listener_hostname, hostname.as_str());
+            hostname_owners.get(&key).is_some_and(|o| o.index == index)
+        };
+        let owned: Vec<&String> = tls_route.sni_hostnames.iter().filter(is_owned).collect();
+        // Only a hostname of its own leads to the target that the route had. One
+        // target serves one route, also if another one has the same backends.
+        let of_listener = previous
+            .tls_listeners
+            .iter()
+            .find(|l| l.listener_port == listener_port && l.hostname == listener_hostname);
+        let previous_targets = owned
+            .iter()
+            .filter_map(|hostname| of_listener?.routes.get(*hostname))
+            .filter(|target| !taken_targets.contains(&Arc::as_ptr(target)));
+        let target = tls_target(tls_route, previous_targets);
+        taken_targets.insert(Arc::as_ptr(&target));
+        let owned = owned.into_iter().cloned();
+        entry
+            .routes
+            .extend(owned.map(|hostname| (hostname, Arc::clone(&target))));
     }
 
     // Add TLS listeners from config.listeners that have no routes yet (for SNI rejection),
@@ -1755,7 +1799,6 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                 .entry((port, listener.hostname.clone()))
                 .or_insert_with(|| ListenerBuild {
                     routes: HashMap::new(),
-                    route_specs: HashMap::new(),
                     tls_mode: TlsMode::Passthrough,
                     cert: None,
                     cert_info: None,
@@ -1776,7 +1819,6 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
                 (0, lh.clone()),
                 ListenerBuild {
                     routes: HashMap::new(),
-                    route_specs: HashMap::new(),
                     tls_mode: TlsMode::Passthrough,
                     cert: None,
                     cert_info: None,
@@ -1837,6 +1879,10 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
             }
             "HTTPS" => {
                 l4.https_ports.insert(port);
+                l4.https_hostnames
+                    .entry(port)
+                    .or_default()
+                    .push(listener.hostname.clone());
             }
             "TLS" => {
                 l4.tls_ports.insert(port);
@@ -1854,51 +1900,107 @@ pub(crate) fn build_l4_config_from_proto_with_reuse_and_policies_and_recorder(
     l4
 }
 
-/// Listener port -> weighted backends for the TCPRoute or UDPRoute list. A
-/// target in `previous`, which has the same transport, is kept if it has the
-/// same listener, port and backends, so that its rotation goes on.
+/// Listener port -> weighted backends for the TCPRoute or UDPRoute list.
+/// `previous` has the same transport.
 fn l4_targets(
     routes: &[minkgw_types::L4ProxyRoute],
     previous: &HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>>,
 ) -> HashMap<u16, Arc<crate::l4_proxy::L4RouteTarget>> {
-    use crate::l4_proxy::{L4Backend, L4Listener, L4RouteTarget};
     routes
         .iter()
         .map(|route| {
-            let listener = L4Listener {
+            let listener = crate::l4_proxy::L4Listener {
                 gateway_namespace: route.gateway_namespace.clone(),
                 gateway_name: route.gateway_name.clone(),
                 name: route.listener_name.clone(),
             };
-            let backends: Vec<L4Backend> = route
-                .backends
-                .iter()
-                .map(|b| L4Backend {
-                    namespace: b.service_namespace.clone(),
-                    service: b.service_name.clone(),
-                    port: b.port as u16,
-                    weight: b.weight,
-                })
-                .collect();
             let port = route.listener_port as u16;
-            let kept = previous.get(&port).filter(|target| {
-                let same_listener = target.listener == listener;
-                let same_backends = target.backends == backends;
-                #[cfg(all(test, not(coverage)))]
-                match Mutation::active() {
-                    Some(Mutation::RestartL4Rotation) => return false,
-                    Some(Mutation::KeepOtherListenersRotation) => return same_backends,
-                    Some(Mutation::KeepChangedBackends) => return same_listener,
-                    _ => {}
-                }
-                same_listener && same_backends
-            });
-            let target = kept
-                .cloned()
-                .unwrap_or_else(|| Arc::new(L4RouteTarget::new(listener, backends)));
-            (port, target)
+            let backends = l4_backends(&route.backends);
+            (port, l4_target(listener, backends, previous.get(&port)))
         })
         .collect()
+}
+
+/// The TLSRoute that serves a hostname, by its position in the config.
+struct HostnameOwner {
+    index: usize,
+    specificity: u32,
+}
+
+/// The route for each `(listener port, listener hostname, hostname)`: the one
+/// whose own hostname is the most specific, and the first of equal ones.
+fn tls_hostname_owners(
+    routes: &[minkgw_types::TlsPassthroughRoute],
+) -> HashMap<(u16, &str, &str), HostnameOwner> {
+    let mut owners = HashMap::<_, HostnameOwner>::new();
+    for (index, route) in routes.iter().enumerate() {
+        for (i, hostname) in route.sni_hostnames.iter().enumerate() {
+            let own = route.route_hostnames.get(i).filter(|own| !own.is_empty());
+            let specificity = minkgw_types::route_hostname_specificity(own.unwrap_or(hostname));
+            let port = route.listener_port as u16;
+            let key = (port, route.listener_hostname.as_str(), hostname.as_str());
+            if owners.get(&key).is_none_or(|o| specificity > o.specificity) {
+                owners.insert(key, HostnameOwner { index, specificity });
+            }
+        }
+    }
+    owners
+}
+
+/// The backends of a TLSRoute on one listener.
+fn tls_target<'a>(
+    route: &minkgw_types::TlsPassthroughRoute,
+    previous: impl IntoIterator<Item = &'a Arc<crate::l4_proxy::L4RouteTarget>>,
+) -> Arc<crate::l4_proxy::L4RouteTarget> {
+    let listener = crate::l4_proxy::L4Listener {
+        gateway_namespace: route.gateway_namespace.clone(),
+        gateway_name: route.gateway_name.clone(),
+        name: route.listener_name.clone(),
+    };
+    let mut backends = l4_backends(&route.backends);
+    // From a controller that does not know `backends`.
+    if backends.is_empty() && !route.backend_service.is_empty() {
+        backends.push(crate::l4_proxy::L4Backend {
+            namespace: route.backend_namespace.clone(),
+            service: route.backend_service.clone(),
+            port: route.backend_port as u16,
+            weight: 1,
+        });
+    }
+    l4_target(listener, backends, previous)
+}
+
+fn l4_backends(backends: &[minkgw_types::WeightedBackend]) -> Vec<crate::l4_proxy::L4Backend> {
+    let backends = backends.iter().map(|b| crate::l4_proxy::L4Backend {
+        namespace: b.service_namespace.clone(),
+        service: b.service_name.clone(),
+        port: b.port as u16,
+        weight: b.weight,
+    });
+    backends.collect()
+}
+
+/// The one of `previous` that has the same listener and backends, so that its
+/// rotation goes on, and a new target if there is none.
+fn l4_target<'a>(
+    listener: crate::l4_proxy::L4Listener,
+    backends: Vec<crate::l4_proxy::L4Backend>,
+    previous: impl IntoIterator<Item = &'a Arc<crate::l4_proxy::L4RouteTarget>>,
+) -> Arc<crate::l4_proxy::L4RouteTarget> {
+    let kept = previous.into_iter().find(|target| {
+        let same_listener = target.listener == listener;
+        let same_backends = target.backends == backends;
+        #[cfg(all(test, not(coverage)))]
+        match Mutation::active() {
+            Some(Mutation::RestartL4Rotation) => return false,
+            Some(Mutation::KeepOtherListenersRotation) => return same_backends,
+            Some(Mutation::KeepChangedBackends) => return same_listener,
+            _ => {}
+        }
+        same_listener && same_backends
+    });
+    let new = || Arc::new(crate::l4_proxy::L4RouteTarget::new(listener, backends));
+    kept.cloned().unwrap_or_else(new)
 }
 
 // ---------------------------------------------------------------------------
@@ -2062,19 +2164,11 @@ pub fn validate_config(config: &minkgw_types::CompiledConfig) -> Result<Vec<Stri
         }
     }
 
-    // Early regex validation -- these are handled later in parse_match_type,
-    // but validating here lets us surface all problems at once.
+    // The route tables leave these out later. Here they are reported together.
     for (i, route) in config.routes.iter().enumerate() {
         for path_rule in &route.paths {
-            if path_rule.match_type == "RegularExpression"
-                && let Err(e) = regex::RegexBuilder::new(&path_rule.path)
-                    .size_limit(64 * 1024)
-                    .build()
-            {
-                warnings.push(format!(
-                    "route[{}] ({}): regex path '{}' fails to compile: {}",
-                    i, route.service_name, path_rule.path, e
-                ));
+            if let Err(e) = path_match(route, path_rule) {
+                warnings.push(format!("route[{i}] ({}): {e}", route.service_name));
             }
         }
     }
@@ -3549,6 +3643,7 @@ mod tests {
                 },
             ],
             backend_tls: None,
+            service_exists: true,
         }];
 
         let (result, sigs) = build_lb_map_from_proto(&backends, &HashMap::new(), &HashMap::new());
@@ -3572,6 +3667,8 @@ mod tests {
                 })
                 .collect(),
             backend_tls: None,
+
+            service_exists: true,
         }
     }
 
@@ -3676,6 +3773,7 @@ mod tests {
                     port: 8080,
                 }],
                 backend_tls: None,
+                service_exists: true,
             }],
             ..Default::default()
         };
@@ -7034,7 +7132,7 @@ mod tests {
     /// Passthrough) on the same port 8883 and verify the resulting L4Config.
     #[test]
     fn test_build_l4_config_mixed_termination() {
-        use crate::l4_proxy::{TlsBackendTarget, TlsMode};
+        use crate::l4_proxy::{L4RouteTarget, TlsMode};
         // Install crypto provider for cert loading
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -7060,6 +7158,7 @@ mod tests {
                     gateway_name: String::new(),
                     route_hostnames: vec![],
                     tls_cert_blocked: false,
+                    backends: vec![],
                 },
                 minkgw_types::TlsPassthroughRoute {
                     sni_hostnames: vec!["abc.example.com".to_string()],
@@ -7076,6 +7175,7 @@ mod tests {
                     gateway_name: String::new(),
                     route_hostnames: vec![],
                     tls_cert_blocked: false,
+                    backends: vec![],
                 },
             ],
             ..Default::default()
@@ -7108,8 +7208,8 @@ mod tests {
         );
         assert_eq!(terminate.listener_port, 8883);
         assert_eq!(
-            terminate.routes.get("tls.example.com"),
-            Some(&TlsBackendTarget::new("default", "tcp-backend", 3000)),
+            terminate.routes["tls.example.com"].backends,
+            L4RouteTarget::to("default", "tcp-backend", 3000).backends,
             "Terminate listener should route tls.example.com to default/tcp-backend:3000"
         );
 
@@ -7130,8 +7230,8 @@ mod tests {
         );
         assert_eq!(passthrough.listener_port, 8883);
         assert_eq!(
-            passthrough.routes.get("abc.example.com"),
-            Some(&TlsBackendTarget::new("default", "tcp-backend", 8443)),
+            passthrough.routes["abc.example.com"].backends,
+            L4RouteTarget::to("default", "tcp-backend", 8443).backends,
             "Passthrough listener should route abc.example.com to default/tcp-backend:8443"
         );
     }
@@ -7165,13 +7265,79 @@ mod tests {
         );
     }
 
+    /// A route with a condition that cannot be evaluated would match too much
+    /// without it.
+    #[test]
+    fn a_route_with_an_unusable_condition_matches_nothing() {
+        let header = |name: &str, value: &str, match_type: &str| RouteConfig {
+            header_matches: vec![minkgw_types::HeaderMatch {
+                name: name.into(),
+                value: value.into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        let query = |value: &str, match_type: &str| RouteConfig {
+            query_param_matches: vec![minkgw_types::QueryParamMatch {
+                name: "v".into(),
+                value: value.into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        let method = |method: &str| RouteConfig {
+            method_match: method.into(),
+            ..Default::default()
+        };
+        let path = |match_type: &str| RouteConfig {
+            paths: vec![PathRule {
+                path: "/".into(),
+                match_type: match_type.into(),
+            }],
+            ..Default::default()
+        };
+        for (conditions, usable) in [
+            (header("v", "1", ""), true),
+            (header("v", "1", "Exact"), true),
+            (header("v", "^1$", "RegularExpression"), true),
+            (header("v", "(1", "RegularExpression"), false),
+            (header("v", "1", "New"), false),
+            (header("not a name", "1", "Exact"), false),
+            (query("1", ""), true),
+            (query("1", "Exact"), true),
+            (query("^1$", "RegularExpression"), true),
+            (query("(1", "RegularExpression"), false),
+            (query("1", "New"), false),
+            (method("GET"), true),
+            (method("G T"), false),
+            (path("Prefix"), true),
+            (path("New"), false),
+        ] {
+            let route = RouteConfig {
+                host: "app.example.com".into(),
+                service_name: "app".into(),
+                port: 80,
+                ..conditions
+            };
+            let (hosts, _, _) = build_route_map_from_proto(std::slice::from_ref(&route));
+            let headers = http::HeaderMap::from_iter([(
+                HeaderName::from_static("v"),
+                HeaderValue::from_static("1"),
+            )]);
+            let matched = hosts
+                .get("app.example.com")
+                .and_then(|host| host.match_request("/", "GET", &headers, Some("v=1")));
+            assert_eq!(matched.is_some(), usable, "{route:?}");
+        }
+    }
+
     #[test]
     fn test_parse_match_type_rejects_oversized_regex() {
         // A regex pattern that would exceed the 64KB NFA size limit
         let huge_pattern = format!("^{}$", "a{1,1000}".repeat(100));
         let result = parse_match_type("RegularExpression", &huge_pattern);
         assert!(
-            result.is_none(),
+            result.is_err(),
             "oversized regex pattern should be rejected"
         );
     }
@@ -7179,7 +7345,7 @@ mod tests {
     #[test]
     fn test_parse_match_type_accepts_normal_regex() {
         let result = parse_match_type("RegularExpression", r"^/api/v[0-9]+");
-        assert!(result.is_some(), "normal regex should be accepted");
+        assert!(result.is_ok(), "normal regex should be accepted");
     }
 
     // SEC-3: Zeroize TLS private key memory on drop
@@ -7551,10 +7717,42 @@ mod tests {
         assert!(
             warnings
                 .iter()
-                .any(|w| w.contains("regex") && w.contains("fails to compile")),
+                .any(|w| w.contains("invalid regex path '[invalid'")),
             "should warn about invalid regex: {:?}",
             warnings
         );
+    }
+
+    /// The names of a gRPC match are two expressions. Joined to one path they
+    /// can be invalid, here because of the group that both have.
+    #[test]
+    fn a_grpc_match_is_validated_as_it_is_used() {
+        let warnings = |method: &str| {
+            let route = RouteConfig {
+                host: "grpc.example.com".into(),
+                paths: vec![PathRule {
+                    path: format!("^/(?P<v>v[0-9])/{method}$"),
+                    match_type: "RegularExpression".into(),
+                }],
+                grpc_match: Some(minkgw_types::GrpcRouteMatch {
+                    service: "(?P<v>v[0-9])".into(),
+                    method: method.into(),
+                    match_type: "RegularExpression".into(),
+                }),
+                service_name: "backend".into(),
+                port: 8080,
+                ..Default::default()
+            };
+            let config = CompiledConfig {
+                routes: vec![route],
+                ..Default::default()
+            };
+            validate_config(&config).unwrap()
+        };
+        assert_eq!(warnings("(?P<v>Get|List)"), Vec::<String>::new());
+        let invalid = warnings("Get(");
+        assert!(invalid[0].contains("invalid regex 'Get('"), "{invalid:?}");
+        assert_eq!(invalid.len(), 1);
     }
 
     #[test]
@@ -8509,7 +8707,7 @@ mod tests {
                         panic!("{case}: one TLS listener");
                     };
                     assert_eq!(a.tls_mode, TlsMode::Terminate, "{case}");
-                    assert_eq!(a.routes["a.test"].service, "tcp", "{case}");
+                    assert_eq!(a.routes["a.test"].backends[0].service, "tcp", "{case}");
                     let healthy = matches!(step, 1 | 4);
                     assert_eq!(a.cert.is_some(), healthy, "{case}");
                     match sni_mux_decision_for_port(&seen.l4, Some("a.test"), 8443) {
@@ -8584,7 +8782,10 @@ mod tests {
             };
             assert_eq!(listener.tls_mode, TlsMode::Terminate, "{fault}");
             assert!(listener.cert.is_none(), "{fault}");
-            assert_eq!(listener.routes["a.test"].service, "tcp", "{fault}");
+            assert_eq!(
+                listener.routes["a.test"].backends[0].service, "tcp",
+                "{fault}"
+            );
             let decision = sni_mux_decision_for_port(&l4, Some("a.test"), 8443);
             assert!(matches!(decision, MuxDecision::Reject), "{fault}");
         }
@@ -9479,6 +9680,7 @@ mod tests {
                     port: 8443,
                 }],
                 backend_tls: None,
+                service_exists: true,
             },
             // Valid policy in ns-a
             BackendGroup {
@@ -9495,6 +9697,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Same-named Service in ns-b with different hostname
             BackendGroup {
@@ -9511,6 +9714,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Controller-flagged invalid policy -> Invalid (never omitted)
             BackendGroup {
@@ -9524,6 +9728,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: true,
                 }),
+                service_exists: true,
             },
             // Empty PEM -> Invalid (never omitted)
             BackendGroup {
@@ -9537,6 +9742,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
             // Malformed PEM -> Invalid (never omitted)
             BackendGroup {
@@ -9550,6 +9756,7 @@ mod tests {
                     subject_alt_names: vec![],
                     invalid: false,
                 }),
+                service_exists: true,
             },
         ];
 
@@ -9598,6 +9805,33 @@ mod tests {
         );
     }
 
+    /// The dataplane answers 503 for a Service that waits for its endpoints, and
+    /// 500 for one that does not exist. An older controller does not say which.
+    #[test]
+    fn a_service_without_endpoints_has_an_empty_pool_and_a_missing_one_has_none() {
+        let build = |addrs: &[&str], service_exists, lbs: &_, signatures: &_| {
+            let group = BackendGroup {
+                service_exists,
+                ..backend_group(addrs)
+            };
+            build_namespaced_lb_map_from_proto_with_reuse(&[group], lbs, signatures)
+        };
+        let key = (Arc::from("default"), Arc::from("svc"), 80);
+        let (none, signatures) = build(&[], false, &HashMap::new(), &HashMap::new());
+        assert!(!none.contains_key(&key));
+
+        let (empty, signatures) = build(&[], true, &none, &signatures);
+        assert!(empty[&key].is_empty());
+
+        let (ready, signatures) = build(&["10.0.0.1"], true, &empty, &signatures);
+        assert_eq!(ready[&key].endpoints().len(), 1);
+
+        let (empty, signatures) = build(&[], true, &ready, &signatures);
+        assert!(empty[&key].is_empty());
+        let (deleted, _) = build(&[], false, &empty, &signatures);
+        assert!(!deleted.contains_key(&key));
+    }
+
     #[test]
     fn pool_builders_preserve_bare_ipv6_endpointslice_addresses_and_reject_invalid_ports() {
         let backends = vec![BackendGroup {
@@ -9625,6 +9859,7 @@ mod tests {
                 },
             ],
             backend_tls: None,
+            service_exists: true,
         }];
 
         let expected: std::net::SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
@@ -9649,14 +9884,9 @@ mod tests {
             ..Default::default()
         };
         let l4 = build_l4_config_from_proto(&cfg).unwrap();
-        let target = crate::l4_proxy::TlsBackendTarget::new("ipv6-ns", "tls-backend", 443);
         let selected = l4
             .namespaced_lbs
-            .get(&(
-                Arc::from(target.namespace.as_str()),
-                Arc::from(target.service.as_str()),
-                target.port,
-            ))
+            .get(&(Arc::from("ipv6-ns"), Arc::from("tls-backend"), 443))
             .and_then(|pool| pool.select());
         assert_eq!(
             selected,
@@ -9902,6 +10132,74 @@ mod tests {
         }
     }
 
+    /// The most specific listener of a port gets a name, whether it is an HTTPS
+    /// or a TLS listener. At the same specificity it is the TLS listener.
+    #[test]
+    fn a_tls_listener_does_not_take_names_of_more_specific_https_listeners() {
+        use crate::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
+
+        let listener = |protocol: &str, port: u32, hostname: &str| minkgw_types::Listener {
+            name: format!("{protocol}-{port}-{hostname}"),
+            port,
+            protocol: protocol.into(),
+            hostname: hostname.into(),
+            ..Default::default()
+        };
+        let decide = |https: &[&str], tls: &str, routed: bool, sni: &str| {
+            let mut listeners = vec![
+                listener("TLS", 443, tls),
+                // Another port has no say.
+                listener("HTTPS", 8443, sni),
+            ];
+            listeners.extend(https.iter().map(|h| listener("HTTPS", 443, h)));
+            let route = minkgw_types::TlsPassthroughRoute {
+                sni_hostnames: vec![tls.into()],
+                route_hostnames: vec![tls.into()],
+                backend_namespace: "tenant".into(),
+                backend_service: "tenant".into(),
+                backend_port: 443,
+                listener_name: "tls".into(),
+                listener_hostname: tls.into(),
+                tls_mode: "Passthrough".into(),
+                listener_port: 443,
+                ..Default::default()
+            };
+            let config = minkgw_types::CompiledConfig {
+                schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+                version: 1,
+                listeners,
+                tls_passthrough_listener_hostnames: vec![tls.into()],
+                tls_passthrough_routes: if routed { vec![route] } else { vec![] },
+                ..Default::default()
+            };
+            let l4 = build_l4_config_from_proto(&config).unwrap();
+            match sni_mux_decision_for_port(&l4, Some(sni), 443) {
+                MuxDecision::Terminate => "https",
+                MuxDecision::Passthrough { .. } | MuxDecision::Reject => "tls",
+                other => panic!("{other:?}"),
+            }
+        };
+        let shop = "shop.example.com";
+        for routed in [true, false] {
+            for (https, tls, expected) in [
+                (&[shop][..], "*.example.com", "https"),
+                (&["*.example.com", shop], "*.example.com", "https"),
+                (&["*.example.com"], "*.com", "https"),
+                (&["*.example.com"], "*.example.com", "tls"),
+                (&["*.example.com"], shop, "tls"),
+                (&["other.example.com"], "*.example.com", "tls"),
+                (&[""], "*.example.com", "tls"),
+                (&[shop], shop, "tls"),
+            ] {
+                assert_eq!(
+                    decide(https, tls, routed, shop),
+                    expected,
+                    "HTTPS {https:?}, TLS {tls:?}, routed: {routed}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_build_l4_config_scopes_tls_hostname_precedence_by_listener_port() {
         use crate::l4_proxy::{MuxDecision, sni_mux_decision_for_port};
@@ -9991,6 +10289,118 @@ mod tests {
             ),
             "empty TLS listener on port 9443 must reject without shadowing 443 or 8443"
         );
+    }
+
+    /// All spellings of a path get the route of that path, however the route
+    /// itself spells it. The rewrite keeps what follows the prefix.
+    #[tokio::test]
+    async fn routes_match_every_spelling_of_their_path() {
+        let rule = |path: &str, match_type: &str, service: &str| RouteConfig {
+            host: "*".to_string(),
+            listener_port: 80,
+            paths: vec![PathRule {
+                path: path.to_string(),
+                match_type: match_type.to_string(),
+            }],
+            service_namespace: "default".to_string(),
+            service_name: service.to_string(),
+            port: 80,
+            url_rewrite: (match_type == "Prefix" && path != "/").then(|| {
+                minkgw_types::UrlRewriteFilter {
+                    path: "/new".to_string(),
+                    path_type: "ReplacePrefixMatch".to_string(),
+                    ..Default::default()
+                }
+            }),
+            ..Default::default()
+        };
+        let services = ["open", "admin", "exact", "custom", "accent", "regex"];
+        let config = minkgw_types::CompiledConfig {
+            schema_version: minkgw_types::SCHEMA_VERSION.to_string(),
+            version: 1,
+            listeners: vec![minkgw_types::Listener {
+                name: "http".to_string(),
+                port: 80,
+                protocol: "HTTP".to_string(),
+                ..Default::default()
+            }],
+            routes: vec![
+                rule("/", "Prefix", "open"),
+                rule("/admin", "Prefix", "admin"),
+                rule("/one/exact", "Exact", "exact"),
+                rule("/v1/items%3adelete", "Prefix", "custom"),
+                rule("/caf%c3%a9", "Prefix", "accent"),
+                rule("/files/[^/]+/raw", "RegularExpression", "regex"),
+            ],
+            backends: services
+                .map(|service| BackendGroup {
+                    service_namespace: "default".to_string(),
+                    service_name: service.to_string(),
+                    port: 80,
+                    endpoints: vec![BackendEndpoint {
+                        address: "10.0.0.1".to_string(),
+                        port: 80,
+                    }],
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let state = empty_proxy_state();
+        apply_config(config, &state).unwrap();
+        let snap = state.snapshot.load();
+        let metrics = crate::metrics::shared_metrics();
+        let headers = http::HeaderMap::new();
+        for (sent, want) in [
+            ("/admin/x", Ok(("admin", Some("/new/x")))),
+            ("/%61dmin/x", Ok(("admin", Some("/new/x")))),
+            ("/./admin/x", Ok(("admin", Some("/new/x")))),
+            ("/open/../admin/x", Ok(("admin", Some("/new/x")))),
+            ("//admin//x%2By", Ok(("admin", Some("/new//x%2By")))),
+            ("/one//exact", Ok(("exact", None))),
+            ("/one/exac%74", Ok(("exact", None))),
+            ("/one/exact/", Ok(("open", None))),
+            ("/v1/items:delete/x", Ok(("custom", Some("/new/x")))),
+            ("/v1/items%3Adelete/x", Ok(("custom", Some("/new/x")))),
+            ("/caf%C3%A9/x", Ok(("accent", Some("/new/x")))),
+            ("/caf%c3%a9/x", Ok(("accent", Some("/new/x")))),
+            ("/files/a//raw", Ok(("regex", None))),
+            ("/administrator", Ok(("open", None))),
+            // An encoded slash that does not change the route.
+            ("/projects/group%2Fname", Ok(("open", None))),
+            ("/admin/a%2Fb", Ok(("admin", Some("/new/a%2Fb")))),
+            // It is part of a segment, but a backend may take it for a slash.
+            ("/%2Fadmin", Err(400)),
+            ("/%2fadmin/x", Err(400)),
+            ("/open%2F..%2Fadmin", Err(400)),
+            ("/open/..%5Cadmin", Err(400)),
+            ("/admin/..%2Fopen", Err(400)),
+            ("/one%2Fexact", Err(400)),
+            ("/files/a%2Fb/raw", Err(400)),
+        ] {
+            let path = crate::request_path::forwarded_path(sent);
+            let facts = crate::plan::RequestFacts {
+                host: "app.example.com",
+                path: &path,
+                path_and_query: &path,
+                query: None,
+                method: "GET",
+                headers: &headers,
+                local_port: 80,
+                socket_is_tls: false,
+                sni: None,
+                peer_ip: None,
+            };
+            let planned = crate::plan::plan_request(&snap, facts, metrics).await;
+            let got = match &planned {
+                crate::plan::Plan::Forward(f) => {
+                    Ok((f.service_name.as_ref(), f.rewrite_path.as_deref()))
+                }
+                crate::plan::Plan::Respond(reply) => Err(reply.status),
+                _ => panic!("{sent}: unexpected plan"),
+            };
+            assert_eq!(got, want, "{sent}");
+        }
     }
 
     #[test]

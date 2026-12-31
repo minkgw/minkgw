@@ -457,15 +457,33 @@ fn fresh_resumption_state(config: &mut ServerConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether clients of a port may resume their TLS sessions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Resumption {
+    Allowed,
+    /// For ports that refuse clients without a valid certificate. A resumed
+    /// session keeps the certificate of the first handshake without checking it
+    /// again, so it would also be accepted after it has expired.
+    Refused,
+}
+
 /// Finish an HTTPS listener `ServerConfig`: certificates from `resolver`,
-/// HTTP/2 and HTTP/1.1 offered over ALPN, and fresh resumption state.
+/// HTTP/2 and HTTP/1.1 offered over ALPN, and fresh resumption state or none.
 fn finish_https_server_config(
     builder: ConfigBuilder<ServerConfig, WantsServerCert>,
     resolver: Arc<SniCertResolver>,
+    resumption: Resumption,
 ) -> Result<ServerConfig, String> {
     let mut config = builder.with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    fresh_resumption_state(&mut config)?;
+    match resumption {
+        Resumption::Allowed => fresh_resumption_state(&mut config)?,
+        // A new config has no ticketer.
+        Resumption::Refused => {
+            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            config.send_tls13_tickets = 0;
+        }
+    }
     Ok(config)
 }
 
@@ -482,7 +500,7 @@ pub fn build_https_tls_config_with_policy(
     enforce: Option<&CompiledRuleSet>,
 ) -> Result<ServerConfig, String> {
     let builder = server_config_builder(enforce, "the HTTPS listeners")?.with_no_client_auth();
-    finish_https_server_config(builder, resolver)
+    finish_https_server_config(builder, resolver, Resumption::Allowed)
 }
 
 /// Build a prebuilt `ServerConfig` for a `TLSRoute` `Terminate` listener (no
@@ -958,7 +976,7 @@ pub fn build_client_auth_tls_config(
     resolver: Arc<SniCertResolver>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Result<ServerConfig, String> {
-    build_client_auth_tls_config_with_policy(resolver, verifier, None)
+    build_client_auth_tls_config_with_policy(resolver, verifier, None, Resumption::Refused)
 }
 
 /// Build the `ServerConfig` of an HTTPS port that requests client certificates
@@ -967,10 +985,11 @@ pub fn build_client_auth_tls_config_with_policy(
     resolver: Arc<SniCertResolver>,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     enforce: Option<&CompiledRuleSet>,
+    resumption: Resumption,
 ) -> Result<ServerConfig, String> {
     let builder =
         server_config_builder(enforce, "the HTTPS listeners")?.with_client_cert_verifier(verifier);
-    finish_https_server_config(builder, resolver)
+    finish_https_server_config(builder, resolver, resumption)
 }
 
 /// Snapshot entry for one active HTTPS port, bundling its `PortHandshake`,
@@ -990,8 +1009,8 @@ pub struct PortTlsEntry {
 /// load gets an explicit tombstone (`PolicyBlocked` or `Malformed`); a port left
 /// without any certificate presents `bootstrap` unless `enforce` blocks
 /// `bootstrap`'s key algorithm (in which case unmatched SNIs are denied). Every
-/// config starts with fresh `session_storage` and `ticketer`, so no session
-/// outlives the policy it was established under. Also returns the earliest
+/// config starts with fresh `session_storage` and `ticketer`, or without any, so
+/// no session outlives the policy it was established under. Also returns the earliest
 /// expiry among the certificates that loaded.
 fn build_port_config(
     port: u16,
@@ -1153,10 +1172,17 @@ fn build_port_config(
                 build_client_cert_verifiers_with_policy_and_audit(spec, enforce, audit, recorder);
             #[cfg(any(test, feature = "test-support"))]
             let observed = Arc::clone(&verifier);
+            // Under `AllowInsecureFallback` the certificate decides nothing in
+            // the handshake, and `client_cert_validates` checks it every time.
+            let resumption = match fallback_strict {
+                Some(_) => Resumption::Allowed,
+                None => Resumption::Refused,
+            };
             let config = Arc::new(build_client_auth_tls_config_with_policy(
                 Arc::clone(&resolver),
                 verifier,
                 enforce.map(Arc::as_ref),
+                resumption,
             )?);
             #[cfg(any(test, feature = "test-support"))]
             reject_all_observer::built(port, &observed, &config);
@@ -3800,6 +3826,80 @@ pub(crate) mod port_config_tests {
                 (Err(s), Ok(())) => Err(format!("server: {s}")),
             }
         })
+    }
+
+    /// A port that needs a valid client certificate refuses one that has expired,
+    /// also from a client that already had a session.
+    #[test]
+    fn an_expired_client_certificate_cannot_resume_its_session() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        };
+        use rustls::HandshakeKind::{Full, Resumed};
+        use std::time::{Duration, SystemTime};
+
+        #[derive(Debug)]
+        struct InAnHour;
+        impl rustls::time_provider::TimeProvider for InAnHour {
+            fn current_time(&self) -> Option<rustls_pki_types::UnixTime> {
+                let now = rustls_pki_types::UnixTime::now().as_secs() + 3600;
+                Some(rustls_pki_types::UnixTime::since_unix_epoch(
+                    Duration::from_secs(now),
+                ))
+            }
+        }
+
+        let (server_ca, cert, key) = ca_signed_pair("localhost", false);
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let client_ca = ca.self_signed(&ca_key).unwrap().pem();
+        let mut leaf = CertificateParams::new(vec!["alice".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        leaf.not_after = (SystemTime::now() + Duration::from_secs(600)).into();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = leaf.signed_by(&leaf_key, &Issuer::new(ca, ca_key)).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(server_ca.as_bytes()) {
+            roots.add(ca.unwrap()).unwrap();
+        }
+
+        for (mode, resumes) in [
+            (ClientValidationMode::AllowValidOnly, false),
+            (ClientValidationMode::AllowInsecureFallback, true),
+        ] {
+            for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+                let table = PortServerConfigs::with_bootstrap_cert().unwrap();
+                let validation = spec(443, vec![client_ca.clone()], mode);
+                let tls = port_tls(Some((&cert, &key)), Some(validation));
+                table.install(BTreeMap::from([(443, tls)])).unwrap();
+                let server = table.config_for_port(443).unwrap();
+                let mut later = ServerConfig::clone(&server);
+                later.time_provider = Arc::new(InAnHour);
+                let client = rustls::ClientConfig::builder_with_provider(crypto_provider())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .with_root_certificates(roots.clone())
+                    .with_client_auth_cert(
+                        vec![leaf.der().clone()],
+                        rustls_pki_types::PrivateKeyDer::try_from(leaf_key.serialize_der())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                let client = Arc::new(client);
+                let connect = |server| handshake_with_client(server, client.clone());
+
+                assert_eq!(connect(server.clone()), Ok(Some(Full)));
+                let again = if resumes { Resumed } else { Full };
+                assert_eq!(connect(server), Ok(Some(again)), "{mode:?} {version:?}");
+                let expired = connect(Arc::new(later));
+                assert_eq!(
+                    expired.is_ok(),
+                    resumes,
+                    "{mode:?} {version:?}: {expired:?}"
+                );
+            }
+        }
     }
 
     #[test]

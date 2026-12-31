@@ -7,8 +7,10 @@ use minkgw_types::proto::minkgw::config::v1::config_distribution_server::{
 };
 use minkgw_types::{AppliedAck, AppliedReport, CompiledConfig, ConfigRequest};
 use std::pin::Pin;
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 
 use tokio_util::sync::CancellationToken;
@@ -18,6 +20,7 @@ use crate::dataplane_auth::{Caller, DataPlaneAuthenticator, Standing};
 use crate::esr_model::identity::Mutation;
 use crate::reconcilers::provisioner::{is_dns_label, is_dns_subdomain};
 use crate::store::{ConfigStore, NamespacedName};
+use crate::tls::GrpcTls;
 
 /// The Gateway a data plane says it serves, if that can be a Gateway at all.
 fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
@@ -25,6 +28,19 @@ fn gateway_ref(namespace: &str, name: &str) -> Option<NamespacedName> {
         namespace: namespace.to_string(),
         name: name.to_string(),
     })
+}
+
+/// The part of `whole` for the data planes of `gateway`. Nothing else is copied,
+/// because the whole config can be many times larger.
+fn config_for(whole: &CompiledConfig, gateway: &NamespacedName) -> CompiledConfig {
+    #[cfg(all(test, not(coverage)))]
+    if Mutation::SendWholeConfig.is_active() {
+        return whole.clone();
+    }
+    if whole.version == 0 {
+        return whole.clone();
+    }
+    crate::compiler::scope_config(whole, &gateway.namespace, &gateway.name)
 }
 
 pub struct ConfigServer {
@@ -53,8 +69,29 @@ impl ConfigServer {
             .max_decoding_message_size(MAX_REQUEST_BYTES)
     }
 
+    /// Serve the config stream on `listener` until the shutdown.
+    pub async fn serve(
+        self,
+        listener: TcpListener,
+        tls: Option<GrpcTls>,
+    ) -> Result<(), tonic::transport::Error> {
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let shutdown = self.shutdown.clone().cancelled_owned();
+        let router = Self::transport().add_service(self.into_service());
+        let Some(tls) = tls.map(Arc::new) else {
+            return router
+                .serve_with_incoming_shutdown(incoming, shutdown)
+                .await;
+        };
+        let incoming = Arc::clone(&tls).accept(incoming);
+        tokio::select! {
+            served = router.serve_with_incoming_shutdown(incoming, shutdown) => served,
+            never = tls.follow_files() => match never {},
+        }
+    }
+
     /// The transport settings that the config stream is served with.
-    pub fn transport() -> tonic::transport::Server {
+    fn transport() -> tonic::transport::Server {
         tonic::transport::Server::builder()
             .http2_keepalive_interval(Some(Duration::from_secs(15)))
             .http2_keepalive_timeout(Some(Duration::from_secs(60)))
@@ -246,19 +283,18 @@ impl ConfigDistribution for ConfigServer {
             reviewed: now,
             next_review: now + STREAM_REVIEW_INTERVAL,
         };
-        if self.store.accepts_data_plane(&node) {
-            // A reconnecting data plane tells us what it is running right now;
-            // that is a Programmed ACK for that content.
-            self.store.record_applied_with_digests(
-                &node,
-                gateway.clone(),
-                req.last_applied_fingerprint,
-                req.last_applied_enforce_digest.clone(),
-                req.last_applied_audit_digest.clone(),
-            );
-        } else {
+        // A reconnecting data plane tells us what it is running right now;
+        // that is a Programmed ACK for that content.
+        let recorded = self.store.record_applied_with_digests(
+            &node,
+            gateway.clone(),
+            req.last_applied_fingerprint,
+            req.last_applied_enforce_digest.clone(),
+            req.last_applied_audit_digest.clone(),
+        );
+        if !recorded && !self.store.accepts_data_plane(&node, &gateway.namespace) {
             log::warn!(
-                "rejecting data plane registration for node '{}': max {} nodes reached",
+                "rejecting data plane registration for node '{}': max {} nodes per namespace reached",
                 node,
                 ConfigStore::MAX_DATA_PLANE_NODES
             );
@@ -283,33 +319,21 @@ impl ConfigDistribution for ConfigServer {
                         tokio::pin!(notified);
                         notified.as_mut().enable();
                         let withheld_before = store.is_gateway_withheld(&gateway);
-                        let cfg = rx.borrow_and_update().clone();
+                        let config = {
+                            let whole = rx.borrow_and_update();
+                            (whole.version == 0 || !withheld_before)
+                                .then(|| config_for(&whole, &gateway))
+                        };
                         let withheld_after = store.is_gateway_withheld(&gateway);
-                        if cfg.version == 0 {
-                            Step::Yield(Box::new(cfg))
-                        } else if !withheld_before && !withheld_after {
-                            if rx.has_changed().unwrap_or(false) {
-                                Step::Continue
-                            } else {
-                                let scoped = crate::compiler::scope_config(
-                                    &cfg,
-                                    &gateway.namespace,
-                                    &gateway.name,
-                                );
-                                #[cfg(all(test, not(coverage)))]
-                                let scoped = if Mutation::SendWholeConfig.is_active() {
-                                    cfg
-                                } else {
-                                    scoped
-                                };
-                                Step::Yield(Box::new(scoped))
+                        match config {
+                            Some(cfg) if cfg.version == 0 => Step::Yield(Box::new(cfg)),
+                            Some(cfg) if !withheld_after && !rx.has_changed().unwrap_or(false) => {
+                                Step::Yield(Box::new(cfg))
                             }
-                        } else if !withheld_after {
-                            // Released between withheld_before and withheld_after; re-loop to borrow
-                            // the freshly published snapshot.
-                            Step::Continue
-                        } else {
-                            tokio::select! {
+                            // Changed or released in the meantime; re-loop to borrow the
+                            // freshly published snapshot.
+                            _ if !withheld_after => Step::Continue,
+                            _ => tokio::select! {
                                 _ = &mut notified => Step::Continue,
                                 res = rx.changed() => {
                                     if res.is_err() {
@@ -318,7 +342,7 @@ impl ConfigDistribution for ConfigServer {
                                         Step::Continue
                                     }
                                 }
-                            }
+                            },
                         }
                     } else if rx.changed().await.is_err() {
                         Step::Stop
@@ -375,7 +399,7 @@ impl ConfigDistribution for ConfigServer {
         };
         if !recorded {
             return Err(Status::resource_exhausted(format!(
-                "max {} data plane nodes reached",
+                "max {} data plane nodes per namespace reached",
                 ConfigStore::MAX_DATA_PLANE_NODES
             )));
         }
@@ -971,7 +995,7 @@ mod tests {
         );
         assert!(!store.is_programmed());
         // The cap is free again for the replacement pod.
-        assert!(store.accepts_data_plane("dp-replacement"));
+        assert!(store.accepts_data_plane("dp-replacement", "ns"));
     }
 
     /// Only the end of a stream removes a record, so a report that comes later

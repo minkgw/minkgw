@@ -12,7 +12,6 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -21,6 +20,7 @@ use super::{
     terminate_tls,
 };
 use crate::connect::ConnectLimit;
+use crate::share::Places;
 use crate::tls::TLS_HANDSHAKE_TIMEOUT;
 
 /// One end of a session, as its peer controls and sees it.
@@ -480,11 +480,11 @@ async fn an_unlimited_idle_timeout_is_accepted() {
 /// Run `connection` as the accept loop does and return its limit.
 fn limited(
     connection: impl Future<Output = Result<(), Box<dyn std::error::Error>>> + Send + 'static,
-) -> Arc<Semaphore> {
-    let limit = Arc::new(Semaphore::new(1));
-    let permit = Arc::clone(&limit).try_acquire_owned().unwrap();
+) -> Arc<Places> {
+    let limit = Places::new(1);
+    let place = limit.take(9300).ok().unwrap();
     let peer = ([192, 0, 2, 1], 40_000).into();
-    tokio::spawn(serve_connection(permit, peer, 9300, connection));
+    tokio::spawn(serve_connection(place, peer, 9300, connection));
     limit
 }
 
@@ -503,9 +503,9 @@ async fn stalled_writes_and_shutdowns_release_the_connection_permit() {
         clock.settle().await;
         assert_eq!(client.wire().shutting_down, stalls_in_shutdown);
         clock.advance(DEFAULT_L4_IDLE_TIMEOUT - MS).await;
-        assert_eq!(limit.available_permits(), 0);
+        assert_eq!(limit.free(), 0);
         clock.advance(MS).await;
-        assert_eq!(limit.available_permits(), 1);
+        assert_eq!(limit.free(), 1);
         assert!(client.is_released() && backend.is_released());
     }
 }
@@ -521,7 +521,7 @@ struct Terminated {
     /// Blocks what the proxy sends to the client.
     gate: Gate,
     backend: Peer,
-    limit: Arc<Semaphore>,
+    limit: Arc<Places>,
     /// How the session ended, before that counts as a normal closure.
     ended: Ended,
     clock: Clock,
@@ -601,12 +601,12 @@ impl Terminated {
     async fn assert_times_out_after(mut self, after: Duration) {
         self.clock.advance(after - MS).await;
         assert!(self.ended.lock().unwrap().is_none());
-        assert_eq!(self.limit.available_permits(), 0);
+        assert_eq!(self.limit.free(), 0);
         self.clock.advance(MS).await;
         let ended = self.ended.lock().unwrap().take();
         let error = ended.expect("still open at the deadline").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(self.limit.available_permits(), 1);
+        assert_eq!(self.limit.free(), 1);
         assert!(self.backend.is_released());
         // Without a close_notify the client can tell that the end is missing.
         let error = self.client.read_to_end(&mut Vec::new()).await.unwrap_err();
@@ -649,7 +649,7 @@ async fn a_tls_shutdown_that_flushes_in_time_closes_cleanly() {
     session.clock.settle().await;
     let ended = session.ended.lock().unwrap().take();
     assert_eq!(ended.unwrap().unwrap(), (0, 5));
-    assert_eq!(session.limit.available_permits(), 1);
+    assert_eq!(session.limit.free(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -688,16 +688,16 @@ async fn a_blocked_tls_client_gets_the_rest_when_it_reads_again() {
 /// limit is already over.
 async fn assert_handshake_limit(
     session: JoinHandle<Result<(), String>>,
-    limit: &Semaphore,
+    limit: &Places,
     clock: &mut Clock,
     passed: Duration,
 ) {
     clock.advance(TLS_HANDSHAKE_TIMEOUT - passed - MS).await;
     assert!(!session.is_finished(), "closed before the limit");
-    assert_eq!(limit.available_permits(), 0);
+    assert_eq!(limit.free(), 0);
     clock.advance(MS).await;
     assert!(session.is_finished(), "still open at the limit");
-    assert_eq!(limit.available_permits(), 1);
+    assert_eq!(limit.free(), 1);
     let error = session.await.unwrap().unwrap_err();
     assert!(error.contains("TLS handshake"), "{error}");
 }
@@ -710,14 +710,14 @@ fn terminate<C>(
     connect_limit: ConnectLimit,
     connect: impl Future<Output = io::Result<ProxyEnd>> + Send + 'static,
     backend_tls: Option<(String, Arc<rustls::ClientConfig>)>,
-) -> (JoinHandle<Result<(), String>>, Arc<Semaphore>)
+) -> (JoinHandle<Result<(), String>>, Arc<Places>)
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let server_config = crate::tls::build_tls_terminate_server_config(cert, None).unwrap();
     let backend_tls = backend_tls.map(|(h, c)| (h, c, None));
-    let limit = Arc::new(Semaphore::new(1));
-    let permit = Arc::clone(&limit).try_acquire_owned().unwrap();
+    let limit = Places::new(1);
+    let permit = limit.take(9300).ok().unwrap();
     let session = tokio::spawn(async move {
         let _permit = permit;
         let ended = terminate_tls(
@@ -793,7 +793,7 @@ async fn silent_backend(
     connect: Duration,
 ) -> (
     JoinHandle<Result<(), String>>,
-    Arc<Semaphore>,
+    Arc<Places>,
     Peer,
     impl Sized + use<>,
 ) {
@@ -825,7 +825,7 @@ async fn a_backend_that_never_answers_the_tls_handshake_times_out() {
     assert!(!session.is_finished(), "closed before the limit");
     clock.advance(MS).await;
     assert!(session.is_finished(), "still open at the limit");
-    assert_eq!(places.available_permits(), 1);
+    assert_eq!(places.free(), 1);
     assert!(backend.is_released());
     let error = session.await.unwrap().unwrap_err();
     assert!(error.contains(BACKEND) && error.contains("7s"), "{error}");

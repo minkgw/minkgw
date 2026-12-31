@@ -122,6 +122,17 @@ impl Pool {
         })
     }
 
+    /// A ready endpoint that is not in `tried`. It does not take a turn, so the
+    /// ones after it get their share.
+    pub fn select_other(&self, tried: &[SocketAddr]) -> Option<SocketAddr> {
+        let start = self.next.load(Ordering::Relaxed);
+        let n = self.endpoints.len();
+        (0..n)
+            .map(|i| &self.endpoints[start.wrapping_add(i) % n])
+            .find(|ep| ep.ready() && !tried.contains(&ep.addr))
+            .map(|ep| ep.addr)
+    }
+
     fn first_ready(&self, start: usize) -> Option<SocketAddr> {
         let n = self.endpoints.len();
         (0..n)
@@ -289,6 +300,20 @@ mod tests {
         assert!(!p.ready(&addr("10.0.0.2:80")));
         assert!(p.set_enabled(&addr("10.0.0.2:80"), true));
         assert!(p.ready(&addr("10.0.0.2:80")));
+    }
+
+    #[test]
+    fn another_endpoint_is_a_ready_one_that_was_not_tried() {
+        let p = pool(&["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"]);
+        let [a, b, c] = ["10.0.0.1:80", "10.0.0.2:80", "10.0.0.3:80"].map(addr);
+        assert_eq!(p.select(), Some(a));
+        assert_eq!(p.select_other(&[a]), Some(b));
+        assert_eq!(p.select_other(&[b]), Some(c));
+        p.set_enabled(&b, false);
+        assert_eq!(p.select_other(&[a]), Some(c));
+        assert_eq!(p.select_other(&[a, c]), None);
+        p.set_enabled(&b, true);
+        assert_eq!(p.select(), Some(b), "it took no turn");
     }
 
     #[test]

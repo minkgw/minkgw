@@ -47,7 +47,7 @@ These are the request routing and traffic management features defined in the Gat
 | Backend protocol H2C | Supported | Extended (`HTTPRouteBackendProtocolH2C`). Forces HTTP/2 cleartext to backend via `appProtocol: kubernetes.io/h2c`. |
 | Backend protocol WebSocket | Supported | Extended (`HTTPRouteBackendProtocolWebSocket`). Native WebSocket upgrade via `appProtocol: kubernetes.io/ws`. |
 | CORS | Supported | Extended (`HTTPRouteCORS`). Preflight and simple request handling. Configurable origins, methods, headers, credentials, max-age. |
-| Retry (`rules[].retry`, status codes) | Supported | Extended (feature `HTTPRouteRetryCodes`, graduated to Standard in v1.7.0; also tested by `HTTPRouteRetryWithRequestTimeout` and `HTTPRouteRetryWithBackendTimeout`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through; `backoff` is accepted but not applied. |
+| Retry (`rules[].retry`, status codes) | Supported | Extended (feature `HTTPRouteRetryCodes`, graduated to Standard in v1.7.0; also tested by `HTTPRouteRetryWithRequestTimeout` and `HTTPRouteRetryWithBackendTimeout`). Upstream responses with a listed status are retried up to `attempts` more times before the last response is passed through. Each retry waits for `backoff`, but not beyond `timeouts.request` (feature `HTTPRouteRetryBackoff` not claimed). |
 | Retry (`rules[].retry`, connection errors) | Supported | Extended (`HTTPRouteRetryConnectionError`, graduated to Standard in v1.7.0). Safe retry for idempotent methods on TCP connection reset. |
 | ExternalAuth filter (GEP-1494) | Supported | Experimental (`HTTPRouteRule.filters[].externalAuth`). Envoy `ext_authz` v3 gRPC callout (`protocol: GRPC`); optional HTTP mode deferred. See [`auth-design.md`](./auth-design.md). |
 | Named route rules | Supported | Extended (`HTTPRouteNamedRouteRule`). |
@@ -92,7 +92,7 @@ These are the request routing and traffic management features defined in the Gat
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| GRPCRoute (service + method matching) | Supported | Core. Exact match on gRPC service and method names, including multi-Gateway scoping (`GRPCRouteMultipleGateways`). |
+| GRPCRoute (service + method matching) | Supported | Core. Exact match on the gRPC service, the method or both, including multi-Gateway scoping (`GRPCRouteMultipleGateways`). `type: RegularExpression` (implementation-specific) must match whole names. |
 | GRPCRoute header matching | Supported | Core. Same header match semantics as HTTPRoute. |
 | GRPCRoute request header modification | Supported | Extended in v1.7.0 (`GRPCRouteRequestHeaderModifier`). Controller wiring (`reconcilers/grpc_route.rs`, `compiler.rs`) and dataplane execution. |
 | GRPCRoute response header modification | Supported | Implemented and unit-tested in controller (`reconcilers/grpc_route.rs`, `compiler.rs`) and dataplane; no separate Gateway API v1.7.0 conformance feature. |
@@ -107,6 +107,7 @@ These are the request routing and traffic management features defined in the Gat
 | TLSRoute Passthrough | Supported | Core. SNI-based routing, raw TLS forwarded to backend. |
 | TLSRoute Terminate | Supported | Extended (`TLSRouteModeTerminate`). TLS decrypted at proxy, TCP proxied to backend. |
 | TLSRoute Terminate + BackendTLSPolicy re-encryption | Supported | Extended in v1.7.0 (feature `BackendTLSPolicy`; test `BackendTLSPolicyTLSRouteTerminate`). Controller discovers `TLSRoute` ancestors and emits namespaced `BackendTlsConfig` (failing closed on invalid policies); dataplane re-encrypts upstream TLS streams with CA/hostname/SAN verification and optional Gateway backend client cert. |
+| TLSRoute weighted backends | Supported | Each new connection goes to one of the `backendRefs` by weight. The share of an invalid backend, or of one without endpoints, is refused. |
 | TLSRoute mixed mode | Supported | Extended (`TLSRouteModeMixed`, graduated to Standard in v1.7.0). Passthrough and Terminate listeners on same Gateway. |
 | SNI extraction (ClientHello peek) | Supported | Uses rustls Acceptor to parse SNI from ClientHello. |
 | SNI multiplexer | Supported | Routes to Passthrough backend, Terminate (the HTTPS service), or TlsTerminate (decrypt + TCP/TLS proxy). |

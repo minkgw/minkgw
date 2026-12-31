@@ -80,6 +80,9 @@ pub struct ConfigStore {
     /// [`data_plane_node`] -> what that data plane runs: which Gateway it is dedicated to
     /// and the fingerprint / policy digests of the config it has applied.
     pub data_plane_applied: DashMap<String, AppliedState>,
+    /// Makes one step of the check of [`Self::MAX_DATA_PLANE_NODES`] and the
+    /// insertion into `data_plane_applied`. Removals take it too.
+    data_plane_lock: std::sync::Mutex<()>,
     /// Ready pod names per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
     pub service_ready_pods: DashMap<(String, String), HashMap<String, Vec<String>>>,
     /// Ready endpoints per `(svc_namespace, svc_name)`, partitioned by EndpointSlice name.
@@ -340,6 +343,7 @@ impl ConfigStore {
             superseded_slices: DashMap::new(),
             clock,
             data_plane_applied: DashMap::new(),
+            data_plane_lock: std::sync::Mutex::new(()),
             service_ready_pods: DashMap::new(),
             service_slice_endpoints: DashMap::new(),
             live_services: DashMap::new(),
@@ -781,8 +785,9 @@ impl ConfigStore {
         }
     }
 
-    /// Upper bound on distinct data plane node ids tracked, so a flood of fake
-    /// node ids cannot grow the maps without bound.
+    /// Upper bound on the data plane pods tracked for the Gateways of one
+    /// namespace. The pods of one tenant can neither grow the map without bound
+    /// nor take the places of another tenant's.
     pub const MAX_DATA_PLANE_NODES: usize = 1000;
 
     /// Whether `fingerprint` is `gateway`'s current slice, or one it had within
@@ -916,15 +921,31 @@ impl ConfigStore {
             return;
         };
         self.with_programmed_change(&gateway, || {
+            let _admission = self.data_plane_lock();
             self.data_plane_applied.remove(node_id);
         });
         self.refresh_policy_pending_pods();
     }
 
-    /// Whether `node_id` may be (or already is) tracked under the node cap.
-    pub fn accepts_data_plane(&self, node_id: &str) -> bool {
-        self.data_plane_applied.len() < Self::MAX_DATA_PLANE_NODES
-            || self.data_plane_applied.contains_key(node_id)
+    /// Whether `node_id`, which serves a Gateway in `namespace`, may be (or
+    /// already is) tracked under the node cap of that namespace.
+    pub fn accepts_data_plane(&self, node_id: &str, namespace: &str) -> bool {
+        self.data_plane_applied.contains_key(node_id)
+            || self.data_planes_in(namespace) < Self::MAX_DATA_PLANE_NODES
+    }
+
+    fn data_plane_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.data_plane_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many data plane pods are tracked for the Gateways of `namespace`.
+    pub(crate) fn data_planes_in(&self, namespace: &str) -> usize {
+        self.data_plane_applied
+            .iter()
+            .filter(|applied| applied.gateway.namespace == namespace)
+            .count()
     }
 
     /// Record that `node_id` (serving `gateway`) has applied `fingerprint`.
@@ -950,7 +971,7 @@ impl ConfigStore {
         enforce_digest: String,
         audit_digest: String,
     ) -> bool {
-        if fingerprint == 0 || !self.accepts_data_plane(node_id) {
+        if fingerprint == 0 {
             return false;
         }
         let state = AppliedState {
@@ -967,7 +988,13 @@ impl ConfigStore {
         let joined = state.gateway.clone();
         let left_before = left.as_ref().map(|g| self.is_programmed_for(g));
         let joined_before = self.is_programmed_for(&joined);
-        self.data_plane_applied.insert(node_id.to_string(), state);
+        {
+            let _admission = self.data_plane_lock();
+            if !self.accepts_data_plane(node_id, &joined.namespace) {
+                return false;
+            }
+            self.data_plane_applied.insert(node_id.to_string(), state);
+        }
         if let (Some(left), Some(before)) = (left, left_before)
             && self.is_programmed_for(&left) != before
         {
@@ -1300,36 +1327,36 @@ impl ConfigStore {
     /// EndpointSlice ports that have its name. If there are none, those that
     /// listen on its numeric `targetPort`, for a manual slice that names its
     /// ports differently.
-    pub fn backend_endpoints(&self, key: &ServiceKey) -> Vec<BackendEndpoint> {
-        let target_port = self.service_port_map.get(key).map(|port| *port);
+    ///
+    /// `None` if there is no such Service or it does not have this port, even if
+    /// its pods listen on that number.
+    pub fn backend_endpoints(&self, key: &ServiceKey) -> Option<Vec<BackendEndpoint>> {
+        let target_port = self.service_port_map.get(key).map(|port| *port)?;
         #[cfg(all(test, not(coverage)))]
         let named_ports_only_by_number =
             crate::esr_model::mutations::named_target_port_is_the_service_port();
         #[cfg(not(all(test, not(coverage))))]
         let named_ports_only_by_number = false;
-        if target_port.is_some() && !named_ports_only_by_number {
+        if !named_ports_only_by_number {
             let name = self.service_port_names.get(key);
             let name = name.as_deref().map_or("", String::as_str);
             let service = (key.namespace.clone(), key.name.clone());
             if let Some(named) = self.service_named_endpoints.get(&service)
                 && let Some(endpoints) = named.get(name)
             {
-                return endpoints.clone();
+                return Some(endpoints.clone());
             }
         }
         let target_port = match target_port {
-            Some(NAMED_TARGET_PORT) if named_ports_only_by_number => key.port,
-            Some(port) => port,
-            None => key.port,
+            NAMED_TARGET_PORT if named_ports_only_by_number => key.port,
+            port => port,
         };
         let endpoint_key = ServiceKey {
             port: target_port,
             ..key.clone()
         };
-        self.endpoints
-            .get(&endpoint_key)
-            .map(|endpoints| endpoints.clone())
-            .unwrap_or_default()
+        let endpoints = self.endpoints.get(&endpoint_key);
+        Some(endpoints.map_or_else(Vec::new, |endpoints| endpoints.clone()))
     }
 
     /// Evict ready pod tracking and endpoint contributions for an EndpointSlice
@@ -1963,6 +1990,7 @@ impl ConfigStore {
             superseded_slices: model_map(),
             clock: std::sync::Arc::new(crate::clock::TestClock::new()),
             data_plane_applied: model_map(),
+            data_plane_lock: std::sync::Mutex::new(()),
             service_ready_pods: model_map(),
             service_slice_endpoints: model_map(),
             live_services: model_map(),
@@ -2022,6 +2050,7 @@ impl ConfigStore {
             superseded_slices,
             clock,
             data_plane_applied,
+            data_plane_lock: _,
             service_ready_pods,
             service_slice_endpoints,
             live_services,
@@ -2079,6 +2108,7 @@ impl ConfigStore {
             superseded_slices: clone_model_map(superseded_slices),
             clock: std::sync::Arc::new(crate::clock::TestClock::at(clock.now())),
             data_plane_applied: clone_model_map(data_plane_applied),
+            data_plane_lock: std::sync::Mutex::new(()),
             service_ready_pods: clone_model_map(service_ready_pods),
             service_slice_endpoints: clone_model_map(service_slice_endpoints),
             live_services: clone_model_map(live_services),
@@ -2195,6 +2225,7 @@ impl ConfigStore {
             superseded_slices,
             clock: _,
             data_plane_applied,
+            data_plane_lock,
             service_ready_pods,
             service_slice_endpoints,
             live_services,
@@ -2240,6 +2271,7 @@ impl ConfigStore {
             event_publish_lock,
             service_locks,
             endpoint_lock,
+            data_plane_lock,
             events,
             status_watch_gate,
         );
@@ -2470,6 +2502,7 @@ impl ConfigStore {
             superseded_slices,
             clock: _,
             data_plane_applied,
+            data_plane_lock,
             service_ready_pods,
             service_slice_endpoints,
             live_services,
@@ -2510,6 +2543,7 @@ impl ConfigStore {
             event_publish_lock,
             service_locks,
             endpoint_lock,
+            data_plane_lock,
             events,
         );
 
@@ -3383,6 +3417,8 @@ pub struct HTTPRouteRuleState {
 pub struct RouteRetryState {
     pub codes: Vec<u16>,
     pub attempts: u32,
+    /// The time between two attempts.
+    pub backoff_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3437,10 +3473,15 @@ pub enum HTTPFilterState {
         allow_credentials: bool,
         max_age: Option<u32>,
     },
-    /// An `ExtensionRef` custom filter that this controller cannot resolve.
+    /// An `ExtensionRef` custom filter that this controller cannot resolve, or a
+    /// filter of a type that it does not know.
     /// Gateway API requires requests subject to an unresolved custom filter to
     /// receive an HTTP error rather than forwarding with the filter skipped.
     UnresolvedExtensionRef,
+    /// The only filter of a rule whose matches are too large to keep. All
+    /// requests for the hostnames of its route get an error, so that no other
+    /// route gets those that it matched.
+    MatchesTooLarge,
     /// An `ExternalAuth` filter (resolved or fail-closed sentinel).
     ExternalAuth(ExternalAuthFilterState),
 }
@@ -3494,6 +3535,28 @@ pub struct GRPCRouteMatchState {
     pub match_type: String,
     /// (header_name, header_value, match_type) e.g. ("x-version", "one", "Exact")
     pub headers: Vec<(String, String, String)>,
+}
+
+impl GRPCRouteMatchState {
+    /// The path of the requests that have the service and the method, and the
+    /// type of the path match. For a regular expression, data planes do not use
+    /// this path but match both names, each as a whole, as other implementations
+    /// do.
+    pub fn path(&self) -> (String, &'static str) {
+        const REGEX: &str = "RegularExpression";
+        const ANY_NAME: &str = "[^/]+";
+        match (&self.service, &self.method) {
+            (None, None) => ("/".to_string(), "Prefix"),
+            _ if self.match_type == REGEX => {
+                let name = |name: &Option<String>| name.clone().unwrap_or(ANY_NAME.into());
+                let (service, method) = (name(&self.service), name(&self.method));
+                (format!("^/(?:{service})/(?:{method})$"), REGEX)
+            }
+            (Some(service), Some(method)) => (format!("/{service}/{method}"), "Prefix"),
+            (Some(service), None) => (format!("/{service}"), "Prefix"),
+            (None, Some(method)) => (format!("^/{ANY_NAME}/{}$", regex::escape(method)), REGEX),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3869,6 +3932,42 @@ mod tests {
         assert!(!store.is_programmed());
     }
 
+    /// Data planes that connect at the same time share the last free places.
+    #[test]
+    fn the_limit_of_data_planes_holds_for_simultaneous_reports() {
+        const AT_ONCE: usize = 8;
+        let store = ConfigStore::new();
+        for i in 1..ConfigStore::MAX_DATA_PLANE_NODES {
+            assert!(store.record_applied(&format!("ns/{i}"), gw("ns", "gw"), 1));
+        }
+        for round in 0..50 {
+            let start = std::sync::Barrier::new(AT_ONCE + 2);
+            let report = |node: String, namespace: &str| {
+                start.wait();
+                store.record_applied(&node, gw(namespace, "gw"), 2)
+            };
+            let report = &report;
+            let admitted = std::thread::scope(|scope| {
+                let known = scope.spawn(move || report("ns/1".into(), "ns"));
+                let elsewhere = scope.spawn(move || report(format!("other/{round}"), "other"));
+                let new: Vec<_> = (0..AT_ONCE)
+                    .map(|i| scope.spawn(move || report(format!("ns/new-{i}"), "ns")))
+                    .collect();
+                assert!(known.join().unwrap() && elsewhere.join().unwrap());
+                new.into_iter()
+                    .map(|n| usize::from(n.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(admitted, 1, "round {round}");
+            assert_eq!(
+                store.data_planes_in("ns"),
+                ConfigStore::MAX_DATA_PLANE_NODES
+            );
+            // The place is free again.
+            (0..AT_ONCE).for_each(|i| store.forget_data_plane(&format!("ns/new-{i}")));
+        }
+    }
+
     fn dedicated(ns: &str, name: &str, fp: u64) -> AppliedState {
         AppliedState {
             gateway: NamespacedName {
@@ -4078,13 +4177,13 @@ mod tests {
             "the only current data plane is gone"
         );
         assert!(store.data_plane_applied.get("dp-1").is_none());
-        assert!(store.accepts_data_plane("dp-replacement"));
+        assert!(store.accepts_data_plane("dp-replacement", "ns"));
         // Forgetting an unknown node is a no-op.
         store.forget_data_plane("never-seen");
     }
 
     #[test]
-    fn test_record_applied_ignores_zero_and_enforces_cap() {
+    fn test_record_applied_ignores_zero_and_enforces_cap_per_namespace() {
         let store = ConfigStore::new();
         assert!(!store.record_applied("node-1", gw("ns", "gw"), 0));
         for i in 0..ConfigStore::MAX_DATA_PLANE_NODES {
@@ -4093,6 +4192,11 @@ mod tests {
         assert!(!store.record_applied("one-too-many", gw("ns", "gw"), 1));
         // A known node is still accepted at the cap.
         assert!(store.record_applied("node-0", gw("ns", "gw"), 2));
+        // The cap is for all Gateways of the namespace, and for no other.
+        assert!(!store.record_applied("one-too-many", gw("ns", "other"), 1));
+        assert!(store.record_applied("neighbour", gw("neighbours", "gw"), 1));
+        store.forget_data_plane("node-1");
+        assert!(store.record_applied("replacement", gw("ns", "other"), 1));
     }
 
     #[tokio::test]

@@ -118,6 +118,26 @@ pub struct Bootstrap {
     pub drain: Drain,
 }
 
+/// Raise the soft limit of open files to the hard limit. Many container runtimes
+/// start a process with a soft limit of 1024, and a proxied connection takes two.
+fn raise_open_files_limit() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let raised = Rlimit {
+        current: limit.maximum,
+        ..limit
+    };
+    let show = |limit: Option<u64>| limit.map_or("unlimited".to_string(), |n| n.to_string());
+    match setrlimit(Resource::Nofile, raised) {
+        Ok(()) => info!("limit of open files: {}", show(limit.maximum)),
+        Err(e) => log::warn!(
+            "cannot raise the limit of open files from {} to {}: {e}",
+            show(limit.current),
+            show(limit.maximum)
+        ),
+    }
+}
+
 /// Read the environment, load the first config and start the background
 /// tasks. Returns `None` if the process was asked to stop before the first config:
 /// nothing is served yet, so there is nothing to drain. Errors are fatal for the
@@ -127,6 +147,7 @@ pub fn bootstrap(stop: &StopSignal) -> Result<Option<Bootstrap>, String> {
         std::env::var("MINKGW_ACCESS_LOG").ok().as_deref(),
     ));
 
+    raise_open_files_limit();
     crate::otel::init_from_env()?;
 
     let controller_addr =

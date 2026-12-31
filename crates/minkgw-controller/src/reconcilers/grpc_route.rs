@@ -4,12 +4,15 @@
 //! Uses shared `is_reference_allowed` from mod.rs for cross-namespace checks.
 
 use super::http_route::bind_to_parents;
-use super::{ReconcileContext, ReconcileError, is_reference_allowed};
+use super::{
+    ReconcileContext, ReconcileError, Unsupported, is_reference_allowed, is_supported_regex,
+};
 use crate::gateway_types::{GRPCRoute, GRPCRouteFilterCRD, GRPCRouteMatch, GRPCRouteRule};
+use crate::route_budget::{ROUTE_TOO_LARGE, limit_rules, listener_hostname_pairs};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, GRPCRouteMatchState, GRPCRouteRuleState, GRPCRouteState,
-    HTTPFilterState, NamespacedName, ParentKind, ParentRefState, RouteKind,
+    HTTPFilterState, NamespacedName, ParentRefState, RouteKind,
 };
 use kube::api::Api;
 use kube::runtime::controller::Action;
@@ -22,7 +25,8 @@ use std::sync::Arc;
 /// Returns `(filters, all_resolved)` where `all_resolved` is false when an
 /// `ExtensionRef` custom filter cannot be resolved; `UnresolvedExtensionRef` is
 /// preserved in `filters` so compilation emits a fail-closed error route rather
-/// than skipping the filter and forwarding traffic.
+/// than skipping the filter and forwarding traffic. A filter of an unknown type
+/// becomes one too. `RequestMirror` is left out; [`Unsupported`] reports both.
 fn convert_grpc_filters(spec_filters: &[GRPCRouteFilterCRD]) -> (Vec<HTTPFilterState>, bool) {
     let mut results = Vec::new();
     let mut all_resolved = true;
@@ -46,116 +50,76 @@ fn convert_grpc_filters(spec_filters: &[GRPCRouteFilterCRD]) -> (Vec<HTTPFilterS
                 results.push(HTTPFilterState::UnresolvedExtensionRef);
                 all_resolved = false;
             }
+            "RequestMirror" => {}
             other => {
-                log::debug!("ignoring unsupported GRPCRoute filter type '{}'", other);
+                log::warn!(
+                    "GRPCRoute filter of the unknown type '{other}'; affected requests will receive an error"
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
             }
         }
     }
     (results, all_resolved)
 }
 
-/// Convert GRPCRouteMatch specs into GRPCRouteMatchState for ConfigStore.
-fn convert_grpc_matches(spec_matches: &[GRPCRouteMatch]) -> Vec<GRPCRouteMatchState> {
-    spec_matches
+/// Convert the matches of a rule, and return whether some are left out because
+/// the data plane cannot evaluate one of their conditions. Without the condition
+/// they would match more requests than they should.
+fn convert_grpc_matches(spec_matches: &[GRPCRouteMatch]) -> (Vec<GRPCRouteMatchState>, bool) {
+    let matches: Vec<_> = spec_matches
         .iter()
-        .map(|m| {
-            let (service, method, match_type) = match &m.method {
-                Some(mm) => {
-                    let svc = mm.service.as_ref().filter(|s| !s.is_empty()).cloned();
-                    let meth = mm.method.as_ref().filter(|s| !s.is_empty()).cloned();
-                    let mt = mm
-                        .match_type
-                        .as_ref()
-                        .filter(|s| !s.is_empty())
-                        .cloned()
-                        .unwrap_or_else(|| "Exact".to_string());
-                    (svc, meth, mt)
-                }
-                None => (None, None, "Exact".to_string()),
-            };
-            let headers: Vec<(String, String, String)> = m
-                .headers
-                .iter()
-                .map(|h| {
-                    let mt = h.match_type.as_deref().unwrap_or("Exact").to_string();
-                    (h.name.clone(), h.value.clone(), mt)
-                })
-                .collect();
-            GRPCRouteMatchState {
-                service,
-                method,
-                match_type,
-                headers,
-            }
-        })
-        .collect()
+        .filter_map(convert_grpc_match)
+        .filter(GRPCRouteMatchState::is_supported)
+        .collect();
+    let some_left_out = matches.len() < spec_matches.len();
+    (matches, some_left_out)
 }
 
-/// Bind GRPCRoute to the listeners of its parent Gateways and ListenerSets.
-/// Accepted protocols: HTTP, HTTPS.
-fn bind_grpc_to_parents(
-    route: &GRPCRoute,
-    route_namespace: &str,
-    store: &ConfigStore,
-) -> Vec<ParentRefState> {
-    let mut results = Vec::new();
-    for pref in &route.spec.parent_refs {
-        // Validate group is gateway.networking.k8s.io or empty (default)
-        let group = pref.group.as_deref().unwrap_or("gateway.networking.k8s.io");
-        if group != "gateway.networking.k8s.io" && !group.is_empty() {
-            continue;
-        }
+/// `None` if the match has a condition of an unknown type.
+fn convert_grpc_match(spec: &GRPCRouteMatch) -> Option<GRPCRouteMatchState> {
+    let match_type = |given: &Option<String>| match given.as_deref().unwrap_or_default() {
+        "" | "Exact" => Some("Exact".to_string()),
+        "RegularExpression" => Some("RegularExpression".to_string()),
+        _ => None,
+    };
+    let given = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
+    let method = spec.method.clone().unwrap_or_default();
+    let headers = spec.headers.iter().map(|h| {
+        let match_type = match_type(&h.match_type)?;
+        Some((h.name.clone(), h.value.clone(), match_type))
+    });
+    Some(GRPCRouteMatchState {
+        service: given(&method.service),
+        method: given(&method.method),
+        match_type: match_type(&method.match_type)?,
+        headers: headers.collect::<Option<_>>()?,
+    })
+}
 
-        let kind = pref.kind.as_deref().unwrap_or("Gateway");
-        if kind == "ListenerSet" {
-            let route_ns_labels = store.cached_namespace_labels(route_namespace);
-            results.extend(bind_to_parents(
-                RouteKind::Grpc,
-                std::slice::from_ref(pref),
-                route_namespace,
-                route_ns_labels.as_ref(),
-                &route.spec.hostnames,
-                store,
-            ));
-            continue;
-        }
-        if kind != "Gateway" {
-            continue;
-        }
-
-        let gw_namespace = pref.namespace.as_deref().unwrap_or(route_namespace);
-        let gw_name = &pref.name;
-        let section_name = pref.section_name.as_deref();
-
-        let gw_key = NamespacedName {
-            namespace: gw_namespace.to_string(),
-            name: gw_name.clone(),
-        };
-
-        // Look up gateway in store
-        let accepted = match store.gateways.get(&gw_key) {
-            Some(gw) => {
-                // Find matching listeners (HTTP or HTTPS for gRPC over HTTP/2)
-                gw.listeners.iter().any(|l| {
-                    let section_ok = section_name.map(|sn| sn == l.name).unwrap_or(true);
-                    l.admits_kind(RouteKind::Grpc) && section_ok && l.accepted
-                })
-            }
-            None => false,
-        };
-
-        results.push(ParentRefState {
-            parent_kind: ParentKind::Gateway,
-            gateway_namespace: gw_namespace.to_string(),
-            gateway_name: gw_name.clone(),
-            section_name: pref.section_name.clone(),
-            port: pref.port,
-            accepted,
-            resolved_refs: true, // will be updated per backend resolution
-            reject_reason: None,
-        });
+impl GRPCRouteMatchState {
+    fn is_supported(&self) -> bool {
+        let regex = |kind: &str| kind == "RegularExpression";
+        let mut names = [&self.service, &self.method].into_iter().flatten();
+        let method = !regex(&self.match_type)
+            || names.all(|name| {
+                // On its own, too: it must not be able to end its group.
+                is_supported_regex(name)
+                    && is_supported_regex(&minkgw_types::whole_name_pattern(name))
+            });
+        method
+            && self
+                .headers
+                .iter()
+                .all(|(_, value, kind)| !regex(kind) || is_supported_regex(value))
     }
-    results
+}
+
+/// Whether the rule or one of its backends has a filter of a type that `wanted`
+/// accepts.
+fn has_filter(rule: &GRPCRouteRule, wanted: impl Fn(&str) -> bool) -> bool {
+    let of_backends = rule.backend_refs.iter().flat_map(|b| &b.filters);
+    let mut filters = rule.filters.iter().chain(of_backends);
+    filters.any(|f| wanted(&f.filter_type))
 }
 
 /// Resolve GRPCRoute backend refs using is_reference_allowed for cross-namespace.
@@ -241,12 +205,36 @@ fn resolve_grpc_backend_refs(
     (refs, all_resolved, reason)
 }
 
+fn bind_grpc_to_parents(
+    route: &GRPCRoute,
+    namespace: &str,
+    store: &ConfigStore,
+) -> Vec<ParentRefState> {
+    bind_to_parents(
+        RouteKind::Grpc,
+        &route.spec.parent_refs,
+        namespace,
+        store.cached_namespace_labels(namespace).as_ref(),
+        &route.spec.hostnames,
+        store,
+    )
+}
+
+/// What the status of a GRPCRoute says besides what is in its state.
+#[derive(Debug)]
+pub struct GRPCRouteReport {
+    pub resolved_reason: &'static str,
+    /// What of the route is not supported. If the route is accepted, the rest of
+    /// it works.
+    pub unsupported: Option<String>,
+}
+
 /// Core reconciliation logic: builds GRPCRouteState from the route and inserts into store.
 /// Separated from the async reconcile function so it can be unit-tested without a kube Client.
 pub fn reconcile_grpc_route_inner(
     route: &GRPCRoute,
     store: &ConfigStore,
-) -> Result<&'static str, ReconcileError> {
+) -> Result<GRPCRouteReport, ReconcileError> {
     let name = route
         .metadata
         .name
@@ -266,9 +254,33 @@ pub fn reconcile_grpc_route_inner(
     let mut rules = Vec::new();
     let mut all_refs_resolved = true;
     let mut resolved_reason = "ResolvedRefs";
-    for rule in &route.spec.rules {
-        let matches = convert_grpc_matches(&rule.matches);
-        let (filters, rule_filters_resolved) = convert_grpc_filters(&rule.filters);
+    let mut unsupported = Unsupported::default();
+    for (index, rule) in route.spec.rules.iter().enumerate() {
+        let (matches, some_left_out) = convert_grpc_matches(&rule.matches);
+        // Without any match, the rule would match every request.
+        let drop_rule = some_left_out && matches.is_empty();
+        let (mut filters, rule_filters_resolved) = convert_grpc_filters(&rule.filters);
+        let unknown_filter = has_filter(rule, |kind| {
+            !matches!(
+                kind,
+                "RequestHeaderModifier"
+                    | "ResponseHeaderModifier"
+                    | "RequestMirror"
+                    | "ExtensionRef"
+            )
+        });
+        if unknown_filter {
+            // Also if a backend has it, as for an HTTPRoute.
+            filters.push(HTTPFilterState::UnresolvedExtensionRef);
+        }
+        if drop_rule || unknown_filter {
+            unsupported.rules.push(index);
+        } else if some_left_out {
+            unsupported.matches.push(index);
+        }
+        if has_filter(rule, |kind| kind == "RequestMirror") {
+            unsupported.mirrors.push(index);
+        }
         if !rule_filters_resolved {
             all_refs_resolved = false;
             if resolved_reason == "ResolvedRefs" {
@@ -283,16 +295,40 @@ pub fn reconcile_grpc_route_inner(
                 resolved_reason = backend_reason;
             }
         }
-        rules.push(GRPCRouteRuleState {
-            matches,
-            filters,
-            backend_refs,
-        });
+        if !drop_rule {
+            rules.push(GRPCRouteRuleState {
+                matches,
+                filters,
+                backend_refs,
+            });
+        }
     }
 
     // Update resolved_refs on parent_refs based on backend/filter resolution
+    let pairs = listener_hostname_pairs(
+        RouteKind::Grpc,
+        &parent_refs,
+        namespace,
+        &route.spec.hostnames,
+        store,
+    );
+    let too_large = limit_rules(&mut rules, pairs);
+    let none_supported =
+        !unsupported.rules.is_empty() && unsupported.rules.len() == route.spec.rules.len();
+    let report = GRPCRouteReport {
+        resolved_reason,
+        unsupported: if too_large {
+            Some(ROUTE_TOO_LARGE.to_string())
+        } else {
+            unsupported.message()
+        },
+    };
     for pref in &mut parent_refs {
         pref.resolved_refs = all_refs_resolved;
+        if pref.accepted && (too_large || none_supported) {
+            pref.accepted = false;
+            pref.reject_reason = Some("UnsupportedValue".to_string());
+        }
     }
 
     let key = NamespacedName {
@@ -301,7 +337,7 @@ pub fn reconcile_grpc_route_inner(
     };
     if !super::any_parent_known(store, &parent_refs) {
         super::remove_route(store, &store.grpc_routes, RouteKind::Grpc, &key);
-        return Ok(resolved_reason);
+        return Ok(report);
     }
 
     let state = GRPCRouteState {
@@ -315,7 +351,7 @@ pub fn reconcile_grpc_route_inner(
 
     super::store_route(store, &store.grpc_routes, RouteKind::Grpc, key, state);
 
-    Ok(resolved_reason)
+    Ok(report)
 }
 
 /// Main reconcile function for GRPCRoute resources.
@@ -345,7 +381,10 @@ pub async fn reconcile_grpc_route(
     // Stage 2 completion cannot flip parents_synced to true mid-reconcile and
     // make a stale empty/partial parent list clear a newly loaded parent's status.
     let parents_synced = ctx.store.parents_synced();
-    let resolved_reason = reconcile_grpc_route_inner(&route, &ctx.store)?;
+    let GRPCRouteReport {
+        resolved_reason,
+        unsupported,
+    } = reconcile_grpc_route_inner(&route, &ctx.store)?;
     let generation = route.metadata.generation.unwrap_or(0).max(1);
 
     let route_key = NamespacedName {
@@ -377,6 +416,8 @@ pub async fn reconcile_grpc_route(
                     "Route accepted by parent Gateway"
                 } else if reject_reason == "NoMatchingListenerHostname" {
                     "Route hostname does not match any listener hostname"
+                } else if reject_reason == "UnsupportedValue" {
+                    unsupported.as_deref().unwrap_or_default()
                 } else {
                     "Route not allowed by listener"
                 },
@@ -406,9 +447,18 @@ pub async fn reconcile_grpc_route(
                 generation,
             );
 
+            let mut conditions = vec![accepted_cond, resolved_cond];
+            if let Some(unsupported) = unsupported.as_deref().filter(|_| pref.accepted) {
+                conditions.push(status::build_condition(
+                    "PartiallyInvalid",
+                    true,
+                    "UnsupportedValue",
+                    unsupported,
+                    generation,
+                ));
+            }
             desired.push(status::DesiredParentStatus::from_parent_ref_state(
-                pref,
-                vec![accepted_cond, resolved_cond],
+                pref, conditions,
             ));
         }
 
@@ -555,7 +605,9 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, Some("mypackage.MyService".to_string()));
         assert_eq!(result[0].method, Some("DoThing".to_string()));
@@ -572,7 +624,9 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, Some("mypackage.MyService".to_string()));
         assert_eq!(result[0].method, None);
@@ -589,7 +643,9 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, None);
         assert_eq!(result[0].method, None);
@@ -602,7 +658,9 @@ mod tests {
             method: None,
             ..Default::default()
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].service, None);
         assert_eq!(result[0].method, None);
@@ -1172,7 +1230,9 @@ mod tests {
                 },
             ],
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].headers.len(), 2);
         assert_eq!(
@@ -1199,7 +1259,9 @@ mod tests {
             }),
             ..Default::default()
         }];
-        let result = convert_grpc_matches(&matches);
+        let (result, false) = convert_grpc_matches(&matches) else {
+            panic!("every match is supported");
+        };
         assert_eq!(result.len(), 1);
         assert!(result[0].headers.is_empty());
     }
@@ -1376,7 +1438,9 @@ mod tests {
             status: None,
         };
 
-        let reason = reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+        let reason = reconcile_grpc_route_inner(&route, &store)
+            .expect("reconcile should succeed")
+            .resolved_reason;
         assert_eq!(reason, "ResolvedRefs");
 
         let key = NamespacedName {
@@ -1524,7 +1588,9 @@ mod tests {
             status: None,
         };
 
-        let reason = reconcile_grpc_route_inner(&route, &store).expect("reconcile should succeed");
+        let reason = reconcile_grpc_route_inner(&route, &store)
+            .expect("reconcile should succeed")
+            .resolved_reason;
         assert_eq!(reason, "InvalidKind");
 
         let key = NamespacedName {
@@ -1767,7 +1833,7 @@ mod tests {
         assert_eq!(
             reconcile().await,
             [
-                ["Gateway", "NotAllowedByListeners", "RefNotPermitted"],
+                ["Gateway", "NoMatchingParent", "RefNotPermitted"],
                 ["ListenerSet", "Accepted", "RefNotPermitted"],
                 ["ListenerSet", "NoMatchingParent", "RefNotPermitted"],
             ]
@@ -2027,5 +2093,314 @@ mod tests {
             patches.lock().unwrap()[0]["status"]["parents"][0]["parentRef"]["name"],
             "gw-a"
         );
+    }
+
+    fn route_with_rules(rules: serde_json::Value) -> GRPCRoute {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "GRPCRoute",
+            "metadata": {"name": "calls", "namespace": "apps", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "sectionName": "http"}], "rules": rules}
+        }))
+        .unwrap()
+    }
+
+    /// The Service that the data plane selects for a call, `None` without a
+    /// route and `Some("")` for an error.
+    fn selected(store: &ConfigStore, path: &str, version: &str) -> Option<String> {
+        use minkgw_dataplane_core::config_receiver::build_listener_buckets_from_proto_with_listeners;
+        let config = crate::compiler::compile_config(store);
+        let (buckets, _) =
+            build_listener_buckets_from_proto_with_listeners(&config.routes, &config.listeners);
+        let headers = http::HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-version"),
+            http::HeaderValue::from_str(version).unwrap(),
+        )]);
+        let route = buckets
+            .get(&80)?
+            .iter()
+            .find_map(|b| b.match_request("grpc.example.com", path, "POST", &headers, None))?;
+        Some(route.service_name.to_string())
+    }
+
+    /// A match selects the calls that it names, and no others, and of several
+    /// matches the one with the longer service goes first, wherever its rule is.
+    #[tokio::test]
+    async fn a_match_selects_only_the_calls_it_names() {
+        use serde_json::json;
+        let regex = "RegularExpression";
+        let rule = |backend: &str, matching: serde_json::Value| json!({"matches": [matching], "backendRefs": [{"name": backend, "port": 80}]});
+        let mut rules = vec![
+            rule("any-login", json!({"method": {"method": "Login"}})),
+            rule(
+                "any-delete",
+                json!({"method": {"type": regex, "method": "Del.*"}}),
+            ),
+            rule(
+                "get",
+                json!({"method": {"type": regex, "service": r"^pkg\.(A|B)$", "method": "Get.*"}}),
+            ),
+            rule(
+                "d",
+                json!({"method": {"type": regex, "service": "pkg[.]D"}}),
+            ),
+            rule("c", json!({"method": {"service": "pkg.C"}})),
+            rule(
+                "c-login",
+                json!({"method": {"service": "pkg.C", "method": "Login"}}),
+            ),
+            rule("dotted", json!({"method": {"method": "Do.It"}})),
+            rule(
+                "beta",
+                json!({"headers": [{"name": "x-version", "type": regex, "value": "^beta-[0-9]+$"}]}),
+            ),
+            rule("short", json!({"method": {"service": "S"}})),
+            // Each alternative has its own anchors.
+            rule(
+                "anchored",
+                json!({"method": {"type": regex, "service": "^Foo$|^Bar$", "method": "^Put$|^Post$"}}),
+            ),
+        ];
+        let expected = [
+            ("/pkg.A/Login", "1", Some("any-login")),
+            ("/pkg.A/Login", "beta-1", Some("any-login")),
+            ("/pkg.A/LoginAgain", "1", None),
+            ("/pkg.A/x/Login", "1", None),
+            ("/Login", "1", None),
+            ("/pkg.X/DeleteAll", "1", Some("any-delete")),
+            ("/pkg.X/Undelete", "1", None),
+            ("/pkg.A/GetUser", "1", Some("get")),
+            ("/pkg.B/Get", "1", Some("get")),
+            ("/pkg.AB/GetUser", "1", None),
+            ("/my.pkg.A/GetUser", "1", None),
+            ("/pkg.A/ForGetUser", "1", None),
+            ("/pkg.D/Any", "1", Some("d")),
+            ("/pkgxD/Any", "1", None),
+            ("/pkg.D/Login", "1", Some("d")),
+            ("/pkg.C/Any", "1", Some("c")),
+            ("/pkg.C/DeleteAll", "1", Some("c")),
+            ("/pkg.C/Login", "1", Some("c-login")),
+            ("/pkg.X/Do.It", "1", Some("dotted")),
+            ("/pkg.X/DooIt", "1", None),
+            ("/pkg.X/Any", "beta-2", Some("beta")),
+            ("/pkg.X/Any", "beta-x", None),
+            ("/S/Login", "beta-1", Some("short")),
+            ("/T/Login", "beta-1", Some("any-login")),
+            ("/Foo/Put", "1", Some("anchored")),
+            ("/Foo/Post", "1", Some("anchored")),
+            ("/Bar/Put", "1", Some("anchored")),
+            ("/FooBar/Put", "1", None),
+            ("/Foo/PutPost", "1", None),
+            ("/Foo/Put/x", "1", None),
+            ("//Put", "1", None),
+        ];
+        for order in ["as above", "reversed"] {
+            let (ctx, _) = crate::route_budget::tests::setup();
+            let route = route_with_rules(json!(rules));
+            reconcile_grpc_route(Arc::new(route), ctx.clone())
+                .await
+                .unwrap();
+            for (path, version, want) in expected {
+                let got = selected(&ctx.store, path, version);
+                assert_eq!(got.as_deref(), want, "{path} {version}, rules {order}");
+            }
+            rules.reverse();
+        }
+    }
+
+    /// What is not supported never makes a rule match more, and is in the status.
+    #[tokio::test]
+    async fn unsupported_matches_and_filters_show_in_the_status() {
+        use serde_json::json;
+        let regex = "RegularExpression";
+        let rule = |matches: serde_json::Value, filters: serde_json::Value| json!({"matches": matches, "filters": filters, "backendRefs": [{"name": "app", "port": 80}]});
+        let get = json!({"method": {"service": "pkg.A", "method": "Get"}});
+        let good = rule(json!([{"method": {"service": "pkg.B"}}]), json!([]));
+        let look_ahead =
+            json!({"method": {"type": regex, "service": "pkg.A", "method": "(?!Get).*"}});
+        let ends_group = json!({"method": {"type": regex, "service": "a)|(b", "method": "Get"}});
+        let bad_header = json!({"headers": [{"name": "x-version", "type": regex, "value": "(1"}]});
+        let new_type = json!({"method": {"type": "Glob", "service": "pkg.*"}});
+        let mirror = json!([{"type": "RequestMirror", "requestMirror": {"backendRef": {"name": "app", "port": 80}}}]);
+        let new_filter = json!([{"type": "New"}]);
+        let mut new_backend_filter = rule(json!([get]), json!([]));
+        new_backend_filter["backendRefs"][0]["filters"] = new_filter.clone();
+
+        let dropped = "Dropped Rule(s) [0]: a match or filter is not supported; requests for such a filter get an error";
+        let some =
+            "Dropped matches of Rule(s) [0]: their type or regular expression is not supported";
+        let mirrored = "Ignored RequestMirror of Rule(s) [0]: it is not supported for GRPCRoute";
+        // The rules, the message of the status, whether the route is accepted,
+        // and the Service that /pkg.A/Get gets.
+        for (first, message, accepted, get_a) in [
+            (rule(json!([get]), json!([])), None, true, Some("app")),
+            (
+                rule(json!([look_ahead]), json!([])),
+                Some(dropped),
+                false,
+                None,
+            ),
+            (
+                rule(json!([ends_group]), json!([])),
+                Some(dropped),
+                false,
+                None,
+            ),
+            (
+                rule(json!([bad_header]), json!([])),
+                Some(dropped),
+                false,
+                None,
+            ),
+            (
+                rule(json!([new_type]), json!([])),
+                Some(dropped),
+                false,
+                None,
+            ),
+            (
+                rule(json!([bad_header, get]), json!([])),
+                Some(some),
+                true,
+                Some("app"),
+            ),
+            (
+                rule(json!([get]), mirror),
+                Some(mirrored),
+                true,
+                Some("app"),
+            ),
+            (
+                rule(json!([get]), new_filter),
+                Some(dropped),
+                false,
+                Some(""),
+            ),
+            (new_backend_filter, Some(dropped), false, Some("")),
+        ] {
+            for with_good_rule in [false, true] {
+                let (ctx, patches) = crate::route_budget::tests::setup();
+                let mut rules = vec![first.clone()];
+                rules.extend(with_good_rule.then(|| good.clone()));
+                let route = route_with_rules(json!(rules));
+                reconcile_grpc_route(Arc::new(route), ctx.clone())
+                    .await
+                    .unwrap();
+
+                let patch = patches.lock().unwrap().pop().unwrap();
+                let conditions = &patch["status"]["parents"][0]["conditions"];
+                let condition = |kind: &str| {
+                    let mut all = conditions.as_array().unwrap().iter();
+                    let found = all.find(|c| c["type"] == kind)?;
+                    let field = |name: &str| found[name].as_str().unwrap().to_string();
+                    Some((field("status"), field("reason"), field("message")))
+                };
+                let accepted = accepted || with_good_rule;
+                let not_supported = message.map(|m| {
+                    let status = if accepted { "True" } else { "False" };
+                    (
+                        status.to_string(),
+                        "UnsupportedValue".to_string(),
+                        m.to_string(),
+                    )
+                });
+                let shown = if accepted {
+                    assert_eq!(condition("Accepted").unwrap().0, "True", "{first}");
+                    condition("PartiallyInvalid")
+                } else {
+                    assert_eq!(condition("PartiallyInvalid"), None, "{first}");
+                    condition("Accepted")
+                };
+                assert_eq!(shown, not_supported, "{first}");
+                let get = selected(&ctx.store, "/pkg.A/Get", "1");
+                assert_eq!(get.as_deref(), get_a, "{first}");
+                let other = selected(&ctx.store, "/pkg.B/Get", "1");
+                assert_eq!(other.as_deref(), with_good_rule.then_some("app"), "{first}");
+            }
+        }
+    }
+
+    /// A Gateway that refuses a route says so, for a GRPCRoute as for an
+    /// HTTPRoute, and does not count it.
+    #[test]
+    fn a_route_that_no_listener_takes_is_not_accepted() {
+        use crate::reconcilers::gateway::count_attached_http_and_grpc_routes;
+        let same = make_listener("same", "HTTP", true);
+        let mut hosted = make_listener("hosted", "HTTP", true);
+        hosted.hostname = Some("a.example.com".into());
+        hosted.allowed_routes.namespaces_from = "All".into();
+        hosted.port = 81;
+        let store = make_store();
+        let key = |name: &str| NamespacedName {
+            namespace: "infra".into(),
+            name: name.into(),
+        };
+        let listeners = vec![same.clone(), hosted.clone()];
+        store
+            .gateways
+            .insert(key("gw"), make_gateway("gw", "infra", listeners));
+
+        for (namespace, hostname, section, port, want) in [
+            ("infra", "a.example.com", None, None, Ok([1, 1])),
+            ("apps", "a.example.com", None, None, Ok([0, 1])),
+            ("infra", "b.example.com", None, None, Ok([1, 0])),
+            ("infra", "a.example.com", None, Some(81), Ok([0, 1])),
+            ("infra", "a.example.com", Some("same"), None, Ok([1, 0])),
+            (
+                "apps",
+                "a.example.com",
+                Some("same"),
+                None,
+                Err("NotAllowedByListeners"),
+            ),
+            (
+                "apps",
+                "b.example.com",
+                None,
+                Some(81),
+                Err("NoMatchingListenerHostname"),
+            ),
+            (
+                "infra",
+                "a.example.com",
+                Some("other"),
+                None,
+                Err("NoMatchingParent"),
+            ),
+            (
+                "infra",
+                "a.example.com",
+                None,
+                Some(82),
+                Err("NoMatchingParent"),
+            ),
+        ] {
+            let parent = ParentReference {
+                name: "gw".into(),
+                namespace: Some("infra".into()),
+                section_name: section.map(Into::into),
+                port,
+                ..Default::default()
+            };
+            let route = make_grpc_route(
+                "route",
+                namespace,
+                vec![parent],
+                vec![],
+                vec![hostname.into()],
+            );
+            store.grpc_routes.clear();
+            reconcile_grpc_route_inner(&route, &store).unwrap();
+            let state = store.grpc_routes.iter().next().unwrap().parent_refs[0].clone();
+            let count = |l| {
+                let gateway = ParentKind::Gateway;
+                count_attached_http_and_grpc_routes(&store, gateway, &key("gw"), l)
+            };
+            let label = format!("{namespace} {hostname} {section:?} {port:?}");
+            assert_eq!(state.accepted, want.is_ok(), "{label}");
+            assert_eq!(state.reject_reason.as_deref(), want.err(), "{label}");
+            let counts = [count(&same), count(&hosted)];
+            assert_eq!(counts, want.unwrap_or_default(), "{label}");
+        }
     }
 }

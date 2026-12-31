@@ -94,6 +94,18 @@ fn full_store() -> Scenario {
     }
 }
 
+/// The data planes of one tenant take all the room it has, and none of the room
+/// of the other.
+fn full_store_of_a_neighbour() -> Scenario {
+    Scenario {
+        name: "full store of a neighbour",
+        faults: &[Fault::Publish, Fault::MakeRoom, Fault::Disconnect(1)],
+        budget: 1,
+        room: 0,
+        ..two_tenants()
+    }
+}
+
 /// The second pod is refused, reconnects while there is no room, and gets the
 /// place of the first.
 fn room_after_a_reconnect() -> Scenario {
@@ -144,6 +156,7 @@ fn identity_stray_reports() {
 #[test]
 fn identity_full_store() {
     assert_holds(&full_store());
+    assert_holds(&full_store_of_a_neighbour());
 }
 
 #[test]

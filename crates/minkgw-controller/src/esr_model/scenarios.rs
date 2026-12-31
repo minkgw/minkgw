@@ -3349,7 +3349,10 @@ impl ListenerSetTls {
                     .unwrap();
                 assert_eq!(listener.tls_mode, TlsMode::Terminate, "{hostname}");
                 assert_eq!(listener.cert.is_some(), *valid, "{hostname}");
-                assert_eq!(listener.routes[hostname].service, "tcp", "{hostname}");
+                assert_eq!(
+                    listener.routes[hostname].backends[0].service, "tcp",
+                    "{hostname}"
+                );
                 let decision = sni_mux_decision_for_port(&l4, Some(hostname), ports[hostname]);
                 match decision {
                     MuxDecision::TlsTerminate { service, .. } => {

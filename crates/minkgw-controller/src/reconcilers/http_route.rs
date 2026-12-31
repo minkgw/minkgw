@@ -15,10 +15,14 @@
 //! Uses CRD types from gateway_types.rs (kube-derived) for kube-rs Controller
 //! compatibility.
 
-use super::{ReconcileContext, ReconcileError, hostname_matches, is_reference_allowed};
+use super::{
+    ReconcileContext, ReconcileError, Unsupported, hostname_matches, is_reference_allowed,
+    is_supported_regex,
+};
 use crate::gateway_types::{
     HTTPBackendRef, HTTPRoute, HTTPRouteFilterCRD, HTTPRouteMatchCRD, ParentReference,
 };
+use crate::route_budget::{ROUTE_TOO_LARGE, limit_rules, listener_hostname_pairs};
 use crate::status;
 use crate::store::{
     BackendRefState, ConfigStore, HTTPFilterState, HTTPRouteMatchState, HTTPRouteRuleState,
@@ -390,152 +394,79 @@ pub(crate) fn namespace_allowed(
     }
 }
 
-/// Convert CRD-level matches to internal HTTPRouteMatchState.
-///
-/// Returns (matches, has_invalid_regex) where has_invalid_regex is true if any
-/// RegularExpression pattern fails compilation.
+/// Convert the matches of a rule, and return whether some are left out because
+/// the data plane cannot evaluate one of their conditions. Without the condition
+/// they would match more requests than they should. A rule that has no matches in
+/// its spec matches every request.
 fn convert_matches(spec_matches: &[HTTPRouteMatchCRD]) -> (Vec<HTTPRouteMatchState>, bool) {
-    let mut results = Vec::new();
-    let mut has_invalid_regex = false;
-
-    for m in spec_matches {
-        let path = m.path.as_ref().map(|p| {
-            let match_type_str = p.match_type.as_deref().unwrap_or("PathPrefix");
-            let match_type = match match_type_str {
-                "PathPrefix" => "Prefix".to_string(),
-                "Exact" => "Exact".to_string(),
-                "RegularExpression" => "RegularExpression".to_string(),
-                other => other.to_string(),
-            };
-            let path_value = p.value.clone().unwrap_or_else(|| "/".to_string());
-            // Validate regex patterns
-            if match_type == "RegularExpression"
-                && regex::RegexBuilder::new(&path_value)
-                    .size_limit(64 * 1024)
-                    .build()
-                    .is_err()
-            {
-                log::warn!("invalid regex path pattern: {}", path_value);
-                has_invalid_regex = true;
-            }
-            (path_value, match_type)
-        });
-
-        let headers: Vec<(String, String, String)> = m
-            .headers
-            .iter()
-            .map(|h| {
-                let match_type = h.match_type.clone().unwrap_or_else(|| "Exact".to_string());
-                // Validate regex patterns for headers
-                if match_type == "RegularExpression"
-                    && regex::RegexBuilder::new(&h.value)
-                        .size_limit(64 * 1024)
-                        .build()
-                        .is_err()
-                {
-                    log::warn!("invalid regex header pattern for {}: {}", h.name, h.value);
-                    // We mark invalid but still include the header in state
-                    // The reconciler will set resolved_refs = false
-                }
-                (h.name.clone(), h.value.clone(), match_type)
-            })
-            .collect();
-
-        // Check for invalid regex in headers (separate pass for flag)
-        for h in &m.headers {
-            let mt = h.match_type.as_deref().unwrap_or("Exact");
-            if mt == "RegularExpression"
-                && regex::RegexBuilder::new(&h.value)
-                    .size_limit(64 * 1024)
-                    .build()
-                    .is_err()
-            {
-                has_invalid_regex = true;
-            }
-        }
-
-        let method = m.method.clone();
-
-        let query_params: Vec<(String, String, String)> = m
-            .query_params
-            .iter()
-            .filter_map(|q| {
-                let mt = q.match_type.as_deref().unwrap_or("Exact");
-                match mt {
-                    "Exact" | "RegularExpression" => {
-                        if mt == "RegularExpression"
-                            && regex::RegexBuilder::new(&q.value)
-                                .size_limit(64 * 1024)
-                                .build()
-                                .is_err()
-                        {
-                            log::warn!(
-                                "invalid regex query param pattern for '{}': {}",
-                                q.name,
-                                q.value
-                            );
-                            has_invalid_regex = true;
-                            return None;
-                        }
-                        Some((q.name.clone(), q.value.clone(), mt.to_string()))
-                    }
-                    other => {
-                        log::warn!(
-                            "query param '{}' uses unsupported match type '{}', skipping",
-                            q.name,
-                            other
-                        );
-                        None
-                    }
-                }
-            })
-            .collect();
-
-        results.push(HTTPRouteMatchState {
-            path,
-            headers,
-            method,
-            query_params,
-        });
-    }
-
-    // If no matches specified, add a default catch-all
-    if results.is_empty() {
-        results.push(HTTPRouteMatchState {
+    if spec_matches.is_empty() {
+        let every_request = HTTPRouteMatchState {
             path: Some(("/".to_string(), "Prefix".to_string())),
             headers: vec![],
             method: None,
             query_params: vec![],
-        });
+        };
+        return (vec![every_request], false);
     }
-
-    (results, has_invalid_regex)
+    let matches: Vec<_> = spec_matches.iter().filter_map(convert_match).collect();
+    let some_left_out = matches.len() < spec_matches.len();
+    (matches, some_left_out)
 }
 
-/// Parse a Gateway API duration string into milliseconds.
-///
-/// Supports:
-/// - "Xs" -> X * 1000 ms
-/// - "Xms" -> X ms
-/// - "Xm" -> X * 60000 ms
-/// - "Xh" -> X * 3600000 ms
-///
-/// Returns None if the format is unrecognized or the numeric part is invalid.
+/// `None` if a condition has an unknown type or an unsupported expression.
+fn convert_match(spec: &HTTPRouteMatchCRD) -> Option<HTTPRouteMatchState> {
+    let value_match = |match_type: &Option<String>, name: &str, value: &str| {
+        let match_type = match match_type.as_deref().unwrap_or("Exact") {
+            "Exact" => "Exact",
+            "RegularExpression" if is_supported_regex(value) => "RegularExpression",
+            _ => return None,
+        };
+        Some((name.to_string(), value.to_string(), match_type.to_string()))
+    };
+    let path = match &spec.path {
+        Some(path) => {
+            let value = path.value.as_deref().unwrap_or("/");
+            let match_type = match path.match_type.as_deref().unwrap_or("PathPrefix") {
+                "PathPrefix" => "Prefix",
+                "Exact" => "Exact",
+                "RegularExpression" if is_supported_regex(value) => "RegularExpression",
+                _ => return None,
+            };
+            Some((value.to_string(), match_type.to_string()))
+        }
+        None => None,
+    };
+    let headers = spec.headers.iter();
+    let query_params = spec.query_params.iter();
+    Some(HTTPRouteMatchState {
+        path,
+        headers: headers
+            .map(|h| value_match(&h.match_type, &h.name, &h.value))
+            .collect::<Option<_>>()?,
+        method: spec.method.clone(),
+        query_params: query_params
+            .map(|q| value_match(&q.match_type, &q.name, &q.value))
+            .collect::<Option<_>>()?,
+    })
+}
+
+/// Parse a Gateway API duration (GEP-2257), such as `1m30s`, into milliseconds.
+/// Returns `None` for anything else.
 fn parse_gateway_duration(s: &str) -> Option<u64> {
-    let s = s.trim();
-    if let Some(num) = s.strip_suffix("ms") {
-        num.parse::<u64>().ok()
-    } else if let Some(num) = s.strip_suffix('s') {
-        num.parse::<u64>().ok().and_then(|n| n.checked_mul(1_000))
-    } else if let Some(num) = s.strip_suffix('m') {
-        num.parse::<u64>().ok().and_then(|n| n.checked_mul(60_000))
-    } else if let Some(num) = s.strip_suffix('h') {
-        num.parse::<u64>()
-            .ok()
-            .and_then(|n| n.checked_mul(3_600_000))
-    } else {
-        None
+    // `ms` goes before `m`, which it starts with.
+    const UNITS: [(&str, u64); 4] = [("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
+    let mut rest = s.trim();
+    let mut total = None;
+    while !rest.is_empty() {
+        let (number, unit) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?);
+        let (scale, after) = UNITS
+            .iter()
+            .find_map(|(name, scale)| Some((scale, unit.strip_prefix(name)?)))?;
+        let part = number.parse::<u64>().ok()?.checked_mul(*scale)?;
+        total = Some(total.unwrap_or(0u64).checked_add(part)?);
+        rest = after;
     }
+    total
 }
 
 /// Convert CRD-level filters to internal HTTPFilterState.
@@ -647,10 +578,30 @@ fn convert_filters(
                     crate::store::ExternalAuthFilterState::fail_closed_sentinel(),
                 ));
             }
+            HTTPRouteFilterCRD::ExtensionRef { extension_ref } => {
+                log::warn!(
+                    "unresolved HTTPRoute ExtensionRef filter ({extension_ref:?}); affected requests will receive an error"
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
+            }
+            HTTPRouteFilterCRD::Unknown => {
+                log::warn!(
+                    "HTTPRoute filter of an unknown type; affected requests will receive an error"
+                );
+                results.push(HTTPFilterState::UnresolvedExtensionRef);
+            }
         }
     }
 
     results
+}
+
+/// Whether a filter refers to an object of a kind that minkgw does not support,
+/// which is every kind.
+fn has_extension_ref(filters: &[HTTPRouteFilterCRD]) -> bool {
+    filters
+        .iter()
+        .any(|f| matches!(f, HTTPRouteFilterCRD::ExtensionRef { .. }))
 }
 
 /// Resolve backend refs for a single rule. Cross-namespace refs are checked
@@ -712,6 +663,12 @@ fn resolve_backend_refs(
             }
         }
 
+        if has_extension_ref(&bref.filters) {
+            all_resolved = false;
+            if reason == "ResolvedRefs" {
+                reason = "InvalidKind";
+            }
+        }
         let backend_filters = convert_filters(&bref.filters, route_namespace);
         backends.push(BackendRefState {
             namespace: ns.to_string(),
@@ -731,7 +688,8 @@ fn resolve_backend_refs(
 /// Unpermitted, invalid-kind, or missing mirror backends are dropped from the
 /// compiled filters and flip `resolved` to `false` with the corresponding
 /// Gateway API `ResolvedRefs` reason (`InvalidKind`, `RefNotPermitted`, or
-/// `BackendNotFound`), and any filter-level `Accepted=False` reason
+/// `BackendNotFound`). So does an `ExtensionRef`, but it stays in the filters
+/// and compiles to an error for the requests. Returns any filter-level `Accepted=False` reason
 /// (e.g. `UnsupportedValue`) separately so binding/acceptance and ref
 /// resolution stay decoupled.
 fn resolve_filters_with_accepted(
@@ -749,7 +707,14 @@ fn resolve_filters_with_accepted(
     let mut reason = "ResolvedRefs";
     let mut accepted_err: Option<&'static str> = None;
 
+    if has_extension_ref(filters) {
+        all_resolved = false;
+        reason = "InvalidKind";
+    }
     for filter in filters {
+        if matches!(filter, HTTPRouteFilterCRD::Unknown) && accepted_err.is_none() {
+            accepted_err = Some("UnsupportedValue");
+        }
         if let HTTPRouteFilterCRD::ExternalAuth { external_auth } = filter {
             let (state, err) = super::external_auth::validate_external_auth_filter(
                 external_auth,
@@ -901,14 +866,25 @@ pub async fn reconcile_http_route(
     let mut rules = Vec::new();
     let mut all_rules_resolved = true;
     let mut resolved_reason = "ResolvedRefs";
-    let mut invalid_rule_indices: Vec<usize> = Vec::new();
+    let mut unsupported = Unsupported::default();
     let mut rule_accepted_err: Option<&'static str> = None;
 
     for (rule_idx, rule_spec) in route.spec.rules.iter().enumerate() {
-        let (matches, has_invalid_regex) = convert_matches(&rule_spec.matches);
+        let (matches, some_left_out) = convert_matches(&rule_spec.matches);
+        // Without any match, the rule would match every request.
+        let drop_rule = some_left_out && matches.is_empty();
         let (mut filters, filters_resolved, filter_reason, filter_accepted_err) =
             resolve_filters_with_accepted(&rule_spec.filters, namespace, store);
         let mut this_rule_err = filter_accepted_err;
+        if rule_spec
+            .backend_refs
+            .iter()
+            .flat_map(|b| &b.filters)
+            .any(|f| matches!(f, HTTPRouteFilterCRD::Unknown))
+        {
+            this_rule_err.get_or_insert("UnsupportedValue");
+            filters.push(HTTPFilterState::UnresolvedExtensionRef);
+        }
         if rule_spec.backend_refs.iter().any(|b| {
             b.filters
                 .iter()
@@ -921,16 +897,19 @@ pub async fn reconcile_http_route(
                 crate::store::ExternalAuthFilterState::fail_closed_sentinel(),
             ));
         }
+        if drop_rule {
+            this_rule_err.get_or_insert("UnsupportedValue");
+        }
         if let Some(reason) = this_rule_err {
-            invalid_rule_indices.push(rule_idx);
-            if rule_accepted_err.is_none() {
-                rule_accepted_err = Some(reason);
-            }
+            unsupported.rules.push(rule_idx);
+            rule_accepted_err.get_or_insert(reason);
+        } else if some_left_out {
+            unsupported.matches.push(rule_idx);
         }
         let (backend_refs, rule_resolved, rule_reason) =
             resolve_backend_refs(&rule_spec.backend_refs, namespace, store);
 
-        if !rule_resolved || !filters_resolved || has_invalid_regex {
+        if !rule_resolved || !filters_resolved {
             all_rules_resolved = false;
             if resolved_reason == "ResolvedRefs" {
                 resolved_reason = if !rule_resolved {
@@ -958,33 +937,35 @@ pub async fn reconcile_http_route(
         let retry = rule_spec.retry.as_ref().map(|r| RouteRetryState {
             codes: r.codes.clone(),
             attempts: r.attempts.unwrap_or(1),
+            backoff_ms: r.backoff.as_deref().and_then(parse_gateway_duration),
         });
 
-        rules.push(HTTPRouteRuleState {
-            matches,
-            filters,
-            backend_refs,
-            request_timeout_ms,
-            backend_request_timeout_ms,
-            retry,
-        });
+        if !drop_rule {
+            rules.push(HTTPRouteRuleState {
+                matches,
+                filters,
+                backend_refs,
+                request_timeout_ms,
+                backend_request_timeout_ms,
+                retry,
+            });
+        }
     }
 
-    let valid_rule_count = route
-        .spec
-        .rules
-        .len()
-        .saturating_sub(invalid_rule_indices.len());
-    let is_partially_invalid = !invalid_rule_indices.is_empty() && valid_rule_count > 0;
-    let is_fully_invalid = !invalid_rule_indices.is_empty() && valid_rule_count == 0;
+    let is_fully_invalid =
+        !unsupported.rules.is_empty() && unsupported.rules.len() == route.spec.rules.len();
+    let unsupported = unsupported.message();
 
     // Update resolved_refs on accepted parent refs based on backend resolution.
-    // If all rules have an unsupported filter, set Accepted=False/UnsupportedValue;
-    // when valid sibling rules exist, keep Accepted=True and surface PartiallyInvalid.
+    // If no rule is supported, set Accepted=False/UnsupportedValue; when valid
+    // sibling rules exist, keep Accepted=True and surface PartiallyInvalid.
+    let pairs =
+        listener_hostname_pairs(RouteKind::Http, &parent_refs, namespace, &hostnames, store);
+    let too_large = limit_rules(&mut rules, pairs);
     for pref in &mut parent_refs {
         if pref.accepted {
             pref.resolved_refs = all_rules_resolved;
-            if is_fully_invalid {
+            if too_large || is_fully_invalid {
                 pref.accepted = false;
                 pref.reject_reason =
                     Some(rule_accepted_err.unwrap_or("UnsupportedValue").to_string());
@@ -1062,8 +1043,10 @@ pub async fn reconcile_http_route(
                 "Route accepted by parent Gateway"
             } else if reject_reason == "NoMatchingListenerHostname" {
                 "Route hostname does not match any listener hostname"
+            } else if too_large && reject_reason == "UnsupportedValue" {
+                ROUTE_TOO_LARGE
             } else if reject_reason == "UnsupportedValue" {
-                "One or more route filters have an unsupported configuration"
+                unsupported.as_deref().unwrap_or_default()
             } else {
                 "Route not allowed by listener"
             },
@@ -1081,7 +1064,9 @@ pub async fn reconcile_http_route(
                 "All backend references resolved"
             } else {
                 match resolved_reason {
-                    "InvalidKind" => "Backend ref has unsupported group or kind",
+                    "InvalidKind" => {
+                        "Backend ref or extensionRef filter has unsupported group or kind"
+                    }
                     "RefNotPermitted" => {
                         "Cross-namespace backend ref not permitted by ReferenceGrant"
                     }
@@ -1091,19 +1076,12 @@ pub async fn reconcile_http_route(
             generation,
         );
         let mut conds = vec![accepted_cond, resolved_cond];
-        if pref.accepted && is_partially_invalid {
-            let dropped = invalid_rule_indices
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
+        if let Some(unsupported) = unsupported.as_deref().filter(|_| pref.accepted) {
             conds.push(status::build_condition(
                 "PartiallyInvalid",
                 true,
                 rule_accepted_err.unwrap_or("UnsupportedValue"),
-                &format!(
-                    "Dropped Rule(s) [{dropped}]: one or more route filters have an unsupported configuration; affected rules fail closed"
-                ),
+                unsupported,
                 generation,
             ));
         }
@@ -2382,42 +2360,6 @@ mod tests {
         assert_eq!(result[0].headers[0].2, "RegularExpression");
     }
 
-    #[test]
-    fn test_httproute_convert_matches_invalid_regex_sets_flag() {
-        let matches = vec![HTTPRouteMatchCRD {
-            path: Some(HTTPPathMatchCRD {
-                match_type: Some("RegularExpression".to_string()),
-                value: Some("[invalid(regex".to_string()),
-            }),
-            headers: vec![],
-            method: None,
-            query_params: vec![],
-        }];
-
-        let (result, has_invalid) = convert_matches(&matches);
-        assert!(has_invalid, "invalid regex should flag as invalid");
-        // The match is still produced (for diagnostic purposes), but the flag is set
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].path.as_ref().unwrap().1, "RegularExpression");
-    }
-
-    #[test]
-    fn test_httproute_convert_matches_invalid_regex_header_sets_flag() {
-        let matches = vec![HTTPRouteMatchCRD {
-            path: None,
-            headers: vec![HTTPHeaderMatchCRD {
-                name: "X-Bad".to_string(),
-                value: "[invalid(regex".to_string(),
-                match_type: Some("RegularExpression".to_string()),
-            }],
-            method: None,
-            query_params: vec![],
-        }];
-
-        let (_result, has_invalid) = convert_matches(&matches);
-        assert!(has_invalid, "invalid regex header should flag as invalid");
-    }
-
     // --- Phase 8: Timeout tests ---
 
     #[test]
@@ -2449,6 +2391,34 @@ mod tests {
         assert_eq!(parse_gateway_duration("invalid"), None);
         assert_eq!(parse_gateway_duration(""), None);
         assert_eq!(parse_gateway_duration("10x"), None);
+        for invalid in [
+            "10",
+            "1m30",
+            "s",
+            "1.5s",
+            "-1s",
+            "1m 30s",
+            "99999999999999999999h",
+        ] {
+            assert_eq!(parse_gateway_duration(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn test_parse_gateway_duration_with_several_units() {
+        for (duration, milliseconds) in [
+            ("1m30s", 90_000),
+            ("1s500ms", 1_500),
+            ("1h2m3s4ms", 3_723_004),
+            ("10s30m1h", 5_410_000),
+            ("1m1ms", 60_001),
+        ] {
+            assert_eq!(
+                parse_gateway_duration(duration),
+                Some(milliseconds),
+                "{duration}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2613,101 +2583,26 @@ mod tests {
             stored.rules[0].retry,
             Some(RouteRetryState {
                 codes: vec![500],
-                attempts: 3
+                attempts: 3,
+                backoff_ms: None,
             })
         );
         assert_eq!(
             stored.rules[1].retry,
             Some(RouteRetryState {
                 codes: vec![500, 502, 503, 504],
-                attempts: 2
+                attempts: 2,
+                backoff_ms: None,
             })
         );
         assert_eq!(
             stored.rules[2].retry,
             Some(RouteRetryState {
                 codes: vec![503],
-                attempts: 1
+                attempts: 1,
+                backoff_ms: Some(100),
             }),
             "attempts defaults to 1"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_httproute_reconcile_invalid_regex_sets_resolved_refs_false() {
-        use kube::api::ObjectMeta;
-
-        let store = Arc::new(ConfigStore::new());
-        let (key, gw) = make_gateway(
-            "my-gw",
-            "default",
-            vec![make_listener("http", 80, "HTTP", None, "Same")],
-        );
-        store.gateways.insert(key, gw);
-
-        let route = Arc::new(HTTPRoute {
-            metadata: ObjectMeta {
-                name: Some("regex-bad-route".to_string()),
-                namespace: Some("default".to_string()),
-                generation: Some(1),
-                ..Default::default()
-            },
-            spec: crate::gateway_types::HTTPRouteSpec {
-                parent_refs: vec![ParentReference {
-                    group: None,
-                    kind: None,
-                    name: "my-gw".to_string(),
-                    namespace: None,
-                    section_name: None,
-                    port: None,
-                }],
-                hostnames: vec![],
-                rules: vec![HTTPRouteRule {
-                    matches: vec![HTTPRouteMatchCRD {
-                        path: Some(HTTPPathMatchCRD {
-                            match_type: Some("RegularExpression".to_string()),
-                            value: Some("[invalid(regex".to_string()),
-                        }),
-                        headers: vec![],
-                        method: None,
-                        query_params: vec![],
-                    }],
-                    filters: vec![],
-                    backend_refs: vec![HTTPBackendRef {
-                        name: "svc".to_string(),
-                        namespace: None,
-                        port: Some(80),
-                        weight: Some(1),
-                        group: None,
-                        kind: None,
-                        filters: vec![],
-                    }],
-                    timeouts: None,
-                    retry: None,
-                }],
-            },
-            status: None,
-        });
-
-        let ctx = Arc::new(ReconcileContext {
-            store: store.clone(),
-            client: dummy_client(),
-        });
-
-        let result = reconcile_http_route(route, ctx).await;
-        assert!(result.is_ok());
-
-        let route_key = NamespacedName {
-            namespace: "default".to_string(),
-            name: "regex-bad-route".to_string(),
-        };
-        let entry = store
-            .http_routes
-            .get(&route_key)
-            .expect("route should be stored");
-        assert!(
-            !entry.parent_refs[0].resolved_refs,
-            "invalid regex should set resolved_refs = false"
         );
     }
 
@@ -4678,6 +4573,102 @@ mod tests {
         ));
     }
 
+    /// Gateway API: requests get an error if a filter of their rule cannot be
+    /// resolved. The other rules, and the other backends of a rule, still work.
+    #[tokio::test]
+    async fn unsupported_filters_fail_closed_and_show_in_the_status() {
+        use serde_json::json;
+
+        let extension_ref = json!({
+            "type": "ExtensionRef",
+            "extensionRef": {"group": "example.com", "kind": "Auth", "name": "x"}
+        });
+        let unknown = json!({"type": "New", "new": {"field": 1}});
+        for (filter, resolved, accepted) in [(extension_ref, false, true), (unknown, true, false)] {
+            let store = Arc::new(ConfigStore::new());
+            let listener = make_listener("http", 80, "HTTP", None, "Same");
+            let (key, gateway) = make_gateway("gw", "apps", vec![listener]);
+            store.gateways.insert(key, gateway);
+            store.service_port_map.insert(
+                crate::store::ServiceKey {
+                    namespace: "apps".into(),
+                    name: "app".into(),
+                    port: 80,
+                },
+                80,
+            );
+            let ctx = Arc::new(ReconcileContext {
+                store: store.clone(),
+                client: dummy_client(),
+            });
+            let rule = |path: &str, filters: serde_json::Value, backends: serde_json::Value| {
+                json!({
+                    "matches": [{"path": {"type": "PathPrefix", "value": path}}],
+                    "filters": filters,
+                    "backendRefs": backends
+                })
+            };
+            let app = json!({"name": "app", "port": 80});
+            let filtered = json!({"name": "app", "port": 80, "filters": [filter]});
+            let healthy = rule("/healthy", json!([]), json!([app]));
+            let on_rule = rule("/rule", json!([filter]), json!([app]));
+            let on_backend = rule("/backend", json!([]), json!([filtered, app]));
+            for (name, rules) in [
+                ("healthy", json!([healthy])),
+                ("on-rule", json!([on_rule])),
+                ("on-backend", json!([on_backend])),
+                ("mixed", json!([healthy, on_rule, on_backend])),
+            ] {
+                let route = serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1",
+                    "kind": "HTTPRoute",
+                    "metadata": {"name": name, "namespace": "apps"},
+                    "spec": {
+                        "parentRefs": [{"name": "gw"}],
+                        "hostnames": [format!("{name}.example.com")],
+                        "rules": rules
+                    }
+                }));
+                reconcile_http_route(Arc::new(route.unwrap()), ctx.clone())
+                    .await
+                    .unwrap();
+                let key = NamespacedName {
+                    namespace: "apps".into(),
+                    name: name.into(),
+                };
+                let parent = store.http_routes.get(&key).unwrap().parent_refs[0].clone();
+                let healthy = name == "healthy";
+                assert_eq!(parent.resolved_refs, healthy || resolved, "{name}");
+                // One healthy rule is enough for the route to be accepted.
+                let has_healthy_rule = healthy || name == "mixed";
+                assert_eq!(parent.accepted, has_healthy_rule || accepted, "{name}");
+            }
+
+            let config = crate::compiler::compile_config(&store);
+            let compiled = |path: &str| {
+                let of_mixed = |r: &&minkgw_types::RouteConfig| r.host == "mixed.example.com";
+                let mut routes = config.routes.iter().filter(of_mixed);
+                routes.find(|r| r.paths[0].path == path).unwrap()
+            };
+            assert_eq!(compiled("/healthy").service_name, "app");
+            assert!(!compiled("/healthy").unresolved_filter);
+            assert_eq!(compiled("/rule").service_name, "");
+            assert!(compiled("/rule").unresolved_filter);
+            let backends = &compiled("/backend").weighted_backends;
+            let unresolved: Vec<_> = backends.iter().map(|b| b.unresolved_filter).collect();
+            if accepted {
+                assert_eq!(unresolved, [true, false]);
+            } else {
+                assert!(compiled("/backend").unresolved_filter);
+            }
+            // A route that is not accepted keeps its paths from other routes.
+            for name in ["on-rule", "on-backend"] {
+                let host = format!("{name}.example.com");
+                assert!(config.routes.iter().any(|r| r.host == host), "{name}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_external_auth_partially_invalid_preserves_healthy_sibling_and_sets_condition() {
         use crate::gateway_types::{
@@ -5266,5 +5257,148 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    fn route_with_rules(rules: serde_json::Value) -> HTTPRoute {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "app", "namespace": "apps", "generation": 1},
+            "spec": {"parentRefs": [{"name": "gw", "sectionName": "http"}], "rules": rules}
+        }))
+        .unwrap()
+    }
+
+    /// The listeners of the data plane for port 80.
+    fn data_plane(store: &ConfigStore) -> Vec<minkgw_dataplane_core::router::ListenerBucket> {
+        use minkgw_dataplane_core::config_receiver::build_listener_buckets_from_proto_with_listeners;
+        let config = crate::compiler::compile_config(store);
+        let (mut buckets, _) =
+            build_listener_buckets_from_proto_with_listeners(&config.routes, &config.listeners);
+        buckets.remove(&80).unwrap_or_default()
+    }
+
+    /// A match with a condition that cannot be evaluated selects no request, and
+    /// does not turn into one without the condition. The status names the rule.
+    #[tokio::test]
+    async fn unsupported_matches_select_nothing_and_show_in_the_status() {
+        use serde_json::json;
+        let regex = "RegularExpression";
+        let rule = |matches: serde_json::Value| json!({"matches": matches, "backendRefs": [{"name": "app", "port": 80}]});
+        let named = |kind: &str, value: &str| json!([{"type": kind, "name": "v", "value": value}]);
+        let a = |mut conditions: serde_json::Value| {
+            conditions["path"] = json!({"type": "PathPrefix", "value": "/a"});
+            conditions
+        };
+        let good = rule(json!([{"path": {"type": "PathPrefix", "value": "/b"}}]));
+        let v1 = a(json!({"queryParams": named("Exact", "1")}));
+        let v_regex =
+            a(json!({"headers": named(regex, "^1$"), "queryParams": named(regex, "^1$")}));
+
+        let dropped = "Dropped Rule(s) [0]: a match or filter is not supported; requests for such a filter get an error";
+        let some =
+            "Dropped matches of Rule(s) [0]: their type or regular expression is not supported";
+        let bad = [
+            a(json!({"queryParams": named(regex, "(1")})),
+            a(json!({"queryParams": named(regex, "^(?!2)")})),
+            a(json!({"queryParams": named("Glob", "1")})),
+            a(json!({"headers": named(regex, "(1")})),
+            a(json!({"headers": named("Glob", "1")})),
+            json!({"path": {"type": regex, "value": "^/(?!b)"}}),
+            json!({"path": {"type": "Glob", "value": "/a"}}),
+        ];
+        // The matches of the first rule, the message of the status, whether the
+        // route is accepted, and whether /a gets to the backend with v=1.
+        let mut cases = vec![
+            (json!([v1]), None, true, true),
+            (json!([v_regex]), None, true, true),
+            (json!([]), None, true, true),
+        ];
+        for bad in bad {
+            cases.push((json!([bad]), Some(dropped), false, false));
+            cases.push((json!([bad, v1]), Some(some), true, true));
+        }
+        for (matches, message, accepted, served) in cases {
+            for with_good_rule in [false, true] {
+                let (ctx, patches) = crate::route_budget::tests::setup();
+                let mut rules = vec![rule(matches.clone())];
+                rules.extend(with_good_rule.then(|| good.clone()));
+                let route = route_with_rules(json!(rules));
+                reconcile_http_route(Arc::new(route), ctx.clone())
+                    .await
+                    .unwrap();
+
+                let patch = patches.lock().unwrap().pop().unwrap();
+                let conditions = &patch["status"]["parents"][0]["conditions"];
+                let condition = |kind: &str| {
+                    let mut all = conditions.as_array().unwrap().iter();
+                    let found = all.find(|c| c["type"] == kind)?;
+                    let field = |name: &str| found[name].as_str().unwrap().to_string();
+                    Some((field("status"), field("reason"), field("message")))
+                };
+                let accepted = accepted || with_good_rule;
+                let not_supported = message.map(|m| {
+                    let status = if accepted { "True" } else { "False" };
+                    (
+                        status.to_string(),
+                        "UnsupportedValue".to_string(),
+                        m.to_string(),
+                    )
+                });
+                let shown = if accepted {
+                    assert_eq!(condition("Accepted").unwrap().0, "True", "{matches}");
+                    condition("PartiallyInvalid")
+                } else {
+                    assert_eq!(condition("PartiallyInvalid"), None, "{matches}");
+                    condition("Accepted")
+                };
+                assert_eq!(shown, not_supported, "{matches}");
+
+                let listeners = data_plane(&ctx.store);
+                let gets = |path: &str, v: &str| {
+                    let headers = http::HeaderMap::from_iter([(
+                        http::HeaderName::from_static("v"),
+                        http::HeaderValue::from_str(v).unwrap(),
+                    )]);
+                    let query = format!("v={v}");
+                    let mut routes = listeners.iter().map(|l| {
+                        l.match_request("example.com", path, "GET", &headers, Some(&query))
+                    });
+                    routes.any(|route| route.is_some())
+                };
+                assert_eq!(gets("/a", "1"), served, "{matches}");
+                // Only a rule without matches is for every request.
+                let every_request = matches == json!([]);
+                assert_eq!(gets("/a", "2"), every_request, "{matches}");
+                assert_eq!(
+                    gets("/b", "2"),
+                    every_request || with_good_rule,
+                    "{matches}"
+                );
+                assert_eq!(gets("/c", "1"), every_request, "{matches}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timeouts_and_the_retry_backoff_reach_the_data_plane() {
+        let route = route_with_rules(serde_json::json!([{
+            "backendRefs": [{"name": "app", "port": 80}],
+            "timeouts": {"request": "1m30s", "backendRequest": "1s500ms"},
+            "retry": {"codes": [503], "attempts": 2, "backoff": "2s250ms"}
+        }]));
+        let (ctx, _) = crate::route_budget::tests::setup();
+        reconcile_http_route(Arc::new(route), ctx.clone())
+            .await
+            .unwrap();
+        let listeners = data_plane(&ctx.store);
+        let headers = http::HeaderMap::new();
+        let route = listeners[0]
+            .match_request("example.com", "/", "GET", &headers, None)
+            .unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(route.request_timeout, Some(ms(90_000)));
+        assert_eq!(route.backend_request_timeout, Some(ms(1_500)));
+        assert_eq!((route.max_retries, route.retry_backoff), (2, ms(2_250)));
     }
 }

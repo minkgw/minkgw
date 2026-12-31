@@ -26,7 +26,7 @@ On k3s >= v1.37, set `--disable=gateway-api-crd` before first start so its bundl
 The chart is published to GHCR as an OCI artifact with every release, and its images (`ghcr.io/minkgw/controller`, `ghcr.io/minkgw/dataplane`, `linux/amd64` and `linux/arm64`) are tagged with the same version, which the chart pins as its `appVersion`:
 
 ```bash
-helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.9.0 \
+helm install minkgw oci://ghcr.io/minkgw/charts/minkgw --version 0.9.1 \
   --namespace minkgw --create-namespace
 ```
 
@@ -134,7 +134,21 @@ The stream between controller and dataplanes carries the compiled routing config
 
 - With `grpcTls.secretName` empty, the chart generates a CA and a certificate for the controller Service (SANs `<release>-minkgw-controller`, `.<namespace>`, `.<namespace>.svc`, `.<namespace>.svc.cluster.local`; ten years) into the Secret `<release>-minkgw-config-stream-tls`, and keeps the existing material on every upgrade.
 - To bring your own, set `grpcTls.secretName` to a Secret in the release namespace with `ca.crt`, `tls.crt` and `tls.key`. The certificate must be valid for the host the dataplanes dial: the controller Service name, or `dataplane.controllerUrl` when set. It needs the `serverAuth` extended key usage.
-- A pod can only mount Secrets from its own namespace, so the controller copies `ca.crt`, and nothing else, into a Gateway-owned Secret (`mgw-ca-<gateway>-<uid>`) in each Gateway's namespace. The private key stays in the release namespace. Changing the source Secret re-provisions every Gateway; the controller itself reads its certificate at start, so restart it after rotating.
+- A pod can only mount Secrets from its own namespace, so the controller copies `ca.crt`, and nothing else, into a Gateway-owned Secret (`mgw-ca-<gateway>-<uid>`) in each Gateway's namespace. The private key stays in the release namespace. Changing the source Secret re-provisions every Gateway.
+- To rotate the certificate or the CA, change the Secret; nothing needs a restart. The controller loads the new files within seconds after the kubelet has updated them in its pod, which takes about a minute. Open streams stay. A dataplane that connects while only one side has the new CA tries again until both have it, and keeps serving its last config meanwhile. If the controller cannot use the new files, it logs a warning and keeps the certificate that it has.
+- `helm template`, and with it Argo CD, cannot see the existing Secret and renders a new CA each time. Every sync would then rotate it, and the application would always be out of sync. Set `grpcTls.secretName` to a Secret that is managed elsewhere, for example by cert-manager, or have Argo CD keep the Secret of the first sync:
+
+  ```yaml
+  # In the spec of the Argo CD Application
+  ignoreDifferences:
+    - kind: Secret
+      name: <release>-minkgw-config-stream-tls
+      jsonPointers:
+        - /data
+  syncPolicy:
+    syncOptions:
+      - RespectIgnoreDifferences=true
+  ```
 - Every dataplane pod mounts a projected ServiceAccount token that is valid for one hour and only for the audience `minkgw.dev/gateway/<namespace>/<name>` of its Gateway. The kubelet renews it, and the dataplane reads it again for every call. The controller has the API server check it (`TokenReview`, for which it needs `create` on `tokenreviews.authentication.k8s.io`), and accepts only a token of a pod in the Gateway's namespace. This is always on, also with `grpcTls.enabled: false`.
 - The controller checks the token of an open stream again every five minutes and closes the stream when the token has expired or the pod is gone. A healthy pod reconnects at once with its new token and keeps serving, so a reconnect about every hour is normal. While the API server gives no answer, a stream stays open for up to about an hour after its last successful check.
 - One client address can have four checks at a time, and a failed one counts for a second longer. Pods behind one address, for example because of source NAT, share this limit.
@@ -208,7 +222,7 @@ So a client that sends these headers itself is believed. If clients can reach th
 | `dataplane.resources` | 250m / 256Mi requests, 512Mi memory limit | No CPU limit |
 | `dataplane.threads` | `""` | Proxy worker threads per pod (`DATAPLANE_THREADS`); empty sizes from the cgroup CPU limit if one is set, else the node's CPU count |
 | `dataplane.logLevel` | `info` | `RUST_LOG` |
-| `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`) |
+| `dataplane.accessLog` | `false` | One line per request on the `minkgw_dataplane::access` target (`MINKGW_ACCESS_LOG`): client address, method, path, Service, status, duration and hostname. If no Service got the request, the line has a word from the `host` label of the [metrics](#dataplane-metrics-9090metrics) instead |
 | `dataplane.tracing.endpoint` | `""` | OTLP/gRPC collector for request spans (`http://` or `https://`); empty turns tracing off. See [Tracing](#tracing) |
 | `dataplane.tracing.sampler` / `.samplerArg` | `""` / `""` | `OTEL_TRACES_SAMPLER` and its ratio; empty is `parentbased_always_on` |
 | `dataplane.tracing.headersSecret` | `""` | Name of a Secret in each Gateway's namespace whose key `headers` is sent with every export. See [Tracing](#tracing) |
@@ -273,7 +287,7 @@ Protocol versions are chosen per rule set rather than per certificate. A mixed `
    - The `GatewayClass` reports `Accepted=True` and `minkgw.dev/ParametersValid=True` for the current `generation` and `ConfigMap` `rv`, with healthy/fresh scrapes on the controller (`:8082/metrics`) and every active dataplane pod (`:9090/metrics`).
    - `minkgw_controller_dataplane_policy_pending_pods == 0` on `:8082/metrics` (treating missing pods or scrapes as pending, never compliant).
    - Every active dataplane pod's `:9090/metrics` exposes `minkgw_tls_policy_applied_info{enforce_digest="<expected>",audit_digest="<expected>"} == 1`.
-3. **Rotate non-compliant credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, backend server certs, and CA `ConfigMap`s with compliant keys (for example, `P-384` or `RSA-3072`; reserve `Ed25519` for internal mTLS and backend certs since browsers and CA/B Baseline Requirements exclude it). If enforcing `RSA` / `minRsaBits: 3072` cluster-wide, also supply `grpcTls.secretName` and restart the controller after rotating so it reloads the server certificate.
+3. **Rotate non-compliant credentials with zero downtime:** Replace non-compliant listener `Secret`s, `clientCertificateRef` `Secret`s, backend server certs, and CA `ConfigMap`s with compliant keys (for example, `P-384` or `RSA-3072`; reserve `Ed25519` for internal mTLS and backend certs since browsers and CA/B Baseline Requirements exclude it). If enforcing `RSA` / `minRsaBits: 3072` cluster-wide, also supply `grpcTls.secretName`.
 4. **Verify a clean audit window before promoting:** Ensure representative frontend and backend handshakes actually exercised the candidate `audit:` policy across the window, with continuous healthy scrapes on every active pod (accounting for pod restarts or scrape gaps, which make the window incomplete; `minkgw_dataplane::tls_compliance` logs can corroborate):
    - No positive increase **and** no newly appearing nonzero `minkgw_tls_policy_violations_total{action="audited"}` series across the observation window. This counter resolves labeled handles lazily on the first violation, so a clean deployment emits no `action="audited"` series at all, and a single violation between scrapes can appear at `1` and stay flat — making `rate()` alone empty at first and then `0`. Check for active `minkgw_tls_handshakes_total` traffic and compare raw counter series (handling absent clean series explicitly rather than coalescing missing rates to zero).
    - No positive `minkgw_controller_noncompliant_certs` (`:8082/metrics`) or `minkgw_tls_noncompliant_certs` (`:9090/metrics`) series. Both gauges emit only positive counts (no zero-valued series when clean), so check with `(sum(minkgw_controller_noncompliant_certs) or vector(0)) == 0` and `(sum(minkgw_tls_noncompliant_certs) or vector(0)) == 0` **only after** confirming the controller and every active dataplane target are `up` and scraped successfully.
@@ -328,7 +342,9 @@ Cross-architecture builds go through QEMU and are slow (the release workflow avo
 
 ### Releasing
 
-Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a preflight job checks that the tag matches `deploy/helm/Chart.yaml`, workspace crate versions, `CHANGELOG.md`, and docs `--version` pins before native `linux/amd64` and `linux/arm64` image builds push by digest and join into one manifest list (`X.Y.Z` and `latest`), the chart pushes to `oci://ghcr.io/minkgw/charts/minkgw`, and a GitHub release is created with the install commands. Because `ci-checks` requires the docs' `--version` pins to equal `Chart.yaml`'s version (for stable releases), tag `vX.Y.Z` on the merge commit as soon as a version-bump PR merges, then verify the published artifacts by dispatching `.github/workflows/conformance.yml` with `chart_version=X.Y.Z`.
+Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`: a preflight job checks that the tagged commit is on `main` or a `release-X.Y` branch, and that the tag matches `deploy/helm/Chart.yaml`, workspace crate versions, `CHANGELOG.md`, and docs `--version` pins before native `linux/amd64` and `linux/arm64` image builds push by digest and join into one manifest list (`X.Y.Z` and `latest`), the chart pushes to `oci://ghcr.io/minkgw/charts/minkgw`, and a GitHub release is created with the install commands. Because `ci-checks` requires the docs' `--version` pins to equal `Chart.yaml`'s version (for stable releases), tag `vX.Y.Z` on the merge commit as soon as a version-bump PR merges, then verify the published artifacts by dispatching `.github/workflows/conformance.yml` with `chart_version=X.Y.Z`.
+
+The base images of a release are pinned by digest and the crates to `Cargo.lock`, and the build uses no cache of another workflow. The build tools (`musl-dev`, `cmake`, `make`, `perl`, `build-base` and `protoc`) are not pinned: the builder installs the current packages of its Alpine version, whose signatures `apk` checks. A later build of the same commit can use newer ones.
 
 ## k3d Local Development
 
@@ -422,6 +438,15 @@ The provisioner sets these from the `dataplane.*` values. The chart has no value
 | `MINKGW_MAX_REQUEST_BODY_BYTES` | `10485760` | Largest request body that is forwarded (`0` = no limit). Bodies are streamed, so a higher limit does not cost memory, except for those sent to an `ExternalAuth` server, which `forwardBody.maxSize` limits too. Set from `dataplane.maxRequestBodyBytes`. |
 | `MINKGW_STALE_CONFIG_GRACE_SECS` | `0` | Seconds after a gRPC stream disconnect before a dataplane pod marks `/readyz` unready (`0` = unbounded; setting a positive value opts into fail-closed readiness shedding). |
 
+A dataplane pod also has two fixed limits. Nobody can take the last places, so that a full port or a busy client does not lock out the others:
+
+| Limit | Shared by | One alone gets at most |
+|---|---|---|
+| 10,000 connections to `TLSRoute` and `TCPRoute` backends. An HTTP or HTTPS connection counts only until its listener is known | all TCP ports | 9,000 |
+| 65,536 `UDPRoute` clients per port | the clients' IPv4 addresses and IPv6 `/64` networks | 58,983 |
+
+At a limit, new connections are closed and datagrams of new clients are dropped, with a warning in the log. If a load balancer or a node replaces the clients' addresses, many clients count as one.
+
 The dataplane listens on `[::]`, for IPv4 and IPv6 clients, or on `0.0.0.0` on a node whose kernel has no IPv6. Backends, authorization servers and access logs see IPv4 clients under their IPv4 address.
 
 ## Health Checks
@@ -454,14 +479,14 @@ Both the dataplane pods (port `9090`) and controller pods (port `8082`) carry `p
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `proxy_requests_total` | Counter | `host`, `status`, `protocol` | Total proxied requests |
+| `proxy_requests_total` | Counter | `host`, `status`, `protocol` | Total requests. `host` is the name of the backend Service, not the hostname of the request, or a word that says why no Service got it: `no_route` (no route matches), `gateway_reply` (the dataplane answered for a route or listener itself, such as a redirect, a CORS preflight or an error), `ext_authz` (an authorization filter refused it), `bad_host` or `bad_content_length` |
 | `proxy_request_duration_seconds` | Histogram | `host`, `protocol` | Request latency. Buckets: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, 30s |
 | `proxy_routes_loaded` | Gauge | -- | Number of routes in the current route map |
 | `proxy_endpoints_loaded` | Gauge | `service` | Number of endpoints per backend service |
 | `proxy_watcher_errors_total` | Counter | `watcher` | Config-path errors: `grpc_config_stream` (stream dropped), `config_validation` (config applied with validation warnings) |
 | `proxy_tls_cert_expiry_seconds` | Gauge | -- | Unix timestamp at which the first listener certificate expires; `0` without certificates |
 | `proxy_upstream_connect_errors_total` | Counter | `service` | Upstream connection failures per service |
-| `proxy_upstream_ejections_total` | Counter | `service` | Endpoints passively ejected after failures |
+| `proxy_upstream_ejections_total` | Counter | `service` | Endpoints of backends and authorization servers passively ejected after failures |
 | `proxy_mirror_failures_total` | Counter | `service`, `reason` | Mirrored requests not sent completely, by mirror Service. Reasons: `invalid_tls`, `no_endpoint`, `busy` (128 in flight, or 64 with a streaming body), `connect`, `write`, `timeout`, `idle` (client paused its upload for 5 s), `closed` (target closed before the end of the body), `overflow` (over 1 MiB behind the primary), `aborted` (request body ended early) |
 | `proxy_upstream_pool_events_total` | Counter | `event` | Decisions of the upstream connection pool, for example `dial`, `reuse`, `h2_reuse`, `returned`, `idle_expired` |
 | `minkgw_ext_authz_requests_total` | Counter | `phase`, `protocol`, `decision` | ExternalAuth checks. Phases: `pre_routing`, `post_routing`. Decisions: `allow`, `deny`, `timeout`, `error`, `body_too_large` |
@@ -520,6 +545,8 @@ The dataplane reads standard `OTEL_*` variables: `OTEL_EXPORTER_OTLP_ENDPOINT` (
 
 ## Troubleshooting
 
+The dataplane pods of a Gateway run in the namespace of the Gateway, `<gateway-namespace>` below. The controller runs in the namespace of the release, here `minkgw`.
+
 ### Compilation Loop Stalled
 
 **Symptom**: `config_last_update_timestamp` stops advancing. Routes created or modified in Kubernetes don't take effect.
@@ -532,6 +559,17 @@ kubectl logs -n minkgw deploy/minkgw-controller | grep -E 'PANIC|BUG|compilation
 
 If you see the BUG message, the controller needs a restart. File a bug with the preceding panic backtrace.
 
+### Dataplane Pods Do Not Start
+
+**Symptom**: A Gateway stays `Programmed=False` with reason `NoResources` and `The data plane pods do not start: ...`.
+
+**What to check**: The rest of the message is what Kubernetes reports on the Deployment of the Gateway. An admission rule or a quota of the namespace refuses the pods, or they were not ready within ten minutes, for example because the image cannot be pulled. The pods meet the Pod Security level `restricted`, but not every rule of other admission controllers.
+
+```bash
+kubectl describe gateway -n <gateway-namespace> <gateway>
+kubectl get events -n <gateway-namespace> --field-selector type=Warning
+```
+
 ### gRPC Stream Disconnects
 
 **Symptom**: `grpc_stream_connected` flapping between 0 and 1, or stuck at 0. Dataplane logs show stream errors.
@@ -539,7 +577,7 @@ If you see the BUG message, the controller needs a restart. File a bug with the 
 **What to check**: The dataplane reconnects automatically with backoff, so brief disconnects during controller restarts are normal. Persistent disconnects usually mean the controller Service is unreachable or the controller pod is crash-looping.
 
 ```bash
-kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
+kubectl logs -n <gateway-namespace> -l app.kubernetes.io/component=dataplane --tail=50 | grep -i stream
 kubectl get pods -n minkgw -l app.kubernetes.io/component=controller
 ```
 
@@ -552,7 +590,7 @@ The gRPC connection uses HTTP/2 keepalives (15s interval, 60s timeout) and adapt
 **What to check**: Look for `HTTPS port <port>:` in the dataplane's logs. The dataplane logs a warning for each HTTPS port that has no certificate and for each hostname it denies because the controller withheld a malformed certificate, and an error for each certificate it cannot load itself.
 
 ```bash
-kubectl logs -n minkgw -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
+kubectl logs -n <gateway-namespace> -l app.kubernetes.io/component=dataplane --tail=100 | grep -i tls
 ```
 
 Common causes:
@@ -576,6 +614,7 @@ If the route count is 0 or lower than expected:
 - Check that the Gateway's listeners match the route's hostnames and ports.
 - Check the route's status conditions for `Accepted` and `ResolvedRefs`.
 - If using cross-namespace references, ensure a ReferenceGrant exists in the target namespace.
+- A route with `Accepted=False`, the reason `UnsupportedValue` and the message "Route is too large" needs more than 4 MiB, or 16 MiB in the memory of the controller, when its filters and backends are copied for each match and hostname. Many short header values take little of the first and much of the second. The requests of the route get an error. If its matches alone are too large, all requests for its hostnames do, also those of other routes. Split the route, or set fewer or shorter headers. If the controller logs that the routes of a Gateway need more than 40 MiB, or 64 MiB in memory, move some of them to another Gateway: the newest ones are answered with an error. If even those errors need too much room, whole hostnames get them, also for older routes. The log names some of these hostnames.
 
 Deletions are evicted from the ConfigStore as the watch reports them; a pruning task (every 120 seconds) is the safety net. If you see routes disappearing, check whether the underlying Kubernetes resources actually exist:
 

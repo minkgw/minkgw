@@ -2254,8 +2254,9 @@ dependencies = [
 
 [[package]]
 name = "minkgw-controller"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
+ "arc-swap",
  "criterion",
  "dashmap",
  "env_logger",
@@ -2279,6 +2280,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tonic",
@@ -2288,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-dataplane"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -2319,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "minkgw-dataplane-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "arc-swap",
  "arrayvec",
@@ -2337,6 +2339,7 @@ dependencies = [
  "rand",
  "rcgen",
  "regex",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -2354,11 +2357,11 @@ dependencies = [
 
 [[package]]
 name = "minkgw-model-check"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "minkgw-types"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "prost",
  "prost-types",

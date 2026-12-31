@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{
-    Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
+    Deployment, DeploymentCondition, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::autoscaling::v2::{
     CrossVersionObjectReference, HorizontalPodAutoscaler, HorizontalPodAutoscalerSpec, MetricSpec,
@@ -26,9 +26,9 @@ use k8s_openapi::api::autoscaling::v2::{
 use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EnvVar, EnvVarSource, HTTPGetAction, Lifecycle,
     LifecycleHandler, PodSecurityContext, PodSpec, PodTemplateSpec, Probe, ProjectedVolumeSource,
-    ResourceRequirements, Secret, SecretKeySelector, SecretVolumeSource, SecurityContext, Service,
-    ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction, Toleration,
-    TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
+    ResourceRequirements, SeccompProfile, Secret, SecretKeySelector, SecretVolumeSource,
+    SecurityContext, Service, ServiceAccountTokenProjection, ServicePort, ServiceSpec, SleepAction,
+    Toleration, TopologySpreadConstraint, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -289,17 +289,31 @@ pub(crate) fn parse_topology_spread(
     TopologySpreadMode::Default { when_unsatisfiable }
 }
 
-pub(crate) fn parse_node_selector(raw: Option<&str>) -> BTreeMap<String, String> {
+/// The JSON object with strings in the variable `name`, empty if it has none.
+pub(crate) fn parse_string_map(name: &str, raw: Option<&str>) -> BTreeMap<String, String> {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return BTreeMap::new();
     };
-    match serde_json::from_str::<BTreeMap<String, String>>(v) {
-        Ok(map) => map,
-        Err(e) => {
-            log::warn!("invalid MINKGW_DATAPLANE_NODE_SELECTOR JSON ({e}); ignoring");
-            BTreeMap::new()
-        }
+    serde_json::from_str(v).unwrap_or_else(|e| {
+        log::warn!("invalid {name} JSON ({e}); ignoring");
+        BTreeMap::new()
+    })
+}
+
+/// The annotations of every Service. A chart up to 0.9.0 sends no `json`, only
+/// `pairs` such as `a=b,c=d`, where a value cannot have a comma.
+pub(crate) fn parse_service_annotations(
+    json: Option<&str>,
+    pairs: Option<&str>,
+) -> BTreeMap<String, String> {
+    if json.is_some() {
+        return parse_string_map("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON", json);
     }
+    let pairs = pairs.unwrap_or_default().split(',');
+    pairs
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        .collect()
 }
 
 pub(crate) fn parse_tolerations(raw: Option<&str>) -> Vec<Toleration> {
@@ -409,18 +423,6 @@ impl DataplaneTemplate {
     /// variables. Missing variables fall back to the chart defaults.
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let kv_list = |k: &str| -> BTreeMap<String, String> {
-            var(k)
-                .map(|v| {
-                    v.split(',')
-                        .filter_map(|pair| {
-                            let (a, b) = pair.split_once('=')?;
-                            Some((a.trim().to_string(), b.trim().to_string()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
         Self {
             image: var("MINKGW_DATAPLANE_IMAGE")
                 .unwrap_or_else(|| "minkgw-dataplane:latest".into()),
@@ -432,7 +434,10 @@ impl DataplaneTemplate {
                 .unwrap_or(2),
             service_type: var("MINKGW_DATAPLANE_SERVICE_TYPE")
                 .unwrap_or_else(|| "LoadBalancer".into()),
-            service_annotations: kv_list("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS"),
+            service_annotations: parse_service_annotations(
+                var("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS_JSON").as_deref(),
+                var("MINKGW_DATAPLANE_SERVICE_ANNOTATIONS").as_deref(),
+            ),
             load_balancer_ip_annotation: parse_load_balancer_ip_annotation(
                 std::env::var("MINKGW_DATAPLANE_SERVICE_LB_IP_ANNOTATION")
                     .ok()
@@ -534,10 +539,9 @@ impl DataplaneTemplate {
                     .ok()
                     .as_deref(),
             ),
-            node_selector: parse_node_selector(
-                std::env::var("MINKGW_DATAPLANE_NODE_SELECTOR")
-                    .ok()
-                    .as_deref(),
+            node_selector: parse_string_map(
+                "MINKGW_DATAPLANE_NODE_SELECTOR",
+                var("MINKGW_DATAPLANE_NODE_SELECTOR").as_deref(),
             ),
             tolerations: parse_tolerations(
                 std::env::var("MINKGW_DATAPLANE_TOLERATIONS")
@@ -1369,6 +1373,10 @@ pub fn desired_deployment(gw: &GatewayRef, tpl: &DataplaneTemplate) -> Deploymen
                         run_as_non_root: Some(true),
                         run_as_user: Some(1000),
                         fs_group: Some(1000),
+                        seccomp_profile: Some(SeccompProfile {
+                            type_: "RuntimeDefault".into(),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     topology_spread_constraints,
@@ -1786,6 +1794,31 @@ async fn apply_deployment(
     unreachable!("apply_deployment loop returns on success or final error")
 }
 
+/// What the status of a Gateway takes from its generated objects, as the API
+/// server now has them.
+#[derive(Debug)]
+pub struct Provisioned {
+    pub service: Service,
+    /// See [`pod_problem`].
+    pub pod_problem: Option<String>,
+}
+
+/// Why the Deployment has no working pods, if Kubernetes says so: an admission
+/// rule or a quota refuses new ones, or they do not become ready.
+fn pod_problem(deployment: &Deployment) -> Option<String> {
+    let conditions = deployment.status.as_ref()?.conditions.as_ref()?;
+    let find = |type_: &str, status: &str| {
+        let is_it = |c: &&DeploymentCondition| c.type_ == type_ && c.status == status;
+        conditions.iter().find(is_it)
+    };
+    let condition = find("ReplicaFailure", "True").or_else(|| find("Progressing", "False"))?;
+    let message = condition
+        .message
+        .as_deref()
+        .or(condition.reason.as_deref())?;
+    Some(format!("The data plane pods do not start: {message}"))
+}
+
 /// Server-side-apply the generated objects for a Gateway using controller store
 /// replacement tracking so failed replacements suppress thrashing watch loops and
 /// terminating `NodePort` deletions preserve ports across reconciles.
@@ -1794,7 +1827,7 @@ pub async fn apply_with_store(
     store: &crate::store::ConfigStore,
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         Some(&store.service_replacements),
@@ -1816,7 +1849,7 @@ pub(crate) async fn apply_with_store_delete_wait(
     tpl: &DataplaneTemplate,
     delete_wait_timeout: std::time::Duration,
     delete_poll_interval: std::time::Duration,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         Some(&store.service_replacements),
@@ -1830,8 +1863,7 @@ pub(crate) async fn apply_with_store_delete_wait(
     .await
 }
 
-/// Server-side-apply the generated objects for a Gateway and return the
-/// Service as the API server now has it (for address reporting). The Service is
+/// Server-side-apply the generated objects for a Gateway. The Service is
 /// applied first so an unusable static ClusterIP fails fast without creating
 /// unused dataplane workloads, and the CA Secret is written before the
 /// Deployment so the pods never start against a missing volume.
@@ -1839,7 +1871,7 @@ pub async fn apply(
     client: &kube::Client,
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     apply_inner(
         client,
         None,
@@ -1859,14 +1891,14 @@ async fn apply_inner(
     gw: &GatewayRef,
     tpl: &DataplaneTemplate,
     delete_wait: service_lifecycle::DeleteWaitConfig,
-) -> Result<Service, ProvisionError> {
+) -> Result<Provisioned, ProvisionError> {
     let pp = PatchParams::apply(FIELD_MANAGER).force();
     let ns = gw.namespace.as_str();
     let name = object_name(&gw.name, &gw.uid);
 
     let svc_name = service_object_name(&gw.name, &gw.uid);
     let services: Api<Service> = Api::namespaced(client.clone(), ns);
-    let svc = Box::pin(service_lifecycle::apply_service_with_delete_wait(
+    let service = Box::pin(service_lifecycle::apply_service_with_delete_wait(
         client,
         &services,
         ns,
@@ -1924,7 +1956,10 @@ async fn apply_inner(
         cleanup_owned_resource(&hpas, ns, &name, gw).await?;
     }
 
-    Ok(svc)
+    Ok(Provisioned {
+        service,
+        pod_problem: pod_problem(&deployment),
+    })
 }
 
 const MAX_CLEANUP_ATTEMPTS: usize = 3;
@@ -2200,6 +2235,36 @@ pub(super) mod tests {
         let ports = svc.spec.unwrap().ports.unwrap();
         assert_eq!(ports.len(), 1);
         assert_eq!(ports[0].port, 65535);
+    }
+
+    /// A namespace with the Pod Security level `restricted` refuses other pods.
+    /// The rules: <https://kubernetes.io/docs/concepts/security/pod-security-standards/>
+    #[test]
+    fn dataplane_pods_meet_the_restricted_pod_security_standard() {
+        let pod = desired_deployment(&gw(), &tpl()).spec.unwrap().template;
+        let pod = serde_json::to_value(pod.spec.unwrap()).unwrap();
+        let security = &pod["securityContext"];
+        assert_eq!(security["runAsNonRoot"], true);
+        assert_ne!(security["runAsUser"], 0);
+        assert_eq!(security["seccompProfile"]["type"], "RuntimeDefault");
+        for host in ["hostNetwork", "hostPID", "hostIPC"] {
+            assert!(pod[host].is_null(), "{host}");
+        }
+        for volume in pod["volumes"].as_array().unwrap() {
+            let allowed = ["projected", "secret"].iter().any(|t| !volume[t].is_null());
+            assert!(allowed, "{volume}");
+        }
+        for container in pod["containers"].as_array().unwrap() {
+            let security = &container["securityContext"];
+            assert_eq!(security["allowPrivilegeEscalation"], false);
+            assert_eq!(security["capabilities"]["drop"], serde_json::json!(["ALL"]));
+            assert_eq!(
+                security["capabilities"]["add"],
+                serde_json::json!(["NET_BIND_SERVICE"])
+            );
+            let ports = container["ports"].as_array().unwrap();
+            assert!(ports.iter().all(|port| port["hostPort"].is_null()));
+        }
     }
 
     #[test]
@@ -3509,16 +3574,38 @@ pub(super) mod tests {
         }
 
         assert_eq!(
-            parse_node_selector(Some(r#"{"disk":"nvme"}"#)),
+            parse_string_map("X", Some(r#"{"disk":"nvme"}"#)),
             BTreeMap::from([("disk".into(), "nvme".into())])
         );
-        assert!(parse_node_selector(Some("not json")).is_empty());
+        assert!(parse_string_map("X", Some("not json")).is_empty());
 
         assert_eq!(
             parse_tolerations(Some(r#"[{"key":"dedicated","effect":"NoSchedule"}]"#)).len(),
             1
         );
         assert!(parse_tolerations(Some("not json")).is_empty());
+    }
+
+    #[test]
+    fn service_annotations_keep_their_commas() {
+        let map = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = entries.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            owned.collect()
+        };
+        let (json, pairs) = (
+            r#"{"subnets":"a,b","tags":"x=1,y=2"}"#,
+            "subnets=a,b,tags=x=1,y=2,",
+        );
+        assert_eq!(
+            parse_service_annotations(Some(json), Some(pairs)),
+            map(&[("subnets", "a,b"), ("tags", "x=1,y=2")])
+        );
+        // From an older chart.
+        assert_eq!(
+            parse_service_annotations(None, Some("scheme=internal,type=nlb,")),
+            map(&[("scheme", "internal"), ("type", "nlb")])
+        );
+        assert!(parse_service_annotations(None, None).is_empty());
     }
 
     #[tokio::test]

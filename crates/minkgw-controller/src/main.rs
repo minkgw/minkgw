@@ -378,7 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut still_leader = true;
     let mut fatal_failure: Option<String> = None;
     let mut comp_done = ThreadDrain::Pending(comp_done_rx);
-    // Dedicated gRPC runtime shuts down cleanly via serve_with_incoming_shutdown.
+    // Dedicated gRPC runtime shuts down cleanly via ConfigServer::serve.
     let mut grpc_done = match std::thread::Builder::new()
         .name("grpc-server".to_string())
         .spawn(move || {
@@ -422,36 +422,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let server = grpc_server::ConfigServer {
                     tx,
                     store: grpc_store,
-                    shutdown: grpc_server_shutdown.clone(),
+                    shutdown: grpc_server_shutdown,
                     auth: Arc::new(DataPlaneAuthenticator::new(review_client)),
                 };
-                let mut builder = grpc_server::ConfigServer::transport();
-
                 // SEC-1: Optional pre-validated TLS on gRPC server.
-                if let Some(tls) = grpc_tls {
-                    builder = match builder.tls_config(tls) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = grpc_done_tx.send(Err(format!(
-                                "failed to configure gRPC server TLS: {e}"
-                            )));
-                            return;
-                        }
-                    };
+                if grpc_tls.is_some() {
                     log::info!("gRPC server TLS enabled");
                 } else {
                     log::error!("gRPC server running WITHOUT TLS — TLS private keys and data plane tokens will transit in plaintext. Set GRPC_TLS_CERT and GRPC_TLS_KEY to enable.");
                 }
 
                 log::info!("controller gRPC server listening on {} (dedicated runtime)", addr);
-                let incoming = tonic::transport::server::TcpIncoming::from(listener)
-                    .with_nodelay(Some(true));
                 let _ = grpc_ready_tx.send(());
-                let res = builder
-                    .add_service(server.into_service())
-                    .serve_with_incoming_shutdown(incoming, grpc_server_shutdown.cancelled())
-                    .await
-                    .map_err(|e| format!("gRPC server failed: {e}"));
+                let served = server.serve(listener, grpc_tls).await;
+                let res = served.map_err(|e| format!("gRPC server failed: {e}"));
                 let _ = grpc_done_tx.send(res);
             });
         }) {

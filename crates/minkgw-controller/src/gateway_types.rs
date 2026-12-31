@@ -720,8 +720,7 @@ pub struct HTTPRouteRetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<u32>,
 
-    /// Gateway API duration between attempts. Accepted and stored; the
-    /// dataplane retries immediately (`HTTPRouteRetryBackoff` is not claimed).
+    /// Gateway API duration between attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff: Option<String>,
 }
@@ -810,6 +809,14 @@ pub enum HTTPRouteFilterCRD {
         #[serde(rename = "externalAuth")]
         external_auth: HTTPExternalAuthFilter,
     },
+    /// A filter of another vendor. minkgw supports none.
+    ExtensionRef {
+        #[serde(rename = "extensionRef")]
+        extension_ref: LocalObjectReference,
+    },
+    /// A type that this version does not know, from a newer Gateway API.
+    #[serde(other)]
+    Unknown,
 }
 
 /// CORS filter configuration from Gateway API v1.5 extended feature.

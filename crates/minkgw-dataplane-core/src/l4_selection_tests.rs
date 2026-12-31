@@ -8,7 +8,7 @@ use crate::tls::PortServerConfigs;
 use crate::udp_proxy::{Sessions, udp_listener_loop};
 use minkgw_types::{
     BackendEndpoint, BackendGroup, CompiledConfig, L4ProxyRoute, PathRule, RouteConfig,
-    WeightedBackend,
+    TlsPassthroughRoute, WeightedBackend,
 };
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc::error::TryRecvError;
 
 /// The port of the listener in the configs. The test sockets have other ones.
 const PORT: u16 = 5000;
@@ -182,8 +183,8 @@ impl Front {
                     http: tokio::sync::mpsc::channel(1).0,
                     https: tokio::sync::mpsc::channel(1).0,
                 };
-                let serve =
-                    accept_loop(listener, PORT, slot, lbs, handoffs, Drain::default(), None);
+                let (places, drain) = (Places::new(10), Drain::default());
+                let serve = accept_loop(listener, PORT, places, slot, lbs, handoffs, drain, None);
                 (addr, tokio::spawn(serve))
             }
             L4::Udp => {
@@ -438,4 +439,299 @@ fn tcp_and_udp_do_not_share_a_rotation() {
         let (tcp, udp) = (&cfg.tcp_proxy[&PORT], &cfg.udp_proxy[&PORT]);
         assert_eq!(tcp.select(), udp.select());
     }
+}
+
+/// At the limit of open files a waiting connection makes every accept fail. The
+/// loop pauses, and accepts it once there is a free descriptor.
+#[test]
+fn accept_pauses_at_the_limit_of_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const RERUN: &str = "MINKGW_TEST_OPEN_FILES";
+    const TEST: &str = "l4_proxy::selection_tests::accept_pauses_at_the_limit_of_open_files";
+    // The limit is per process, so the test takes one of its own.
+    if std::env::var_os(RERUN).is_none() {
+        let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(RERUN, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&rerun.stdout);
+        assert!(rerun.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+        return;
+    }
+
+    static WARNINGS: AtomicUsize = AtomicUsize::new(0);
+    struct CountWarnings;
+    impl log::Log for CountWarnings {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record) {
+            WARNINGS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&CountWarnings).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut cfg = L4Config::default();
+        cfg.http_ports.insert(80);
+        let (http, mut accepted) = tokio::sync::mpsc::channel(1);
+        let handoffs = Handoffs {
+            http,
+            https: tokio::sync::mpsc::channel(1).0,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(1),
+                ..limit
+            },
+        )
+        .unwrap();
+        tokio::spawn(accept_loop(
+            listener,
+            80,
+            Places::new(1),
+            Arc::new(ArcSwap::from_pointee(cfg)),
+            Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            handoffs,
+            Drain::default(),
+            None,
+        ));
+        tokio::time::sleep(ACCEPT_RETRY_DELAY * 3).await;
+        let warnings = WARNINGS.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&warnings), "{warnings} accept errors");
+        assert_eq!(accepted.try_recv().unwrap_err(), TryRecvError::Empty);
+
+        setrlimit(Resource::Nofile, limit).unwrap();
+        tokio::time::timeout(LIMIT, accepted.recv())
+            .await
+            .expect("accepted once the limit allows it")
+            .expect("the loop still runs");
+    });
+}
+
+fn tls_route(hostnames: &[&str], backends: Vec<WeightedBackend>) -> TlsPassthroughRoute {
+    TlsPassthroughRoute {
+        sni_hostnames: hostnames.iter().map(|h| h.to_string()).collect(),
+        backend_namespace: "ns".into(),
+        backend_port: 5432,
+        listener_name: "tls".into(),
+        listener_port: PORT.into(),
+        tls_mode: "Passthrough".into(),
+        backends,
+        ..Default::default()
+    }
+}
+
+/// Send a ClientHello for `host` and wait until the connection ends.
+async fn connect_tls(front: &Front, host: &str) {
+    let mut client = TcpStream::connect(front.addr).await.unwrap();
+    let hello = super::tests::build_client_hello(host);
+    client.write_all(&hello).await.unwrap();
+    // The backend does not read the hello, so this can end with a reset.
+    let mut name = Vec::new();
+    let read = tokio::time::timeout(LIMIT, client.read_to_end(&mut name));
+    let _ = read.await.expect("an end");
+}
+
+/// Both hostnames of the route share one rotation, which goes on when the config
+/// changes elsewhere.
+#[tokio::test]
+async fn a_tls_route_splits_its_connections_by_weight() {
+    let mut peers = Vec::new();
+    for name in ["blue", "green", "drained"] {
+        peers.push((name, Peer::start(L4::Tcp, name).await));
+    }
+    let contacts = || -> Vec<usize> { peers.iter().map(|(_, p)| p.contacts()).collect() };
+    let groups = || peers.iter().map(|(n, p)| group("ns", n, p.addr)).collect();
+    let config = |backends: Vec<WeightedBackend>, only: &str| CompiledConfig {
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            backend_service: only.into(),
+            ..tls_route(&["a.test", "b.test"], backends)
+        }],
+        ..config(None, None, groups())
+    };
+    let split = || {
+        vec![
+            backend_ref("ns", "drained", 0),
+            backend_ref("ns", "blue", 3),
+            // A backend that the route may not use.
+            WeightedBackend {
+                weight: 1,
+                ..Default::default()
+            },
+            backend_ref("ns", "green", 2),
+        ]
+    };
+    let front = Front::start(L4::Tcp, config(split(), "blue")).await;
+    for host in ["a.test", "b.test", "b.test"] {
+        connect_tls(&front, host).await;
+    }
+    front.publish(with_http_route(config(split(), "blue"), "web.test"));
+    for host in ["b.test", "a.test", "b.test"] {
+        connect_tls(&front, host).await;
+    }
+    assert_eq!(contacts(), [3, 2, 0], "of 6 connections, 1 is refused");
+
+    front.publish(config(vec![backend_ref("ns", "drained", 0)], ""));
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [3, 2, 0], "no backend has a weight");
+
+    // From a controller that sends only one backend.
+    front.publish(config(vec![], "green"));
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [3, 3, 0]);
+}
+
+/// A route keeps its rotation although another one has the first of its hostnames,
+/// and routes with the same backends have a rotation each.
+#[tokio::test]
+async fn overlapping_tls_routes_keep_a_rotation_each() {
+    let mut peers = Vec::new();
+    for name in ["blue", "green", "red"] {
+        peers.push((name, Peer::start(L4::Tcp, name).await));
+    }
+    let contacts = || -> Vec<usize> { peers.iter().map(|(_, p)| p.contacts()).collect() };
+    let config = |routes: Vec<TlsPassthroughRoute>| CompiledConfig {
+        tls_passthrough_routes: routes,
+        ..config(
+            None,
+            None,
+            peers.iter().map(|(n, p)| group("ns", n, p.addr)).collect(),
+        )
+    };
+    let split = || vec![backend_ref("ns", "blue", 1), backend_ref("ns", "green", 1)];
+    let both = || tls_route(&["a.test", "b.test"], split());
+    // Each update is for another part of the config.
+    let update = |front: &Front, routes| front.publish(with_http_route(config(routes), "web.test"));
+
+    let red = || tls_route(&["a.test"], vec![backend_ref("ns", "red", 1)]);
+    let front = Front::start(L4::Tcp, config(vec![red(), both()])).await;
+    for _ in 0..4 {
+        connect_tls(&front, "b.test").await;
+        update(&front, vec![red(), both()]);
+    }
+    assert_eq!(contacts(), [2, 2, 0]);
+
+    let same = || tls_route(&["a.test"], split());
+    let front = Front::start(L4::Tcp, config(vec![same(), both()])).await;
+    for expected in [[4, 2, 0], [4, 4, 0]] {
+        for host in ["a.test", "b.test"] {
+            connect_tls(&front, host).await;
+            update(&front, vec![same(), both()]);
+        }
+        assert_eq!(contacts(), expected);
+    }
+
+    // The route for one of the hostnames is added later.
+    let front = Front::start(L4::Tcp, config(vec![both()])).await;
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [5, 4, 0]);
+    for (host, expected) in [
+        ("a.test", [5, 5, 0]),
+        ("b.test", [6, 5, 0]),
+        ("a.test", [7, 5, 0]),
+    ] {
+        update(&front, vec![same(), both()]);
+        connect_tls(&front, host).await;
+        assert_eq!(contacts(), expected, "{host}");
+    }
+}
+
+/// Held connections of a TCPRoute's port must not cost the other ports theirs.
+#[tokio::test]
+async fn a_full_port_leaves_places_for_the_connections_of_another() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refs = vec![backend_ref("a", "db", 1)];
+    let groups = vec![group("a", "db", backend.local_addr().unwrap())];
+    let state = state();
+    apply_config(on(L4::Tcp, refs, groups), &state).unwrap();
+    let mut http_only = L4Config::default();
+    http_only.http_ports.insert(80);
+
+    let (http, mut accepted) = tokio::sync::mpsc::channel(1);
+    let handoffs = Handoffs {
+        http,
+        https: tokio::sync::mpsc::channel(1).0,
+    };
+    let places = Places::new(10);
+    let start = async |port, slot| {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (places, lbs) = (Arc::clone(&places), Arc::clone(&state.lbs));
+        let (handoffs, drain) = (handoffs.clone(), Drain::default());
+        let serve = accept_loop(listener, port, places, slot, lbs, handoffs, drain, None);
+        (addr, tokio::spawn(serve))
+    };
+    let (tcp, accepting) = start(PORT, Arc::clone(&state.l4_config)).await;
+    let (http, _) = start(80, Arc::new(ArcSwap::from_pointee(http_only))).await;
+
+    let mut held = Vec::new();
+    for _ in 0..9 {
+        let client = TcpStream::connect(tcp).await.unwrap();
+        let served = tokio::time::timeout(LIMIT, backend.accept()).await;
+        held.push((client, served.expect("a place").unwrap()));
+    }
+    let is_refused = async |port_addr| {
+        let mut client = TcpStream::connect(port_addr).await.unwrap();
+        let read = tokio::time::timeout(LIMIT, client.read(&mut [0])).await;
+        assert!(matches!(read.expect("closed"), Ok(0) | Err(_)));
+    };
+    is_refused(tcp).await;
+
+    // The listener is removed and comes back. Its connections have stayed.
+    accepting.abort();
+    let (tcp, _) = start(PORT, Arc::clone(&state.l4_config)).await;
+    is_refused(tcp).await;
+
+    for _ in 0..3 {
+        let _client = TcpStream::connect(http).await.unwrap();
+        let served = tokio::time::timeout(LIMIT, accepted.recv()).await;
+        served.expect("a place for the other port").unwrap();
+    }
+
+    // A connection that ends gives its place back to its port.
+    held.pop();
+    let served = async {
+        loop {
+            let _client = TcpStream::connect(tcp).await.unwrap();
+            let served = tokio::time::timeout(Duration::from_millis(50), backend.accept());
+            if served.await.is_ok() {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(LIMIT, served).await.expect("a place");
+}
+
+/// A ClientHello of 16 KiB is announced, and 2,700 records of one byte arrive.
+/// One parse of them takes a part of a millisecond.
+#[tokio::test]
+async fn a_stalled_client_hello_is_not_parsed_again_and_again() {
+    let mut body = vec![0u8; 2_700];
+    body[..6].copy_from_slice(&[1, 0, 0x3f, 0xf0, 3, 3]);
+    let hello: Vec<u8> = body.iter().flat_map(|b| [0x16, 3, 1, 0, 1, *b]).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    client.write_all(&hello).await.unwrap();
+
+    CLIENT_HELLO_PARSES.set(0);
+    let peeked = peek_client_hello_within(&stream, Duration::from_millis(500)).await;
+    assert_eq!(peeked.unwrap(), ClientHelloPeek::Incomplete);
+    let parses = CLIENT_HELLO_PARSES.get();
+    assert!((1..=5).contains(&parses), "{parses} parses");
 }

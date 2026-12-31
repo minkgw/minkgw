@@ -12,14 +12,28 @@ pub enum PathMatchType {
     #[default]
     Prefix,
     RegularExpression(regex::Regex),
+    /// The service and the method in the path of a gRPC call, each on its own.
+    /// `None` is any name.
+    GrpcNames {
+        service: Option<regex::Regex>,
+        method: Option<regex::Regex>,
+    },
 }
 
 impl PartialEq for PathMatchType {
     fn eq(&self, other: &Self) -> bool {
+        let text = |name: &Option<regex::Regex>| name.as_ref().map(|re| re.as_str().to_owned());
         match (self, other) {
             (Self::Exact, Self::Exact) => true,
             (Self::Prefix, Self::Prefix) => true,
             (Self::RegularExpression(a), Self::RegularExpression(b)) => a.as_str() == b.as_str(),
+            (
+                Self::GrpcNames { service, method },
+                Self::GrpcNames {
+                    service: other_service,
+                    method: other_method,
+                },
+            ) => text(service) == text(other_service) && text(method) == text(other_method),
             _ => false,
         }
     }
@@ -32,6 +46,9 @@ impl std::fmt::Debug for PathMatchType {
             Self::Exact => write!(f, "Exact"),
             Self::Prefix => write!(f, "Prefix"),
             Self::RegularExpression(re) => write!(f, "RegularExpression({})", re.as_str()),
+            Self::GrpcNames { service, method } => {
+                write!(f, "GrpcNames({service:?}, {method:?})")
+            }
         }
     }
 }
@@ -44,6 +61,7 @@ impl serde::Serialize for PathMatchType {
             Self::RegularExpression(re) => {
                 serializer.serialize_str(&format!("RegularExpression({})", re.as_str()))
             }
+            names @ Self::GrpcNames { .. } => serializer.serialize_str(&format!("{names:?}")),
         }
     }
 }

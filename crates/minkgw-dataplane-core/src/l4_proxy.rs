@@ -19,10 +19,16 @@ use crate::dp_model::Mutation;
 use crate::drain::Drain;
 use crate::listener_manager::{ListenerManager, SocketBinder};
 use crate::router::ServiceLbMap;
+use crate::share::{Place, Places};
 
-/// Global semaphore limiting concurrent L4 connections to prevent unbounded resource consumption.
-static L4_CONNECTION_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(10_000)));
+/// Places for connections, which all ports share. An HTTP or HTTPS connection
+/// needs one until the network stack has taken it.
+const MAX_L4_CONNECTIONS: usize = 10_000;
+
+/// Pause after a failed accept that is not the fault of one connection. At the
+/// limit of open files the waiting connection stays in the queue, so the next
+/// accept would fail at once, and the loop would take a CPU and fill the log.
+pub(crate) const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Default idle timeout for an L4 session. A session is closed only when
 /// *neither* direction has carried bytes for this long, so long-lived protocols
@@ -302,10 +308,18 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has parsed the start of a connection.
+    static CLIENT_HELLO_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn classify_client_hello_with_summary(
     buf: &[u8],
     capture_summary: bool,
 ) -> ClientHelloPeekWithSummary {
+    #[cfg(test)]
+    CLIENT_HELLO_PARSES.set(CLIENT_HELLO_PARSES.get() + 1);
     let mut acceptor = rustls::server::Acceptor::default();
     let mut rd = buf;
     while !rd.is_empty() {
@@ -339,8 +353,10 @@ fn classify_client_hello_with_summary(
 /// the ClientHello before the deadline.
 ///
 /// `TcpStream::readable()` fires immediately while any bytes are queued, so
-/// when no new bytes have arrived re-peeks back off exponentially from `1 ms`
-/// to `5 ms`.
+/// re-peeks back off exponentially from `1 ms` to `5 ms` while no new bytes
+/// arrive. The bytes are parsed again only if there are new ones, and from the
+/// third look on at most once per `1 ms`: a parse takes a part of a millisecond
+/// if the client splits its ClientHello into many small records.
 pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Result<ClientHelloPeek> {
     peek_client_hello_within(stream, CLIENT_HELLO_DEADLINE).await
 }
@@ -398,19 +414,26 @@ async fn peek_client_hello_within_with_summary(
                 "connection closed before ClientHello",
             ));
         }
-        match classify_client_hello_with_summary(&buf[..n], capture_summary) {
+        let peeked = if n == last_n {
+            ClientHelloPeekWithSummary::Incomplete
+        } else {
+            classify_client_hello_with_summary(&buf[..n], capture_summary)
+        };
+        match peeked {
             ClientHelloPeekWithSummary::Incomplete if n < buf.len() => {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     return Ok(ClientHelloPeekWithSummary::Incomplete);
                 }
-                if n == last_n {
+                if last_n == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    if n != last_n {
+                        backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
+                    }
                     let remaining = deadline.saturating_duration_since(now);
                     tokio::time::sleep(backoff.min(remaining)).await;
                     backoff = next_peek_backoff(backoff);
-                } else {
-                    backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
-                    tokio::task::yield_now().await;
                 }
                 last_n = n;
             }
@@ -446,6 +469,9 @@ pub struct L4Config {
     /// Ports with at least one HTTPS Gateway listener. Connections go through
     /// the SNI decision (TLS passthrough / TLSRoute terminate / HTTPS hand-off).
     pub https_ports: std::collections::BTreeSet<u16>,
+    /// Port -> hostnames of its HTTPS Gateway listeners. A TLS listener of the
+    /// port gets only the names that none of them claims more specifically.
+    pub https_hostnames: HashMap<u16, Vec<String>>,
     /// Ports with at least one TLS (TLSRoute) Gateway listener, bound even
     /// before any TLSRoute attaches so the listener is reachable the moment the
     /// Gateway is programmed (SNI decision; no matching route => drop).
@@ -536,27 +562,7 @@ impl L4Config {
     }
 }
 
-/// Resolved target Service for a TLSRoute (Passthrough or Terminate).
-/// Carries `namespace` so identically named Services in different namespaces
-/// stay isolated for both endpoint selection and `BackendTLSPolicy` lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TlsBackendTarget {
-    pub namespace: String,
-    pub service: String,
-    pub port: u16,
-}
-
-impl TlsBackendTarget {
-    pub fn new(namespace: impl Into<String>, service: impl Into<String>, port: u16) -> Self {
-        Self {
-            namespace: namespace.into(),
-            service: service.into(),
-            port,
-        }
-    }
-}
-
-/// One TCPRoute/UDPRoute backendRef.
+/// One backendRef of a TLSRoute, TCPRoute or UDPRoute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L4Backend {
     pub namespace: String,
@@ -565,7 +571,7 @@ pub struct L4Backend {
     pub weight: u32,
 }
 
-/// The Gateway listener that a TCPRoute or UDPRoute is attached to.
+/// The Gateway listener that a TLSRoute, TCPRoute or UDPRoute is attached to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct L4Listener {
     pub gateway_namespace: String,
@@ -573,9 +579,10 @@ pub struct L4Listener {
     pub name: String,
 }
 
-/// The backends programmed for one TCP or UDP listener port, selected per
-/// connection (TCP) or per client session (UDP) by weighted round robin.
-/// Backends with weight 0 never receive traffic.
+/// The backends programmed for one TCP or UDP listener port, or for the
+/// hostnames of a TLSRoute, selected per connection (TCP, TLS) or per client
+/// session (UDP) by weighted round robin. Backends with weight 0 never receive
+/// traffic.
 ///
 /// A new config keeps the target, and with it the position of the rotation,
 /// while the listener, its port and the list of backends stay the same.
@@ -584,6 +591,8 @@ pub struct L4RouteTarget {
     pub listener: L4Listener,
     pub backends: Vec<L4Backend>,
     total_weight: u64,
+    /// How far apart in the list of weights two connections in a row are.
+    stride: u64,
     counter: std::sync::atomic::AtomicU64,
 }
 
@@ -594,13 +603,28 @@ impl L4RouteTarget {
             listener,
             backends,
             total_weight,
+            stride: rotation_stride(total_weight),
             counter: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    /// One backend that gets everything.
+    #[cfg(test)]
+    pub(crate) fn to(namespace: &str, service: &str, port: u16) -> Arc<Self> {
+        let backend = L4Backend {
+            namespace: namespace.into(),
+            service: service.into(),
+            port,
+            weight: 1,
+        };
+        Arc::new(Self::new(Default::default(), vec![backend]))
+    }
+
     /// Weighted round-robin choice. Deterministic: over `total_weight`
     /// consecutive connections each backend is chosen exactly `weight` times,
-    /// which keeps the conformance suite's ±5% tolerance trivially.
+    /// which keeps the conformance suite's ±5% tolerance trivially. The choices
+    /// of a backend are spread over the rotation, so that each has about its
+    /// share after a few connections too.
     pub fn select(&self) -> Option<&L4Backend> {
         self.select_at(&mut &self.counter)
     }
@@ -617,7 +641,8 @@ impl L4RouteTarget {
             }
             return None;
         }
-        let n = positions.position() % self.total_weight;
+        let n = u128::from(positions.position()) * u128::from(self.stride);
+        let n = (n % u128::from(self.total_weight)) as u64;
         let mut cumulative = 0u64;
         self.backends.iter().find(|b| {
             cumulative += b.weight as u64;
@@ -633,6 +658,21 @@ impl L4RouteTarget {
     pub(crate) fn position(&self) -> u64 {
         self.counter.load(std::sync::atomic::Ordering::Relaxed)
     }
+}
+
+/// A stride that visits all places of a rotation of `total` before it comes to
+/// one again, and spreads the first ones evenly: the golden section of `total`,
+/// or the next number without a common divisor.
+fn rotation_stride(total: u64) -> u64 {
+    fn divisor(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { divisor(b, a % b) }
+    }
+    // 2^64 divided by the golden ratio.
+    const GOLDEN: u128 = 0x9E37_79B9_7F4A_7C15;
+    let section = ((u128::from(total) * GOLDEN) >> 64) as u64;
+    (section.max(1)..total)
+        .find(|stride| divisor(total, *stride) == 1)
+        .unwrap_or(1)
 }
 
 /// TLS mode for a TLS listener.
@@ -674,9 +714,9 @@ impl std::fmt::Debug for TerminateConfigKey {
 pub struct TlsPassthroughListener {
     /// Listener hostname restriction (empty = match all).
     pub hostname: String,
-    /// Route hostnames → `(namespace, backend_service, backend_port)` within this listener's scope.
+    /// Route hostnames → backends within this listener's scope.
     /// These are effective hostnames (intersection of route and listener hostnames).
-    pub routes: HashMap<String, TlsBackendTarget>,
+    pub routes: HashMap<String, Arc<L4RouteTarget>>,
     /// TLS mode: Passthrough (forward encrypted) or Terminate (decrypt then proxy).
     pub tls_mode: TlsMode,
     /// For Terminate mode: the TLS certificate for termination.
@@ -735,7 +775,8 @@ pub enum MuxDecision {
         policy: Option<Arc<crate::tls_policy::CompiledTlsPolicy>>,
     },
     /// Reject the connection (drop it). Used when SNI matches a TLS Passthrough listener
-    /// hostname but no passthrough route exists for it, or when a Terminate listener's
+    /// hostname but no passthrough route exists for it, when no backend of the route
+    /// has a weight, or when a Terminate listener's
     /// certificate is blocked or unusable.
     Reject,
 }
@@ -745,16 +786,18 @@ pub enum MuxDecision {
 /// Uses per-listener scoped routing:
 /// 1. Find the most specific TLS Passthrough listener whose hostname matches the SNI
 /// 2. Within that listener's routes, find a matching route (exact then wildcard)
-/// 3. If route found → Passthrough to backend
+/// 3. If route found → Passthrough to the next of its backends
 /// 4. If listener matches but no route → Reject (connection dropped)
 /// 5. If no listener matches → Terminate (forward to the network stack for HTTPS)
 #[cfg(test)]
 pub fn sni_mux_decision(cfg: &L4Config, sni: Option<&str>) -> MuxDecision {
-    sni_mux_decision_over(cfg.tls_listeners.iter(), sni)
+    let https_hostnames = cfg.https_hostnames.values().flatten();
+    sni_mux_decision_over(cfg.tls_listeners.iter(), https_hostnames, sni)
 }
 
 fn sni_mux_decision_over<'a>(
     listeners: impl IntoIterator<Item = &'a TlsPassthroughListener>,
+    https_hostnames: impl IntoIterator<Item = &'a String>,
     sni: Option<&str>,
 ) -> MuxDecision {
     // `a.example.com.` names the same host as `a.example.com`.
@@ -765,13 +808,24 @@ fn sni_mux_decision_over<'a>(
 
     // Find the most specific matching listener.
     // Specificity: exact > *.subdomain > *.tld > empty (match-all).
-    // More dots in a wildcard = more specific.
-    let best_listener = find_best_matching_listener(hostname, listeners);
+    // More dots in a wildcard = more specific. A more specific HTTPS listener
+    // keeps the name from it.
+    let specificity = |listener_hostname: &str| {
+        let (matches, specificity) = listener_matches_sni(listener_hostname, hostname);
+        matches.then_some(specificity)
+    };
+    let best_listener = find_best_matching_listener(hostname, listeners).filter(|tls| {
+        let tls = specificity(&tls.hostname);
+        #[cfg(all(test, not(coverage)))]
+        let tls = tls.filter(|_| !Mutation::HttpsListenersFirst.is_active());
+        !https_hostnames.into_iter().any(|h| specificity(h) > tls)
+    });
 
     match best_listener {
         Some(listener) => {
             // Listener matched — look up route within this listener's scope
-            if let Some(target) = lookup_route_in_listener(hostname, &listener.routes) {
+            let route = lookup_route_in_listener(hostname, &listener.routes);
+            if let Some(target) = route.and_then(|route| route.select()) {
                 match listener.tls_mode {
                     TlsMode::Passthrough => MuxDecision::Passthrough {
                         namespace: target.namespace.clone(),
@@ -798,12 +852,12 @@ fn sni_mux_decision_over<'a>(
                     }
                 }
             } else {
-                // Listener matched but no route exists → reject
+                // Listener matched but no route with a backend exists → reject
                 MuxDecision::Reject
             }
         }
         None => {
-            // No TLS listener matches → forward to the network stack for HTTPS
+            // No TLS listener gets the name → forward to the network stack for HTTPS
             MuxDecision::Terminate
         }
     }
@@ -863,8 +917,8 @@ fn listener_matches_sni(listener_hostname: &str, sni: &str) -> (bool, usize) {
 /// then wildcard matching (*.suffix).
 fn lookup_route_in_listener<'a>(
     sni: &str,
-    routes: &'a HashMap<String, TlsBackendTarget>,
-) -> Option<&'a TlsBackendTarget> {
+    routes: &'a HashMap<String, Arc<L4RouteTarget>>,
+) -> Option<&'a L4RouteTarget> {
     // Exact match first
     if let Some(backend) = routes.get(sni) {
         return Some(backend);
@@ -1419,9 +1473,11 @@ pub fn desired_udp_ports(cfg: &L4Config) -> std::collections::BTreeSet<u16> {
 
 /// Accept loop for one listener port. Runs until the drain starts or it is
 /// aborted; the connections it accepted go on and hold the drain.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     port: u16,
+    places: Arc<Places>,
     l4_config: L4ConfigSlot,
     lbs: ServiceLbMap,
     handoffs: Handoffs,
@@ -1429,30 +1485,16 @@ pub(crate) async fn accept_loop(
     recorder: Option<Arc<crate::tls_compliance::TlsComplianceRecorder>>,
 ) {
     let _hold = drain.hold();
-    let mut draining = std::pin::pin!(drain.started());
-    loop {
-        let accepted = tokio::select! {
-            biased;
-            () = &mut draining => return,
-            accepted = listener.accept() => accepted,
-        };
-        let (stream, peer) = match accepted {
-            Ok((stream, peer)) => (stream, crate::listen::canonical(peer)),
-            Err(e) => {
-                warn!("L4 proxy: accept error on port {}: {}", port, e);
-                continue;
-            }
-        };
-
-        let permit = match L4_CONNECTION_SEMAPHORE.clone().try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
+    let serve = |stream, peer| {
+        let peer = crate::listen::canonical(peer);
+        let place = match places.take(port) {
+            Ok(place) => place,
+            Err(held) => {
                 warn!(
-                    "L4 connection limit reached (10000), dropping connection from {}",
-                    peer
+                    "L4 proxy: connection limit reached on port {port}, which has {held} \
+                     connections; dropping connection from {peer}"
                 );
-                drop(stream);
-                continue;
+                return;
             }
         };
 
@@ -1465,14 +1507,71 @@ pub(crate) async fn accept_loop(
             let _hold = hold;
             let connection =
                 handle_l4_connection(stream, peer, port, &cfg, &lb, &handoffs, recorder.as_ref());
-            serve_connection(permit, peer, port, connection).await;
+            serve_connection(place, peer, port, connection).await;
         });
+    };
+    accept_until_drained(port, &drain, || listener.accept(), serve).await;
+}
+
+/// Pass every connection that `accept` returns to `serve`, until the drain
+/// starts.
+pub(crate) async fn accept_until_drained<S, F>(
+    port: u16,
+    drain: &Drain,
+    accept: impl Fn() -> F,
+    serve: impl Fn(S, std::net::SocketAddr),
+) where
+    F: std::future::Future<Output = std::io::Result<(S, std::net::SocketAddr)>>,
+{
+    let mut draining = std::pin::pin!(drain.started());
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            () = &mut draining => return,
+            accepted = accept() => accepted,
+        };
+        match accepted {
+            #[cfg(all(test, not(coverage)))]
+            Ok(_) if Mutation::DropAccepted.is_active() => {}
+            Ok((stream, peer)) => serve(stream, peer),
+            Err(e) => {
+                warn!("L4 proxy: accept error on port {}: {}", port, e);
+                let pause = !is_connection_error(&e);
+                #[cfg(all(test, not(coverage)))]
+                let pause = match Mutation::active() {
+                    Some(Mutation::RetryAcceptAtOnce) => false,
+                    Some(Mutation::PauseAfterEveryAcceptError) => true,
+                    _ => pause,
+                };
+                if pause {
+                    #[cfg(all(test, not(coverage)))]
+                    if Mutation::PauseOutlivesDrain.is_active() {
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut draining => return,
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                }
+            }
+        }
     }
+}
+
+/// Whether `accept` failed because of the connection that it took from the
+/// queue. The next one can be accepted at once.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
 }
 
 /// Run one connection, which counts against the limit until it has ended.
 async fn serve_connection(
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _place: Place,
     peer: std::net::SocketAddr,
     port: u16,
     connection: impl std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
@@ -1504,6 +1603,7 @@ pub async fn run_l4_proxy_with_recorder(
     let hold = drain.hold();
     let mut manager = ListenerManager::new();
     let mut binder = SocketBinder {
+        places: Places::new(MAX_L4_CONNECTIONS),
         l4_config: l4_config.clone(),
         lbs,
         handoffs,
@@ -1767,7 +1867,7 @@ async fn handle_l4_connection(
                             crate::tls::limit_handshake("client", acceptor.accept(stream)).await;
                     } else {
                         warn!(
-                            "L4 proxy: reject {:?} {} on port {} (matches TLS listener but no passthrough route)",
+                            "L4 proxy: reject {:?} {} on port {} (matches TLS listener but no route with a backend)",
                             sni.as_deref().unwrap_or("<no SNI>"),
                             peer,
                             port
@@ -1820,7 +1920,14 @@ pub fn sni_mux_decision_for_port(cfg: &L4Config, sni: Option<&str>, port: u16) -
         .tls_listeners
         .iter()
         .filter(|l| l.listener_port == port || l.listener_port == 0);
-    sni_mux_decision_over(on_port, sni)
+    let https_hostnames = cfg.https_hostnames.get(&port).into_iter().flatten();
+    #[cfg(all(test, not(coverage)))]
+    let https_hostnames: Vec<_> = match Mutation::active() {
+        Some(Mutation::TlsListenersFirst) => Vec::new(),
+        Some(Mutation::OtherPortsTakeNames) => cfg.https_hostnames.values().flatten().collect(),
+        _ => https_hostnames.collect(),
+    };
+    sni_mux_decision_over(on_port, https_hostnames, sni)
 }
 
 /// If `sni` on `port` matches a `TLSRoute` `Terminate` listener whose
@@ -1972,7 +2079,7 @@ mod tests {
         let mut routes = HashMap::new();
         routes.insert(
             "abc.example.com".to_string(),
-            TlsBackendTarget::new("", "tls-backend", 443),
+            L4RouteTarget::to("", "tls-backend", 443),
         );
         cfg.tls_listeners.push(TlsPassthroughListener {
             hostname: "*.example.com".into(),
@@ -2056,7 +2163,7 @@ mod tests {
     ///
     /// Includes supported_versions extension (required for rustls to accept the ClientHello)
     /// and the SNI extension with the given hostname.
-    fn build_client_hello(hostname: &str) -> Vec<u8> {
+    pub(super) fn build_client_hello(hostname: &str) -> Vec<u8> {
         let host_bytes = hostname.as_bytes();
         let host_len = host_bytes.len();
 
@@ -2207,11 +2314,11 @@ mod tests {
             routes: HashMap::from([
                 (
                     "secure.example.com".to_string(),
-                    TlsBackendTarget::new("default", "backend-svc.default", 443),
+                    L4RouteTarget::to("default", "backend-svc.default", 443),
                 ),
                 (
                     "api.example.com".to_string(),
-                    TlsBackendTarget::new("default", "api-svc.default", 8443),
+                    L4RouteTarget::to("default", "api-svc.default", 8443),
                 ),
             ]),
             tls_mode: TlsMode::Passthrough,
@@ -2226,18 +2333,14 @@ mod tests {
 
         let routes = &cfg.tls_listeners[0].routes;
         assert_eq!(
-            routes.get("secure.example.com"),
-            Some(&TlsBackendTarget::new(
-                "default",
-                "backend-svc.default",
-                443
-            ))
+            routes["secure.example.com"].backends,
+            L4RouteTarget::to("default", "backend-svc.default", 443).backends
         );
         assert_eq!(
-            routes.get("api.example.com"),
-            Some(&TlsBackendTarget::new("default", "api-svc.default", 8443))
+            routes["api.example.com"].backends,
+            L4RouteTarget::to("default", "api-svc.default", 8443).backends
         );
-        assert_eq!(routes.get("unknown.example.com"), None);
+        assert!(!routes.contains_key("unknown.example.com"));
     }
 
     fn tcp_target(backends: &[(&str, u16, u32)]) -> Arc<L4RouteTarget> {
@@ -2287,6 +2390,45 @@ mod tests {
         assert_eq!(counts.get("v3"), None, "weight 0 must never be selected");
     }
 
+    /// A dataplane may get only a few connections before it is replaced, so the
+    /// backends must have about their share after any number of them.
+    #[test]
+    fn l4_backends_have_their_share_long_before_the_rotation_ends() {
+        for weights in [
+            &[1, 1][..],
+            &[100, 100],
+            &[500_000, 500_001],
+            &[999_983, 1_000_000],
+            &[1_000_000, 0, 1_000_000, 1_000_000],
+            &[70, 30],
+            &[1, 99],
+            &[1, 999_999],
+            &[u32::MAX, u32::MAX],
+        ] {
+            let names = ["a", "b", "c", "d"];
+            let list: Vec<_> = names
+                .iter()
+                .zip(weights)
+                .map(|(n, w)| (*n, 1, *w))
+                .collect();
+            let target = tcp_target(&list);
+            let total: f64 = weights.iter().map(|w| f64::from(*w)).sum();
+            let mut counts = [0u32; 4];
+            for connections in 1..=20_000 {
+                let selected = target.select().unwrap();
+                counts[names.iter().position(|n| *n == selected.service).unwrap()] += 1;
+                for (count, weight) in counts.iter().zip(weights) {
+                    let share = f64::from(connections) * f64::from(*weight) / total;
+                    assert!(
+                        (f64::from(*count) - share).abs() < 5.0,
+                        "{weights:?}: {counts:?} after {connections}"
+                    );
+                    assert!(*weight > 0 || *count == 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_tcp_target_invalid_backend_keeps_its_share_without_an_address() {
         let target = tcp_target(&[("", 0, 80), ("ok", 3000, 20)]);
@@ -2316,6 +2458,7 @@ mod tests {
             (&[1, 1][..], &["0", "1"][..]),
             (&[0, 1], &["1"]),
             (&[2, 0, 1], &["0", "0", "2"]),
+            (&[4, 2], &["0", "1", "1", "0", "0", "0"]),
         ] {
             let backends = weights.iter().enumerate();
             let names: Vec<_> = backends.map(|(n, w)| (n.to_string(), *w)).collect();
@@ -2482,7 +2625,7 @@ mod tests {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([(
                 "abc.example.com".to_string(),
-                TlsBackendTarget::new("", "backend-svc.default", 8443),
+                L4RouteTarget::to("", "backend-svc.default", 8443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2536,7 +2679,7 @@ mod tests {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([(
                 "*.example.com".to_string(),
-                TlsBackendTarget::new("", "wildcard-backend", 443),
+                L4RouteTarget::to("", "wildcard-backend", 443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2551,7 +2694,7 @@ mod tests {
             hostname: "exact.other.com".to_string(),
             routes: HashMap::from([(
                 "exact.other.com".to_string(),
-                TlsBackendTarget::new("", "exact-backend", 443),
+                L4RouteTarget::to("", "exact-backend", 443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2609,11 +2752,7 @@ mod tests {
             hostname: hostname.to_string(),
             routes: [(
                 route.to_string(),
-                TlsBackendTarget {
-                    namespace: "default".to_string(),
-                    service: service.to_string(),
-                    port: 443,
-                },
+                L4RouteTarget::to("default", service, 443),
             )]
             .into_iter()
             .collect(),
@@ -2677,11 +2816,11 @@ mod tests {
             routes: HashMap::from([
                 (
                     "a.example.com".to_string(),
-                    TlsBackendTarget::new("", "svc-a.default", 443),
+                    L4RouteTarget::to("", "svc-a.default", 443),
                 ),
                 (
                     "b.example.com".to_string(),
-                    TlsBackendTarget::new("", "svc-b.default", 8443),
+                    L4RouteTarget::to("", "svc-b.default", 8443),
                 ),
             ]),
             tls_mode: TlsMode::Passthrough,
@@ -2730,7 +2869,7 @@ mod tests {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([(
                 "app.example.com".to_string(),
-                TlsBackendTarget::new("", "app-svc.default", 443),
+                L4RouteTarget::to("", "app-svc.default", 443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2768,7 +2907,7 @@ mod tests {
             hostname: "*.example.com".to_string(),
             routes: HashMap::from([(
                 "app.example.com".to_string(),
-                TlsBackendTarget::new("", "app-svc.default", 443),
+                L4RouteTarget::to("", "app-svc.default", 443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2809,7 +2948,7 @@ mod tests {
             hostname: "*.terminate.com".to_string(),
             routes: HashMap::from([(
                 "app.terminate.com".to_string(),
-                TlsBackendTarget::new("", "terminate-backend", 9443),
+                L4RouteTarget::to("", "terminate-backend", 9443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck.clone())),
@@ -2860,7 +2999,7 @@ mod tests {
             hostname: "*.nocert.com".to_string(),
             routes: HashMap::from([(
                 "app.nocert.com".to_string(),
-                TlsBackendTarget::new("", "backend", 443),
+                L4RouteTarget::to("", "backend", 443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: None, // No cert
@@ -2893,7 +3032,7 @@ mod tests {
             hostname: "*.passthrough.com".to_string(),
             routes: HashMap::from([(
                 "app.passthrough.com".to_string(),
-                TlsBackendTarget::new("", "pt-backend", 443),
+                L4RouteTarget::to("", "pt-backend", 443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -2909,7 +3048,7 @@ mod tests {
             hostname: "*.terminate.com".to_string(),
             routes: HashMap::from([(
                 "app.terminate.com".to_string(),
-                TlsBackendTarget::new("", "term-backend", 9443),
+                L4RouteTarget::to("", "term-backend", 9443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck.clone())),
@@ -2955,7 +3094,7 @@ mod tests {
             hostname: "tls.example.com".to_string(),
             routes: HashMap::from([(
                 "tls.example.com".to_string(),
-                TlsBackendTarget::new("", "tcp-backend", 3000),
+                L4RouteTarget::to("", "tcp-backend", 3000),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck.clone())),
@@ -2972,7 +3111,7 @@ mod tests {
             hostname: "abc.example.com".to_string(),
             routes: HashMap::from([(
                 "abc.example.com".to_string(),
-                TlsBackendTarget::new("", "tcp-backend", 8443),
+                L4RouteTarget::to("", "tcp-backend", 8443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -3127,23 +3266,23 @@ mod tests {
         let routes = HashMap::from([
             (
                 "exact.example.com".to_string(),
-                TlsBackendTarget::new("", "svc-exact", 443),
+                L4RouteTarget::to("", "svc-exact", 443),
             ),
             (
                 "*.example.com".to_string(),
-                TlsBackendTarget::new("", "svc-wildcard", 443),
+                L4RouteTarget::to("", "svc-wildcard", 443),
             ),
         ]);
 
         // Exact match wins
         let r = lookup_route_in_listener("exact.example.com", &routes);
         assert!(r.is_some());
-        assert_eq!(r.unwrap().service, "svc-exact");
+        assert_eq!(r.unwrap().backends[0].service, "svc-exact");
 
         // Wildcard match
         let r = lookup_route_in_listener("other.example.com", &routes);
         assert!(r.is_some());
-        assert_eq!(r.unwrap().service, "svc-wildcard");
+        assert_eq!(r.unwrap().backends[0].service, "svc-wildcard");
 
         // No match
         let r = lookup_route_in_listener("other.different.com", &routes);
@@ -3168,7 +3307,7 @@ mod tests {
             hostname: "tls.example.com".to_string(),
             routes: HashMap::from([(
                 "tls.example.com".to_string(),
-                TlsBackendTarget::new("", "tcp-backend", 3000),
+                L4RouteTarget::to("", "tcp-backend", 3000),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::new(ck.clone())),
@@ -3187,7 +3326,7 @@ mod tests {
             hostname: "abc.example.com".to_string(),
             routes: HashMap::from([(
                 "abc.example.com".to_string(),
-                TlsBackendTarget::new("", "tcp-backend", 8443),
+                L4RouteTarget::to("", "tcp-backend", 8443),
             )]),
             tls_mode: TlsMode::Passthrough,
             cert: None,
@@ -4491,7 +4630,7 @@ mod tests {
             );
             match mode {
                 Some(tls_mode) => {
-                    let target = TlsBackendTarget::new("default", "svc", 8080);
+                    let target = L4RouteTarget::to("default", "svc", 8080);
                     cfg.tls_ports.insert(addr.port());
                     cfg.tls_listeners.push(TlsPassthroughListener {
                         hostname: NAME.into(),
@@ -4574,7 +4713,7 @@ mod tests {
             hostname: "plain.example.com".into(),
             routes: HashMap::from([(
                 "plain.example.com".into(),
-                TlsBackendTarget::new("default", "svc", 8080),
+                L4RouteTarget::to("default", "svc", 8080),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::clone(&gw_ck)),
@@ -4622,7 +4761,7 @@ mod tests {
                 hostname: "edge.example.com".into(),
                 routes: HashMap::from([(
                     "edge.example.com".into(),
-                    TlsBackendTarget::new("app", "backend", 8443),
+                    L4RouteTarget::to("app", "backend", 8443),
                 )]),
                 tls_mode: TlsMode::Terminate,
                 cert: Some(Arc::clone(&gw_ck)),
@@ -4736,7 +4875,7 @@ mod tests {
             hostname: "badca.example.com".into(),
             routes: HashMap::from([(
                 "badca.example.com".into(),
-                TlsBackendTarget::new("app", "svc", 8443),
+                L4RouteTarget::to("app", "svc", 8443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::clone(&gw_ck)),
@@ -4811,6 +4950,7 @@ mod tests {
                     gateway_name: "gw".into(),
                     route_hostnames: vec![],
                     tls_cert_blocked: false,
+                    backends: vec![],
                 },
                 TlsPassthroughRoute {
                     sni_hostnames: vec!["b.example.com".into()],
@@ -4827,6 +4967,7 @@ mod tests {
                     gateway_name: "gw".into(),
                     route_hostnames: vec![],
                     tls_cert_blocked: false,
+                    backends: vec![],
                 },
             ],
             backends: vec![
@@ -4844,6 +4985,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
                 BackendGroup {
                     service_namespace: "ns-b".into(),
@@ -4859,6 +5001,7 @@ mod tests {
                         subject_alt_names: vec![],
                         invalid: false,
                     }),
+                    service_exists: true,
                 },
             ],
             ..Default::default()
@@ -4908,7 +5051,7 @@ mod tests {
             hostname: "pq-term.example.com".into(),
             routes: HashMap::from([(
                 "pq-term.example.com".into(),
-                TlsBackendTarget::new("default", "svc", 8443),
+                L4RouteTarget::to("default", "svc", 8443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::clone(&gw_ck)),
@@ -5189,8 +5332,11 @@ mod tests {
         assert!(mbl.cert.is_none());
         assert!(mbl.terminate_server_config.is_some());
         assert_eq!(mbl.routes.len(), 2);
-        assert_eq!(mbl.routes["blocked.example.com"].service, "svc");
-        assert_eq!(mbl.routes["other.blocked.example.com"].service, "svc-2");
+        assert_eq!(mbl.routes["blocked.example.com"].backends[0].service, "svc");
+        assert_eq!(
+            mbl.routes["other.blocked.example.com"].backends[0].service,
+            "svc-2"
+        );
 
         // Blocked tombstone wins in BOTH orders against a healthy route on the same listener
         for routes in [
@@ -5351,7 +5497,7 @@ mod tests {
                 hostname: "edge.example.com".into(),
                 routes: HashMap::from([(
                     "edge.example.com".into(),
-                    TlsBackendTarget::new("app", "backend", 8443),
+                    L4RouteTarget::to("app", "backend", 8443),
                 )]),
                 tls_mode: TlsMode::Terminate,
                 cert: Some(Arc::clone(&gw_ck)),
@@ -5583,7 +5729,7 @@ mod tests {
             hostname: "mtls-edge.example.com".into(),
             routes: HashMap::from([(
                 "mtls-edge.example.com".into(),
-                TlsBackendTarget::new("app", "mtls", 8443),
+                L4RouteTarget::to("app", "mtls", 8443),
             )]),
             tls_mode: TlsMode::Terminate,
             cert: Some(Arc::clone(&gw_ck)),

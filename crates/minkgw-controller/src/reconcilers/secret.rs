@@ -7,13 +7,32 @@
 
 use super::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName, SecretState};
+use crate::tls_policy::LKG_SECRET_NAME;
 use k8s_openapi::api::core::v1::Secret;
 use kube::runtime::controller::Action;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Leave out what nothing reads. A cluster has many Secrets that are not for
+/// minkgw, and some are large, such as the releases of Helm.
+pub fn trim(secret: &mut Secret, controller_namespace: &str) {
+    let metadata = &mut secret.metadata;
+    metadata.managed_fields = None;
+    // `kubectl apply` keeps a copy of the whole Secret in one.
+    metadata.annotations = None;
+    // The keys of the controller's own one are the names of GatewayClasses.
+    if metadata.name.as_deref() == Some(LKG_SECRET_NAME)
+        && metadata.namespace.as_deref() == Some(controller_namespace)
+    {
+        return;
+    }
+    let is_read = |key: &str| matches!(key, "tls.crt" | "tls.key");
+    if let Some(data) = &mut secret.data {
+        data.retain(|key, _| is_read(key));
+    }
+}
+
 /// Core reconciliation logic (pure store manipulation, no async I/O).
-///
 pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), ReconcileError> {
     let name = secret
         .metadata
@@ -37,7 +56,7 @@ pub fn reconcile_inner(secret: &Secret, store: &ConfigStore) -> Result<(), Recon
         return Ok(());
     }
 
-    // Store all secrets unconditionally. The F-4 scoping (only store referenced
+    // Store all secrets, although `trim` leaves most without data. The F-4 scoping (only store referenced
     // secrets) caused a TOCTOU race: secrets reconciled before their Gateway
     // were filtered out, leaving HTTPS listeners without certs. The prune task
     // handles cleanup of deleted secrets.

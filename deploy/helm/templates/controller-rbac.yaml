@@ -54,33 +54,36 @@ rules:
       - udproutes/status
       - backendtlspolicies/status
       - listenersets/status
-    verbs: ["get", "patch", "update"]
+    verbs: ["patch"]
   # Services: read for port mapping (service port → target port); write for
   # the per-Gateway Services the provisioner owns.
   - apiGroups: [""]
     resources:
       - services
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
-  # Per-Gateway dataplane Deployments and PodDisruptionBudgets
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  # What the provisioner makes per Gateway: the dataplane Deployment, which goes
+  # with its Gateway, and a PodDisruptionBudget and HorizontalPodAutoscaler,
+  # which it deletes if they are turned off. Server-side apply needs "create"
+  # and "patch".
   - apiGroups: ["apps"]
     resources:
       - deployments
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+    verbs: ["get", "list", "watch", "create", "patch"]
   - apiGroups: ["policy"]
     resources:
       - poddisruptionbudgets
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+    verbs: ["get", "create", "patch", "delete"]
   - apiGroups: ["autoscaling"]
     resources:
       - horizontalpodautoscalers
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+    verbs: ["get", "create", "patch", "delete"]
   # Secrets: read for Gateway TLS certificates (the kube-rs informer cache
   # needs cluster-wide list+watch); write for the per-Gateway Secrets with
   # the config stream's CA that the provisioner owns.
   - apiGroups: [""]
     resources:
       - secrets
-    verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
   # TokenReviews: check which Gateway a dataplane pod serves before it gets
   # that Gateway's config.
   - apiGroups: ["authentication.k8s.io"]
