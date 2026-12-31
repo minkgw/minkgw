@@ -24,6 +24,11 @@ use crate::router::ServiceLbMap;
 static L4_CONNECTION_SEMAPHORE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(10_000)));
 
+/// Pause after a failed accept that is not the fault of one connection. At the
+/// limit of open files the waiting connection stays in the queue, so the next
+/// accept would fail at once, and the loop would take a CPU and fill the log.
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Default idle timeout for an L4 session. A session is closed only when
 /// *neither* direction has carried bytes for this long, so long-lived protocols
 /// (MQTT on 8883, database connections over TCPRoute) stay up as long as they
@@ -302,10 +307,18 @@ pub fn classify_client_hello(buf: &[u8]) -> ClientHelloPeek {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has parsed the start of a connection.
+    static CLIENT_HELLO_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn classify_client_hello_with_summary(
     buf: &[u8],
     capture_summary: bool,
 ) -> ClientHelloPeekWithSummary {
+    #[cfg(test)]
+    CLIENT_HELLO_PARSES.set(CLIENT_HELLO_PARSES.get() + 1);
     let mut acceptor = rustls::server::Acceptor::default();
     let mut rd = buf;
     while !rd.is_empty() {
@@ -339,8 +352,10 @@ fn classify_client_hello_with_summary(
 /// the ClientHello before the deadline.
 ///
 /// `TcpStream::readable()` fires immediately while any bytes are queued, so
-/// when no new bytes have arrived re-peeks back off exponentially from `1 ms`
-/// to `5 ms`.
+/// re-peeks back off exponentially from `1 ms` to `5 ms` while no new bytes
+/// arrive. The bytes are parsed again only if there are new ones, and from the
+/// third look on at most once per `1 ms`: a parse takes a part of a millisecond
+/// if the client splits its ClientHello into many small records.
 pub async fn peek_client_hello(stream: &tokio::net::TcpStream) -> std::io::Result<ClientHelloPeek> {
     peek_client_hello_within(stream, CLIENT_HELLO_DEADLINE).await
 }
@@ -398,19 +413,26 @@ async fn peek_client_hello_within_with_summary(
                 "connection closed before ClientHello",
             ));
         }
-        match classify_client_hello_with_summary(&buf[..n], capture_summary) {
+        let peeked = if n == last_n {
+            ClientHelloPeekWithSummary::Incomplete
+        } else {
+            classify_client_hello_with_summary(&buf[..n], capture_summary)
+        };
+        match peeked {
             ClientHelloPeekWithSummary::Incomplete if n < buf.len() => {
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     return Ok(ClientHelloPeekWithSummary::Incomplete);
                 }
-                if n == last_n {
+                if last_n == 0 {
+                    tokio::task::yield_now().await;
+                } else {
+                    if n != last_n {
+                        backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
+                    }
                     let remaining = deadline.saturating_duration_since(now);
                     tokio::time::sleep(backoff.min(remaining)).await;
                     backoff = next_peek_backoff(backoff);
-                } else {
-                    backoff = CLIENT_HELLO_PEEK_MIN_BACKOFF;
-                    tokio::task::yield_now().await;
                 }
                 last_n = n;
             }
@@ -1453,6 +1475,13 @@ pub(crate) async fn accept_loop(
             Ok((stream, peer)) => (stream, crate::listen::canonical(peer)),
             Err(e) => {
                 warn!("L4 proxy: accept error on port {}: {}", port, e);
+                if !is_connection_error(&e) {
+                    tokio::select! {
+                        biased;
+                        () = &mut draining => return,
+                        () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                    }
+                }
                 continue;
             }
         };
@@ -1481,6 +1510,16 @@ pub(crate) async fn accept_loop(
             serve_connection(permit, peer, port, connection).await;
         });
     }
+}
+
+/// Whether `accept` failed because of the connection that it took from the
+/// queue. The next one can be accepted at once.
+fn is_connection_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
 }
 
 /// Run one connection, which counts against the limit until it has ended.

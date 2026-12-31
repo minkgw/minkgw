@@ -2337,6 +2337,7 @@ dependencies = [
  "rand",
  "rcgen",
  "regex",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",

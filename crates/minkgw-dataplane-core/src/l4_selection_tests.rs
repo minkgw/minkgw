@@ -439,3 +439,102 @@ fn tcp_and_udp_do_not_share_a_rotation() {
         assert_eq!(tcp.select(), udp.select());
     }
 }
+
+/// At the limit of open files a waiting connection makes every accept fail. The
+/// loop pauses, and accepts it once there is a free descriptor.
+#[test]
+fn accept_pauses_at_the_limit_of_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const RERUN: &str = "MINKGW_TEST_OPEN_FILES";
+    const TEST: &str = "l4_proxy::selection_tests::accept_pauses_at_the_limit_of_open_files";
+    // The limit is per process, so the test takes one of its own.
+    if std::env::var_os(RERUN).is_none() {
+        let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env(RERUN, "1")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&rerun.stdout);
+        assert!(rerun.status.success(), "{output}");
+        assert!(output.contains("1 passed"), "{output}");
+        return;
+    }
+
+    static WARNINGS: AtomicUsize = AtomicUsize::new(0);
+    struct CountWarnings;
+    impl log::Log for CountWarnings {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record) {
+            WARNINGS.fetch_add(1, Ordering::SeqCst);
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&CountWarnings).unwrap();
+    log::set_max_level(log::LevelFilter::Warn);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut cfg = L4Config::default();
+        cfg.http_ports.insert(80);
+        let (http, mut accepted) = tokio::sync::mpsc::channel(1);
+        let handoffs = Handoffs {
+            http,
+            https: tokio::sync::mpsc::channel(1).0,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let limit = getrlimit(Resource::Nofile);
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(1),
+                ..limit
+            },
+        )
+        .unwrap();
+        tokio::spawn(accept_loop(
+            listener,
+            80,
+            Arc::new(ArcSwap::from_pointee(cfg)),
+            Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            handoffs,
+            Drain::default(),
+            None,
+        ));
+        tokio::time::sleep(ACCEPT_RETRY_DELAY * 3).await;
+        let warnings = WARNINGS.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&warnings), "{warnings} accept errors");
+        assert!(accepted.try_recv().is_err());
+
+        setrlimit(Resource::Nofile, limit).unwrap();
+        tokio::time::timeout(LIMIT, accepted.recv())
+            .await
+            .expect("accepted once the limit allows it");
+    });
+}
+
+/// A ClientHello of 16 KiB is announced, and 2,700 records of one byte arrive.
+/// One parse of them takes a part of a millisecond.
+#[tokio::test]
+async fn a_stalled_client_hello_is_not_parsed_again_and_again() {
+    let mut body = vec![0u8; 2_700];
+    body[..6].copy_from_slice(&[1, 0, 0x3f, 0xf0, 3, 3]);
+    let hello: Vec<u8> = body.iter().flat_map(|b| [0x16, 3, 1, 0, 1, *b]).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    client.write_all(&hello).await.unwrap();
+
+    CLIENT_HELLO_PARSES.set(0);
+    let peeked = peek_client_hello_within(&stream, Duration::from_millis(500)).await;
+    assert_eq!(peeked.unwrap(), ClientHelloPeek::Incomplete);
+    let parses = CLIENT_HELLO_PARSES.get();
+    assert!((1..=5).contains(&parses), "{parses} parses");
+}
