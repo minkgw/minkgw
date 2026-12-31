@@ -1389,9 +1389,9 @@ impl ProxyService {
                         );
                         continue;
                     }
-                    if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                        strip_hop_by_hop_headers(resp.headers_mut(), false, false);
-                    }
+                    // Before any header is added: `Connection` is about the backend's.
+                    let is_upgrade = resp.status() == StatusCode::SWITCHING_PROTOCOLS;
+                    strip_hop_by_hop_headers(resp.headers_mut(), is_upgrade, false);
                     break (resp, attempt_deadline);
                 }
                 Err(AttemptError::Connect(why)) => {
@@ -1494,9 +1494,9 @@ impl ProxyService {
             return Ok(response);
         }
         // Also on a `101`: it reaches the client like any other response. The
-        // headers that perform the upgrade stay as the backend sent them: no
-        // modifier can name `Connection` or `Upgrade`
-        // (`plan::is_proxy_owned_header`), and the sink keeps `Sec-WebSocket-*`.
+        // headers that perform the upgrade stay: no modifier can name
+        // `Connection` or `Upgrade` (`plan::is_proxy_owned_header`), and the
+        // sink keeps `Sec-WebSocket-*`.
         let mut sink = ResponseHeadersMut::new(&mut response);
         plan.response_headers.apply(&mut sink);
         if let Some((origin, cors, has_credentials)) = &plan.cors {
