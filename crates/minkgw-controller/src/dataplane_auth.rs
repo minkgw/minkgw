@@ -26,7 +26,7 @@ use tonic::{Request, Status};
 
 #[cfg(all(test, not(coverage)))]
 use crate::esr_model::identity::Mutation;
-use crate::store::{ConfigStore, NamespacedName, data_plane_node};
+use crate::store::{NamespacedName, data_plane_node};
 
 const POD_NAME: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID: &str = "authentication.kubernetes.io/pod-uid";
@@ -47,7 +47,9 @@ const MAX_IDLE_ADDRESSES: usize = 1024;
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an applied report may rely on an earlier review.
 const REVIEW_TTL: Duration = Duration::from_secs(60);
-const MAX_CACHED_REVIEWS: usize = ConfigStore::MAX_DATA_PLANE_NODES;
+/// Accepted reviews remembered at once. A data plane beyond that has each of its
+/// reports reviewed.
+const MAX_CACHED_REVIEWS: usize = 10_000;
 
 /// Who makes a call, as far as the call itself tells.
 pub struct Caller {

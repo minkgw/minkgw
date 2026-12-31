@@ -293,13 +293,6 @@ class HelmStaticContractTests(unittest.TestCase):
             ),
             "leader-election leases Role rule must grant exactly get/create/update without patch",
         )
-        self.assertIsNotNone(
-            re.search(
-                r'apiGroups:\s*\["autoscaling"\]\s*\n\s*resources:\s*\n\s*-\s*horizontalpodautoscalers\s*\n\s*verbs:\s*\["get",\s*"list",\s*"watch",\s*"create",\s*"patch",\s*"update",\s*"delete"\]',
-                rbac_text,
-            ),
-            "controller ClusterRole must grant autoscaling/horizontalpodautoscalers CRUD+watch verbs",
-        )
 
         for env_name in (
             "MINKGW_DATAPLANE_MANAGE_REPLICAS",
@@ -696,6 +689,40 @@ class HelmTemplateMatrixTests(unittest.TestCase):
             rbac,
             r'resources: \["gatewayclasses"\]\n\s+resourceNames: \["edge"\]\n\s+verbs: \["patch"\]',
         )
+
+    def test_controller_has_only_the_permissions_that_it_uses(self) -> None:
+        """A new entry needs a call in the controller that makes it necessary."""
+        docs = _find_docs_by_source(self._template_full_docs(), "controller-rbac.yaml")
+        role = next(doc for doc in docs if re.search(r"(?m)^kind: ClusterRole$", doc))
+        granted: dict[str, set[str]] = {}
+        for rule in role.split("- apiGroups:")[1:]:
+            rule = re.sub(r"(?m)^\s*#.*$", "", rule)
+            named = " (named)" if "resourceNames:" in rule else ""
+            resources = re.search(r"resources:(.*?)(?:resourceNames|verbs):", rule, re.S).group(1)
+            verbs = re.search(r"verbs: \[(.*?)\]", rule).group(1)
+            for resource in re.findall(r"[a-z]+(?:/status)?", resources):
+                granted.setdefault(resource + named, set()).update(re.findall(r"[a-z]+", verbs))
+        status = (
+            "gatewayclasses gateways httproutes grpcroutes tlsroutes tcproutes udproutes"
+            " backendtlspolicies listenersets"
+        ).split()
+        read = [*status, "referencegrants", "configmaps", "namespaces", "endpointslices"]
+        expected = {resource: "get list watch" for resource in read}
+        expected |= {f"{resource}/status": "patch" for resource in status}
+        expected |= {
+            "gatewayclasses": "get list watch create",
+            "gatewayclasses (named)": "patch",
+            "services": "get list watch create patch delete",
+            "secrets": "get list watch create patch delete",
+            "deployments": "get list watch create patch",
+            "poddisruptionbudgets": "get create patch delete",
+            "horizontalpodautoscalers": "get create patch delete",
+            "tokenreviews": "create",
+            "clusterrolebindings": "list",
+            "leases (named)": "get",
+            "events": "create patch",
+        }
+        self.assertEqual(granted, {name: set(verbs.split()) for name, verbs in expected.items()})
 
     def test_installs_can_detect_each_other(self) -> None:
         # The labels, the Lease name and the permissions that the controller relies on.

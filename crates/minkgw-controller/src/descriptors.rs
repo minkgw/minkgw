@@ -23,8 +23,8 @@ use crate::gateway_types::{
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{self, ReconcileContext, ReconcileError};
 use crate::registry::{
-    ControllerSync, Gone, controller, evict_by_key, spawn_shutdown, spawn_with_sync_shutdown,
-    spec_controller, watch_cache_then,
+    ControllerSync, Gone, TrimFn, controller, evict_by_key, spawn_shutdown,
+    spawn_with_sync_shutdown, spec_controller, watch_cache_then,
 };
 use crate::shutdown::LeaderShutdown;
 use crate::store::{ConfigStore, Event, NamespacedName, RouteKind};
@@ -198,6 +198,9 @@ pub struct KindDescriptor<K: Resource<DynamicType = ()> + 'static> {
     /// Optional race-safe absence revalidation used by `PruneReaders::prune`
     /// (`Service` and `EndpointSlice`).
     pub evict_if_absent: Option<EvictIfAbsentFn>,
+    /// Removes what nothing reads from an object, before it is kept in memory
+    /// (`ConfigMap`, `Secret`).
+    pub trim: Option<TrimFn<K>>,
     /// Store cache update invoked by `watch_cache_then` on apply (`ConfigMap`,
     /// `Secret`, `EndpointSlice`).
     pub cache_apply: Option<CacheApplyFn<K>>,
@@ -500,6 +503,7 @@ pub static GATEWAY_CLASS: KindDescriptor<GatewayClass> = KindDescriptor {
             .collect()
     }),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
@@ -546,6 +550,7 @@ pub static GATEWAY: KindDescriptor<Gateway> = KindDescriptor {
     gone: |store, ns, name, _| store.evict_gateway(&nn(ns, name)),
     stored_keys: Some(|store| ns_name_keys(&store.gateways)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
@@ -601,6 +606,7 @@ pub static LISTENER_SET: KindDescriptor<ListenerSet> = KindDescriptor {
     gone: |store, ns, name, _| store.evict_listener_set(&nn(ns, name)),
     stored_keys: Some(|store| ns_name_keys(&store.listener_sets)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -620,6 +626,7 @@ pub static HTTP_ROUTE: KindDescriptor<HTTPRoute> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.http_routes)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -639,6 +646,7 @@ pub static GRPC_ROUTE: KindDescriptor<GRPCRoute> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.grpc_routes)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -658,6 +666,7 @@ pub static TLS_ROUTE: KindDescriptor<TLSRoute> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.tls_routes)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -677,6 +686,7 @@ pub static TCP_ROUTE: KindDescriptor<TCPRoute> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.tcp_routes)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -696,6 +706,7 @@ pub static UDP_ROUTE: KindDescriptor<UDPRoute> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.udp_routes)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -714,6 +725,7 @@ pub static NAMESPACE: KindDescriptor<Namespace> = KindDescriptor {
     // `PruneReaders` does not hold a `Namespace` reflector store.
     stored_keys: None,
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -731,6 +743,7 @@ pub static REFERENCE_GRANT: KindDescriptor<ReferenceGrant> = KindDescriptor {
     gone: |store, ns, name, _| store.evict_reference_grant(&nn(ns, name)),
     stored_keys: Some(|store| ns_name_keys(&store.reference_grants)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -756,6 +769,7 @@ pub static ENDPOINT_SLICE: KindDescriptor<EndpointSlice> = KindDescriptor {
     evict_if_absent: Some(|store, ns, name, is_absent| {
         store.evict_endpointslice_if_absent(ns, name, is_absent)
     }),
+    trim: None,
     cache_apply: Some(reconcilers::endpointslice::reconcile_endpointslice_inner),
     config_map_watch: None,
     secret_watch: None,
@@ -806,6 +820,7 @@ pub static SERVICE: KindDescriptor<Service> = KindDescriptor {
     evict_if_absent: Some(|store, ns, name, is_absent| {
         reconcilers::service::forget_if_absent(store, ns, name, is_absent)
     }),
+    trim: None,
     cache_apply: None,
     config_map_watch: None,
     secret_watch: None,
@@ -830,6 +845,7 @@ pub static BACKEND_TLS_POLICY: KindDescriptor<BackendTLSPolicy> = KindDescriptor
     },
     stored_keys: Some(|store| ns_name_keys(&store.backend_tls_policies)),
     evict_if_absent: None,
+    trim: None,
     cache_apply: None,
     config_map_watch: Some(CacheWatch {
         scope: WatchScope::All,
@@ -862,6 +878,7 @@ pub static CONFIG_MAP: KindDescriptor<ConfigMap> = KindDescriptor {
     gone: |store, ns, name, _| store.evict_config_map(&nn(ns, name)),
     stored_keys: Some(|store| ns_name_keys(&store.config_maps)),
     evict_if_absent: None,
+    trim: Some(reconcilers::configmap::trim),
     cache_apply: Some(reconcilers::configmap::reconcile_configmap_inner),
     config_map_watch: None,
     secret_watch: None,
@@ -886,6 +903,7 @@ pub static SECRET: KindDescriptor<Secret> = KindDescriptor {
     },
     stored_keys: Some(|store| ns_name_keys(&store.secrets)),
     evict_if_absent: None,
+    trim: Some(reconcilers::secret::trim),
     cache_apply: Some(reconcilers::secret::reconcile_inner),
     config_map_watch: None,
     secret_watch: None,
@@ -906,7 +924,7 @@ where
     let (mut ctrl, ready) = if desc.spec_filter {
         spec_controller::<K>(client, &ctx.store)
     } else {
-        controller::<K>(client)
+        controller(client, desc.trim.map(|trim| (trim, lkg_ns)))
     };
 
     for owned in desc.owns {
@@ -932,6 +950,7 @@ where
         let map_fn = watch.map;
         ctrl = ctrl.reconcile_on(watch_cache_then(
             api,
+            CONFIG_MAP.trim.map(|trim| (trim, lkg_ns)),
             ctx.store.clone(),
             reconcilers::configmap::reconcile_configmap_inner,
             |cm, s| evict_by_key(cm, |k| s.evict_config_map(k)),
@@ -958,6 +977,7 @@ where
         let map_fn = watch.map;
         ctrl = ctrl.reconcile_on(watch_cache_then(
             api,
+            SECRET.trim.map(|trim| (trim, lkg_ns)),
             ctx.store.clone(),
             reconcilers::secret::reconcile_inner,
             |sec, s| evict_by_key(sec, |k| s.evict_secret(k)),
@@ -986,6 +1006,7 @@ where
         let map_fn = watch.map;
         ctrl = ctrl.reconcile_on(watch_cache_then(
             api,
+            None,
             ctx.store.clone(),
             reconcilers::endpointslice::reconcile_endpointslice_inner,
             |eps, s| {
@@ -1051,6 +1072,158 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Of the Secrets and ConfigMaps of a cluster, the controller keeps what it
+    /// can use: not the rest of their data, and no copy of it in an annotation.
+    /// The names stay, so that a missing object is told from an unusable one. It
+    /// asks for few of them at a time, because a page is in memory as a whole.
+    #[tokio::test]
+    async fn only_usable_data_of_secrets_and_config_maps_is_kept() {
+        const LARGE: &str = "bGFyZQ==bGFyZQ==";
+        let object = |name: &str, data: serde_json::Value| {
+            json!({
+                "metadata": {
+                    "name": name, "namespace": "tenant", "uid": name, "resourceVersion": "1",
+                    "annotations": {
+                        "kubectl.kubernetes.io/last-applied-configuration": LARGE
+                    },
+                    "managedFields": [{"manager": LARGE}]
+                },
+                "data": data
+            })
+        };
+        let lkg = crate::tls_policy::LKG_SECRET_NAME;
+        let mut own_lkg = object(lkg, json!({"a-class": "cA=="}));
+        own_lkg["metadata"]["namespace"] = json!("minkgw");
+        let secrets = json!([
+            object("release", json!({"release": "bGFyZQ=="})),
+            object(
+                "cert",
+                json!({"tls.crt": "Yw==", "tls.key": "/w==", "ca.crt": "bGFyZQ=="})
+            ),
+            own_lkg,
+            // Only the namespace of the controller says what this one is.
+            object(lkg, json!({"a-class": "bGFyZQ==", "tls.crt": "Yw=="})),
+        ]);
+        let mut binary = object("cert", json!({"ca.crt": "c", "notes.txt": LARGE}));
+        binary["binaryData"] = json!({"blob": "bGFyZQ=="});
+        let policy = object(
+            "policy",
+            json!({"tlsPolicy.yaml": "p", "other.yaml": LARGE}),
+        );
+        let config_maps = json!([object("app", json!({"app.conf": LARGE})), binary, policy]);
+
+        let largest_page = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let asked = Arc::clone(&largest_page);
+        let api = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let query = req.uri().query().unwrap_or_default();
+            let (kind, items) = match req.uri().path().rsplit('/').next() {
+                Some("secrets") => ("Secret", secrets.clone()),
+                Some("configmaps") => ("ConfigMap", config_maps.clone()),
+                _ => ("Gateway", json!([])),
+            };
+            let limit = query.split('&').find_map(|q| q.strip_prefix("limit="));
+            let body = (!query.contains("watch=true")).then(|| {
+                if kind != "Gateway" {
+                    let limit = limit.map_or(u32::MAX, |limit| limit.parse().unwrap());
+                    asked.fetch_max(limit, std::sync::atomic::Ordering::Relaxed);
+                }
+                let list = json!({
+                    "apiVersion": "v1", "kind": format!("{kind}List"),
+                    "metadata": {"resourceVersion": "10"}, "items": items
+                });
+                kube::client::Body::from(list.to_string().into_bytes())
+            });
+            async move {
+                match body {
+                    Some(body) => Ok::<_, std::convert::Infallible>(http::Response::new(body)),
+                    None => std::future::pending().await,
+                }
+            }
+        });
+        let client = kube::Client::new(api, "default");
+
+        let check = |store: &ConfigStore| {
+            let stored = |map: &dashmap::DashMap<NamespacedName, crate::store::SecretState>| {
+                let mut stored: Vec<_> = map
+                    .iter()
+                    .map(|e| {
+                        let mut keys: Vec<_> = e.data.keys().cloned().collect();
+                        keys.sort();
+                        format!("{}/{}: {}", e.key().namespace, e.key().name, keys.join(" "))
+                    })
+                    .collect();
+                stored.sort();
+                stored
+            };
+            assert_eq!(
+                stored(&store.secrets),
+                [
+                    &format!("minkgw/{lkg}: a-class"),
+                    "tenant/cert: tls.crt",
+                    &format!("tenant/{lkg}: tls.crt"),
+                    "tenant/release: ",
+                ]
+            );
+            assert_eq!(store.secret_invalid_utf8_keys.len(), 1);
+            assert!(
+                store
+                    .secret_invalid_utf8_keys
+                    .iter()
+                    .all(|e| e.contains("tls.key"))
+            );
+            assert_eq!(
+                stored(&store.config_maps),
+                [
+                    "tenant/app: ",
+                    "tenant/cert: ca.crt",
+                    "tenant/policy: tlsPolicy.yaml",
+                ]
+            );
+        };
+        let until_stored = async |store: &ConfigStore| {
+            let all = async {
+                while store.secrets.len() + store.config_maps.len() < 7 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), all)
+                .await
+                .unwrap();
+        };
+        let new_context = || {
+            Arc::new(ReconcileContext {
+                store: Arc::new(ConfigStore::new()),
+                client: client.clone(),
+            })
+        };
+
+        // The kinds' own controllers.
+        let ctx = new_context();
+        let shutdown = LeaderShutdown::new();
+        let (secrets, _, secret_task) =
+            spawn_controller(&SECRET, &client, &ctx, "minkgw", shutdown.clone());
+        let (config_maps, _, config_map_task) =
+            spawn_controller(&CONFIG_MAP, &client, &ctx, "minkgw", shutdown);
+        until_stored(&ctx.store).await;
+        check(&ctx.store);
+        let kept = format!("{:?} {:?}", secrets.state(), config_maps.state());
+        assert_eq!((secrets.len(), config_maps.len()), (4, 3));
+        assert!(!kept.contains("large") && !kept.contains(LARGE), "{kept}");
+
+        // The watches of a controller that depends on them.
+        let ctx = new_context();
+        let (_, _, gateway_task) =
+            spawn_controller(&GATEWAY, &client, &ctx, "minkgw", LeaderShutdown::new());
+        until_stored(&ctx.store).await;
+        check(&ctx.store);
+
+        let largest_page = largest_page.load(std::sync::atomic::Ordering::Relaxed);
+        assert!((1..=20).contains(&largest_page), "{largest_page}");
+        for task in [secret_task, config_map_task, gateway_task] {
+            task.abort();
+        }
+    }
 
     #[test]
     fn controller_kind_round_trips_and_owners_stay_consistent() {

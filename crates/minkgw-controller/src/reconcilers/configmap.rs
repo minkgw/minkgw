@@ -1,15 +1,29 @@
 //! ConfigMap reconciler.
 //!
-//! Caches every ConfigMap's data in `store.config_maps` so BackendTLSPolicy and
+//! Caches the data of ConfigMaps in `store.config_maps`, as far as [`trim`] leaves
+//! it, so BackendTLSPolicy and
 //! Gateway frontend validation can resolve CA certificate references at
 //! reconcile and compile time.
 
 use super::{ReconcileContext, ReconcileError};
 use crate::store::{ConfigStore, NamespacedName, SecretState};
+use crate::tls_policy::TLS_POLICY_DATA_KEY;
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::runtime::controller::Action;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Leave out what nothing reads. A cluster has many ConfigMaps that are not for
+/// minkgw, and each can have 1 MiB.
+pub fn trim(cm: &mut ConfigMap, _controller_namespace: &str) {
+    cm.metadata.managed_fields = None;
+    // `kubectl apply` keeps a copy of the whole ConfigMap in one.
+    cm.metadata.annotations = None;
+    cm.binary_data = None;
+    if let Some(data) = &mut cm.data {
+        data.retain(|key, _| matches!(key.as_str(), "ca.crt" | TLS_POLICY_DATA_KEY));
+    }
+}
 
 pub fn reconcile_configmap_inner(
     cm: &ConfigMap,
@@ -39,8 +53,7 @@ pub fn reconcile_configmap_inner(
 
     // Store every ConfigMap that could be a CA-cert source: the referencing
     // BackendTLSPolicy may reconcile after the ConfigMap, so filtering by current
-    // policies here would drop certs. Entries are small (just ca.crt data) and
-    // the prune loop evicts deleted ones.
+    // policies here would drop certs. The prune loop evicts deleted ones.
     let data: HashMap<String, String> = cm
         .data
         .as_ref()

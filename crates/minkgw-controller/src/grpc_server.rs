@@ -259,19 +259,18 @@ impl ConfigDistribution for ConfigServer {
             reviewed: now,
             next_review: now + STREAM_REVIEW_INTERVAL,
         };
-        if self.store.accepts_data_plane(&node) {
-            // A reconnecting data plane tells us what it is running right now;
-            // that is a Programmed ACK for that content.
-            self.store.record_applied_with_digests(
-                &node,
-                gateway.clone(),
-                req.last_applied_fingerprint,
-                req.last_applied_enforce_digest.clone(),
-                req.last_applied_audit_digest.clone(),
-            );
-        } else {
+        // A reconnecting data plane tells us what it is running right now;
+        // that is a Programmed ACK for that content.
+        let recorded = self.store.record_applied_with_digests(
+            &node,
+            gateway.clone(),
+            req.last_applied_fingerprint,
+            req.last_applied_enforce_digest.clone(),
+            req.last_applied_audit_digest.clone(),
+        );
+        if !recorded && !self.store.accepts_data_plane(&node, &gateway.namespace) {
             log::warn!(
-                "rejecting data plane registration for node '{}': max {} nodes reached",
+                "rejecting data plane registration for node '{}': max {} nodes per namespace reached",
                 node,
                 ConfigStore::MAX_DATA_PLANE_NODES
             );
@@ -376,7 +375,7 @@ impl ConfigDistribution for ConfigServer {
         };
         if !recorded {
             return Err(Status::resource_exhausted(format!(
-                "max {} data plane nodes reached",
+                "max {} data plane nodes per namespace reached",
                 ConfigStore::MAX_DATA_PLANE_NODES
             )));
         }
@@ -972,7 +971,7 @@ mod tests {
         );
         assert!(!store.is_programmed());
         // The cap is free again for the replacement pod.
-        assert!(store.accepts_data_plane("dp-replacement"));
+        assert!(store.accepts_data_plane("dp-replacement", "ns"));
     }
 
     /// Only the end of a stream removes a record, so a report that comes later

@@ -18,7 +18,7 @@
 //! 3. A record is of the pod and Gateway of the token, whatever the call
 //!    claims, and lasts only as long as one of the pod's streams.
 //! 4. From every state, once faults stop, each running pod's current config is
-//!    recorded if there is room, and nothing is left of a deleted pod.
+//!    recorded if its namespace has room, and nothing is left of a deleted pod.
 //!
 //! Reviews are decided when they arrive and answered later, so an answer may be
 //! outdated. Each pod calls from an address of its own, and a flood of made-up
@@ -326,7 +326,8 @@ impl Pod {
 struct Held {
     /// The Gateway and version recorded for each node.
     records: BTreeMap<String, (String, u64)>,
-    /// How many more nodes fit.
+    /// How many more nodes of the first pod's namespace fit. The other
+    /// namespaces have room for all.
     room: usize,
     /// The number of streams of each node.
     streams: BTreeMap<String, usize>,
@@ -460,20 +461,21 @@ impl Key {
         } else {
             self.held.streams.remove(&node);
             if self.held.records.remove(&node).is_some() {
-                self.held.room += 1;
+                self.held.room += usize::from(scenario.shares_room(pod));
             }
         }
     }
 
     /// Whether the server records that `pod` runs `version`.
     fn record(&mut self, scenario: &Scenario, pod: usize, version: u64) -> bool {
+        let takes_room = scenario.shares_room(pod);
         let pod = scenario.pods[pod];
         let node = pod.node();
         let known = self.held.records.contains_key(&node);
-        if version == 0 || !(known || self.held.room > 0) {
+        if version == 0 || !(known || !takes_room || self.held.room > 0) {
             return false;
         }
-        self.held.room -= usize::from(!known);
+        self.held.room -= usize::from(takes_room && !known);
         let gateway = data_plane_node(pod.namespace, pod.gateway);
         self.held.records.insert(node, (gateway, version));
         true
@@ -708,11 +710,19 @@ pub(super) struct Scenario {
     pub(super) pods: &'static [PodRef],
     pub(super) faults: &'static [Fault],
     pub(super) budget: u8,
-    /// How many of the pods fit into the store.
+    /// How many pods of the first one's namespace fit into the store.
     pub(super) room: usize,
     pub(super) max_states: usize,
     /// What the production receiver does (`dp_model::startup`).
     pub(super) reports_after_reconnect: bool,
+}
+
+impl Scenario {
+    /// Whether `room` counts for the pod, because it is in the first one's
+    /// namespace.
+    fn shares_room(&self, pod: usize) -> bool {
+        self.pods[pod].namespace == self.pods[0].namespace
+    }
 }
 
 /// The API server's side of the reviews.
@@ -836,7 +846,8 @@ impl Harness {
         let entered = runtime.enter();
         let reviews = Arc::<Mutex<Reviews>>::default();
         let store = Arc::new(ConfigStore::new());
-        let tight = scenario.room < scenario.pods.len();
+        let sharing = (0..scenario.pods.len()).filter(|&pod| scenario.shares_room(pod));
+        let tight = scenario.room < sharing.count();
         let others = if tight {
             ConfigStore::MAX_DATA_PLANE_NODES - scenario.room
         } else {
@@ -1205,7 +1216,8 @@ impl Harness {
         });
         Held {
             records: records.collect(),
-            room: ConfigStore::MAX_DATA_PLANE_NODES - store.data_plane_applied.len(),
+            room: ConfigStore::MAX_DATA_PLANE_NODES
+                - store.data_planes_in(self.scenario.pods[0].namespace),
             streams: self.server.auth.open_streams(),
             remembered: remembered.collect(),
         }
@@ -1326,15 +1338,17 @@ impl World for Scenario {
 
     /// Invariant 4. Nothing is promised while the API server is down.
     fn is_good(key: &Key) -> bool {
+        let namespace = |pod: &Pod| pod.node.split('/').next().map(str::to_string);
         let settled = |pod: &Pod| {
             let recorded = key.held.records.get(&pod.node).map(|(_, version)| *version);
             if !pod.alive {
                 return recorded.is_none() && pod.streams() == 0;
             }
             let current = Some(key.version);
+            let has_no_room = key.held.room == 0 && namespace(pod) == namespace(&key.pods[0]);
             pod.read.is_some()
                 && pod.runs == key.version
-                && (recorded == current || recorded.is_none() && key.held.room == 0)
+                && (recorded == current || recorded.is_none() && has_no_room)
         };
         !key.api_up || key.pods.iter().all(settled)
     }

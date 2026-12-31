@@ -595,8 +595,10 @@ where
 
 /// Watch `api` with default backoff, running `cache` on apply and `evict` on
 /// delete before emitting dependent `ObjectRef<K>`s to `Controller::reconcile_on` (#66).
+/// Each object goes through `trim` first.
 pub fn watch_cache_then<O, K, D>(
     api: Api<O>,
+    trim: Option<Trim<'_, O>>,
     store: Arc<ConfigStore>,
     cache: fn(&O, &ConfigStore) -> Result<(), ReconcileError>,
     evict: fn(&O, &ConfigStore) -> bool,
@@ -607,7 +609,9 @@ where
     K: Resource<DynamicType = ()> + 'static,
     D: Fn(&O) -> Vec<ObjectRef<K>> + Send + Sync + 'static,
 {
-    let stream = watcher(api, watcher::Config::default()).default_backoff();
+    let stream = watcher(api, watch_config(trim))
+        .modify(trimming(trim))
+        .default_backoff();
     cache_then_events(stream, store, cache, evict, dependents)
 }
 
@@ -736,8 +740,38 @@ where
     })
 }
 
+/// Objects per page of a list whose objects are trimmed. Such an object can have
+/// 1 MiB that is not kept, and a whole page is in memory before the first of its
+/// objects is trimmed.
+const TRIMMED_PAGE_SIZE: u32 = 20;
+
+/// Removes what nothing reads from an object, before it is kept in memory. The
+/// second argument is the namespace of the controller.
+pub type TrimFn<K> = fn(&mut K, &str);
+
+/// A [`TrimFn`] with the namespace of the controller.
+pub type Trim<'a, K> = (TrimFn<K>, &'a str);
+
+fn trimming<K>(trim: Option<Trim<'_, K>>) -> impl FnMut(&mut K) + Send + use<K> {
+    let trim = trim.map(|(trim, namespace)| (trim, namespace.to_string()));
+    move |object| {
+        if let Some((trim, namespace)) = &trim {
+            trim(object, namespace);
+        }
+    }
+}
+
+fn watch_config<K>(trim: Option<Trim<'_, K>>) -> watcher::Config {
+    let config = watcher::Config::default();
+    match trim {
+        Some(_) => config.page_size(TRIMMED_PAGE_SIZE),
+        None => config,
+    }
+}
+
 fn tracked_watch<K>(
     client: &kube::Client,
+    trim: Option<Trim<'_, K>>,
 ) -> (
     Store<K>,
     impl futures::Stream<Item = Result<watcher::Event<K>, watcher::Error>> + Send + 'static,
@@ -747,7 +781,7 @@ where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
     let (reader, writer) = reflector::store::<K>();
-    let config = watcher::Config::default();
+    let config = watch_config(trim);
     // The guard parses each object twice, so the core kinds, which do not gain
     // values that this version cannot read, do without it.
     let events = if K::group(&()) == "gateway.networking.k8s.io" {
@@ -761,6 +795,7 @@ where
     } else {
         watcher(Api::<K>::all(client.clone()), config).right_stream()
     };
+    let events = events.modify(trimming(trim));
     let (stream, ready) =
         track_reflector_ready(reflector::reflector(writer, events).default_backoff());
     (reader, stream, ready)
@@ -775,11 +810,15 @@ where
 /// compiled config kept every route ever created (seen 2026-09-07: 180 routes
 /// compiled for a suite that has ~30 live at any time). `touched_objects`
 /// includes deletes, so a deletion is evicted as soon as the watch reports it.
-pub fn controller<K>(client: &kube::Client) -> (Controller<K>, ReflectorReady)
+/// Each object goes through `trim` before it is kept.
+pub fn controller<K>(
+    client: &kube::Client,
+    trim: Option<Trim<'_, K>>,
+) -> (Controller<K>, ReflectorReady)
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
-    let (reader, stream, ready) = tracked_watch::<K>(client);
+    let (reader, stream, ready) = tracked_watch(client, trim);
     (
         Controller::for_stream(stream.touched_objects(), reader),
         ready,
@@ -810,7 +849,7 @@ pub fn spec_controller<K>(
 where
     K: Resource<DynamicType = ()> + Clone + Debug + Send + Sync + DeserializeOwned + 'static,
 {
-    let (reader, stream, ready) = tracked_watch::<K>(client);
+    let (reader, stream, ready) = tracked_watch::<K>(client, None);
     let stream = spec_changes(stream, Arc::clone(store)).touched_objects();
     (Controller::for_stream(stream, reader), ready)
 }
@@ -1142,7 +1181,7 @@ mod tests {
             }
         });
         let client = kube::Client::new(api, "default");
-        let (routes, stream, ready) = tracked_watch::<HTTPRoute>(&client);
+        let (routes, stream, ready) = tracked_watch::<HTTPRoute>(&client, None);
         let mut stream = std::pin::pin!(stream);
         let store = ConfigStore::new();
         // After each list, what the store has once the routes are pruned.
