@@ -2818,7 +2818,10 @@ async fn scenario_18_auth_response_headers_apply_to_an_accepted_upgrade() {
         String::from_utf8(got).unwrap()
     }
 
-    for pre_routing in [true, false] {
+    // A backend that names the cookie in `Connection` would have a proxy in front
+    // of the gateway drop the new one.
+    let cases = [true, false].map(|pre| ["upgrade", "upgrade, set-cookie"].map(|c| (pre, c)));
+    for (pre_routing, connection) in cases.into_iter().flatten() {
         let (auth_addr, _) = spawn_auth_grpc(Arc::new(|_| {
             Box::pin(async {
                 Ok(tonic::Response::new(ok_response(OkHttpResponse {
@@ -2844,14 +2847,12 @@ async fn scenario_18_auth_response_headers_apply_to_an_accepted_upgrade() {
         tokio::spawn(async move {
             let (mut stream, _) = backend.accept().await.unwrap();
             read_until(&mut stream, "\r\n\r\n").await;
-            stream
-                .write_all(
-                    b"HTTP/1.1 101 X\r\nconnection: upgrade\r\nupgrade: websocket\r\n\
-                      sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
-                      set-cookie: a=1\r\nset-cookie: b=2\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            let answer = format!(
+                "HTTP/1.1 101 X\r\nconnection: {connection}\r\nupgrade: websocket\r\n\
+                 sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+                 set-cookie: a=1\r\nset-cookie: b=2\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
             read_until(&mut stream, "ping").await;
             stream.write_all(b"pong").await.unwrap();
             let _ = stream.read(&mut [0]).await;
@@ -2884,7 +2885,7 @@ async fn scenario_18_auth_response_headers_apply_to_an_accepted_upgrade() {
             .await
             .unwrap();
         let head = read_until(&mut client, "\r\n\r\n").await;
-        let ctx = format!("pre_routing={pre_routing}; {head}");
+        let ctx = format!("pre_routing={pre_routing}, connection={connection}; {head}");
         assert!(head.starts_with("HTTP/1.1 101 "), "{ctx}");
         let mut got: Vec<_> = head
             .lines()

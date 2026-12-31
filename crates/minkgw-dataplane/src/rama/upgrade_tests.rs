@@ -257,6 +257,51 @@ async fn a_route_cannot_change_the_handshake_of_an_accepted_upgrade() {
     assert_eq!(arrived(&mut ws.backend).await, ("ping".into(), false));
 }
 
+/// A backend cannot have the gateway's headers removed from an accepted upgrade
+/// by naming them in `Connection`: a proxy in front of the gateway drops what
+/// that names (RFC 9110 §7.6.1). Only the backend's own headers of those names
+/// go, with its other hop-by-hop headers, and the WebSocket works.
+#[tokio::test(start_paused = true)]
+async fn a_backend_cannot_name_away_the_gateways_headers_on_an_accepted_upgrade() {
+    let (mut ws, head) = web_socket_with(
+        None,
+        |route| {
+            route.response_headers_set = Arc::new(vec![(
+                "x-served-by".parse().unwrap(),
+                "gateway".parse().unwrap(),
+            )]);
+        },
+        "sec-websocket-protocol: chat\r\n",
+        "HTTP/1.1 101 X\r\nconnection: Upgrade, X-Served-By, x-hop\r\n\
+         connection: keep-alive\r\nupgrade: websocket\r\n\
+         sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+         sec-websocket-extensions: permessage-deflate\r\n\
+         sec-websocket-protocol: chat\r\n\
+         keep-alive: timeout=5\r\nproxy-connection: keep-alive\r\n\
+         x-hop: 1\r\nx-kept: 1\r\nx-served-by: backend\r\n\r\n",
+    )
+    .await;
+
+    assert_eq!(
+        header_lines(&head),
+        [
+            "connection: upgrade",
+            "sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=",
+            "sec-websocket-extensions: permessage-deflate",
+            "sec-websocket-protocol: chat",
+            "upgrade: websocket",
+            "x-kept: 1",
+            "x-served-by: gateway",
+        ],
+        "{head}"
+    );
+
+    ws.client.write_all(b"ping").await.unwrap();
+    assert_eq!(arrived(&mut ws.backend).await, ("ping".into(), false));
+    ws.backend.write_all(b"pong").await.unwrap();
+    assert_eq!(arrived(&mut ws.client).await, ("pong".into(), false));
+}
+
 /// A cookie that a route adds joins the backend's cookies.
 #[tokio::test(start_paused = true)]
 async fn a_route_adds_a_cookie_to_those_of_an_accepted_upgrade() {
