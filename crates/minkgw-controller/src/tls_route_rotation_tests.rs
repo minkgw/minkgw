@@ -499,7 +499,7 @@ fn assert_installed(
     };
     assert_eq!(a.tls_mode, TlsMode::Terminate, "{case}");
     assert_eq!(a.cert.is_some(), a_serves, "{case}");
-    let target = &a.routes[A_HOST];
+    let target = &a.routes[A_HOST].backends[0];
     assert_eq!(
         (&*target.namespace, &*target.service, target.port),
         (owner.namespace(), "tcp", 9000),

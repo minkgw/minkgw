@@ -107,6 +107,7 @@ These are the request routing and traffic management features defined in the Gat
 | TLSRoute Passthrough | Supported | Core. SNI-based routing, raw TLS forwarded to backend. |
 | TLSRoute Terminate | Supported | Extended (`TLSRouteModeTerminate`). TLS decrypted at proxy, TCP proxied to backend. |
 | TLSRoute Terminate + BackendTLSPolicy re-encryption | Supported | Extended in v1.7.0 (feature `BackendTLSPolicy`; test `BackendTLSPolicyTLSRouteTerminate`). Controller discovers `TLSRoute` ancestors and emits namespaced `BackendTlsConfig` (failing closed on invalid policies); dataplane re-encrypts upstream TLS streams with CA/hostname/SAN verification and optional Gateway backend client cert. |
+| TLSRoute weighted backends | Supported | Each new connection goes to one of the `backendRefs` by weight. The share of an invalid backend, or of one without endpoints, is refused. |
 | TLSRoute mixed mode | Supported | Extended (`TLSRouteModeMixed`, graduated to Standard in v1.7.0). Passthrough and Terminate listeners on same Gateway. |
 | SNI extraction (ClientHello peek) | Supported | Uses rustls Acceptor to parse SNI from ClientHello. |
 | SNI multiplexer | Supported | Routes to Passthrough backend, Terminate (the HTTPS service), or TlsTerminate (decrypt + TCP/TLS proxy). |

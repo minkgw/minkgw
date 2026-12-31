@@ -8,7 +8,7 @@ use crate::tls::PortServerConfigs;
 use crate::udp_proxy::{Sessions, udp_listener_loop};
 use minkgw_types::{
     BackendEndpoint, BackendGroup, CompiledConfig, L4ProxyRoute, PathRule, RouteConfig,
-    WeightedBackend,
+    TlsPassthroughRoute, WeightedBackend,
 };
 use std::net::SocketAddr;
 use std::sync::Mutex;
@@ -519,6 +519,134 @@ fn accept_pauses_at_the_limit_of_open_files() {
             .expect("accepted once the limit allows it")
             .expect("the loop still runs");
     });
+}
+
+fn tls_route(hostnames: &[&str], backends: Vec<WeightedBackend>) -> TlsPassthroughRoute {
+    TlsPassthroughRoute {
+        sni_hostnames: hostnames.iter().map(|h| h.to_string()).collect(),
+        backend_namespace: "ns".into(),
+        backend_port: 5432,
+        listener_name: "tls".into(),
+        listener_port: PORT.into(),
+        tls_mode: "Passthrough".into(),
+        backends,
+        ..Default::default()
+    }
+}
+
+/// Send a ClientHello for `host` and wait until the connection ends.
+async fn connect_tls(front: &Front, host: &str) {
+    let mut client = TcpStream::connect(front.addr).await.unwrap();
+    let hello = super::tests::build_client_hello(host);
+    client.write_all(&hello).await.unwrap();
+    // The backend does not read the hello, so this can end with a reset.
+    let mut name = Vec::new();
+    let read = tokio::time::timeout(LIMIT, client.read_to_end(&mut name));
+    let _ = read.await.expect("an end");
+}
+
+/// Both hostnames of the route share one rotation, which goes on when the config
+/// changes elsewhere.
+#[tokio::test]
+async fn a_tls_route_splits_its_connections_by_weight() {
+    let mut peers = Vec::new();
+    for name in ["blue", "green", "drained"] {
+        peers.push((name, Peer::start(L4::Tcp, name).await));
+    }
+    let contacts = || -> Vec<usize> { peers.iter().map(|(_, p)| p.contacts()).collect() };
+    let groups = || peers.iter().map(|(n, p)| group("ns", n, p.addr)).collect();
+    let config = |backends: Vec<WeightedBackend>, only: &str| CompiledConfig {
+        tls_passthrough_routes: vec![TlsPassthroughRoute {
+            backend_service: only.into(),
+            ..tls_route(&["a.test", "b.test"], backends)
+        }],
+        ..config(None, None, groups())
+    };
+    let split = || {
+        vec![
+            backend_ref("ns", "drained", 0),
+            backend_ref("ns", "blue", 3),
+            // A backend that the route may not use.
+            WeightedBackend {
+                weight: 1,
+                ..Default::default()
+            },
+            backend_ref("ns", "green", 2),
+        ]
+    };
+    let front = Front::start(L4::Tcp, config(split(), "blue")).await;
+    for host in ["a.test", "b.test", "b.test"] {
+        connect_tls(&front, host).await;
+    }
+    front.publish(with_http_route(config(split(), "blue"), "web.test"));
+    for host in ["b.test", "a.test", "b.test"] {
+        connect_tls(&front, host).await;
+    }
+    assert_eq!(contacts(), [3, 2, 0], "of 6 connections, 1 is refused");
+
+    front.publish(config(vec![backend_ref("ns", "drained", 0)], ""));
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [3, 2, 0], "no backend has a weight");
+
+    // From a controller that sends only one backend.
+    front.publish(config(vec![], "green"));
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [3, 3, 0]);
+}
+
+/// A route keeps its rotation although another one has the first of its hostnames,
+/// and routes with the same backends have a rotation each.
+#[tokio::test]
+async fn overlapping_tls_routes_keep_a_rotation_each() {
+    let mut peers = Vec::new();
+    for name in ["blue", "green", "red"] {
+        peers.push((name, Peer::start(L4::Tcp, name).await));
+    }
+    let contacts = || -> Vec<usize> { peers.iter().map(|(_, p)| p.contacts()).collect() };
+    let config = |routes: Vec<TlsPassthroughRoute>| CompiledConfig {
+        tls_passthrough_routes: routes,
+        ..config(
+            None,
+            None,
+            peers.iter().map(|(n, p)| group("ns", n, p.addr)).collect(),
+        )
+    };
+    let split = || vec![backend_ref("ns", "blue", 1), backend_ref("ns", "green", 1)];
+    let both = || tls_route(&["a.test", "b.test"], split());
+    // Each update is for another part of the config.
+    let update = |front: &Front, routes| front.publish(with_http_route(config(routes), "web.test"));
+
+    let red = || tls_route(&["a.test"], vec![backend_ref("ns", "red", 1)]);
+    let front = Front::start(L4::Tcp, config(vec![red(), both()])).await;
+    for _ in 0..4 {
+        connect_tls(&front, "b.test").await;
+        update(&front, vec![red(), both()]);
+    }
+    assert_eq!(contacts(), [2, 2, 0]);
+
+    let same = || tls_route(&["a.test"], split());
+    let front = Front::start(L4::Tcp, config(vec![same(), both()])).await;
+    for expected in [[4, 2, 0], [4, 4, 0]] {
+        for host in ["a.test", "b.test"] {
+            connect_tls(&front, host).await;
+            update(&front, vec![same(), both()]);
+        }
+        assert_eq!(contacts(), expected);
+    }
+
+    // The route for one of the hostnames is added later.
+    let front = Front::start(L4::Tcp, config(vec![both()])).await;
+    connect_tls(&front, "a.test").await;
+    assert_eq!(contacts(), [5, 4, 0]);
+    for (host, expected) in [
+        ("a.test", [5, 5, 0]),
+        ("b.test", [6, 5, 0]),
+        ("a.test", [7, 5, 0]),
+    ] {
+        update(&front, vec![same(), both()]);
+        connect_tls(&front, host).await;
+        assert_eq!(contacts(), expected, "{host}");
+    }
 }
 
 /// Held connections of a TCPRoute's port must not cost the other ports theirs.

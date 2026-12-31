@@ -326,6 +326,7 @@ message URLRewriteFilter {
 
 message TlsPassthroughRoute {
   repeated string sni_hostnames = 1;
+  // The first backend with a weight, for dataplanes that do not know `backends`.
   string backend_service = 2;
   uint32 backend_port = 3;
   string listener_name = 4;
@@ -342,6 +343,8 @@ message TlsPassthroughRoute {
   repeated string route_hostnames = 13;
   // Set true for `tls_mode == "Terminate"` when listener cert violates `enforce` policy.
   bool tls_cert_blocked = 14;
+  // All backendRefs with weights. request_headers is unused at L4.
+  repeated WeightedBackend backends = 15;
 }
 
 message L4ProxyRoute {

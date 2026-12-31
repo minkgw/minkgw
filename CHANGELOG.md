@@ -41,6 +41,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`GRPCRoute` status on a Gateway:** a route that no listener takes because of its namespace, hostname or `port` said `Accepted=True` and counted in `attachedRoutes`, although it got no traffic. It now gets the same conditions as an `HTTPRoute`. A filter of an unknown type is reported and its requests get an error, and the status of a route with `RequestMirror` says that no copies are sent.
 - **Timeouts such as `1m30s` were ignored:** only durations with one unit were read, so a rule with another one had no timeout.
 - **`HTTPRoute` `retry.backoff`** was accepted but not applied. The dataplane now waits that long before each retry, within `timeouts.request`.
+- **A `TLSRoute` used only the first of its backends and ignored weights:** a backend with `weight: 0` got all connections if it was the first. Connections are now split by weight, as for a `TCPRoute`. The share of a backend that is invalid or has no endpoints is refused. **Check routes with several backends:** one without weights now uses all of them.
 
 ## [0.9.0] - 2026-12-30
 

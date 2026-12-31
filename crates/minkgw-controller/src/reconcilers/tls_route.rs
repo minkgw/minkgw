@@ -277,18 +277,20 @@ pub fn reconcile_tls_route_inner(
 
     if let Some(rule) = route.spec.rules.first() {
         for bref in &rule.backend_refs {
+            let weight = bref.weight.unwrap_or(1);
+
             // Validate group and kind: only core group ("" or unset) + Service kind supported
             let group = bref.group.as_deref().unwrap_or("");
             let kind = bref.kind.as_deref().unwrap_or("Service");
             if !group.is_empty() || kind != "Service" {
                 all_resolved = false;
                 resolved_reason = "InvalidKind";
+                backend_refs.push(BackendRefState::invalid(weight));
                 continue;
             }
 
             let ns = bref.namespace.as_deref().unwrap_or(namespace);
             let port = bref.port.unwrap_or(0);
-            let weight = bref.weight.unwrap_or(1);
 
             // Cross-namespace check
             if ns != namespace
@@ -305,6 +307,7 @@ pub fn reconcile_tls_route_inner(
                 if resolved_reason == "ResolvedRefs" {
                     resolved_reason = "RefNotPermitted";
                 }
+                backend_refs.push(BackendRefState::invalid(weight));
                 continue;
             }
 
@@ -1204,6 +1207,7 @@ mod tests {
                 name: "backend-svc".to_string(),
                 namespace: Some("other-ns".to_string()),
                 port: Some(443),
+                weight: Some(3),
                 ..Default::default()
             }],
         );
@@ -1216,7 +1220,7 @@ mod tests {
         };
         let stored = store.tls_routes.get(&key).unwrap();
         assert!(!stored.parent_refs[0].resolved_refs);
-        assert!(stored.backend_refs.is_empty());
+        assert_eq!(stored.backend_refs, [BackendRefState::invalid(3)]);
     }
 
     // --- Conformance: TLSRouteMixedTerminationSameNamespace ---
