@@ -7,8 +7,10 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use kube::Resource;
+use kube::core::DeserializeGuard;
 use kube::runtime::controller::Action;
-use kube::runtime::reflector::ObjectRef;
+use kube::runtime::reflector::{self, ObjectRef};
+use kube::runtime::watcher;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -17,6 +19,7 @@ use crate::descriptors::{self, KindDescriptor, WatchDependentCaches};
 use crate::gateway_types::{BackendTLSPolicy, Gateway, GatewayClass};
 use crate::reconcilers::provisioner::DataplaneTemplate;
 use crate::reconcilers::{ReconcileContext, ReconcileError};
+use crate::registry::readable_event;
 use crate::store::{ConfigStore, Event};
 use crate::test_support::{TestWriters, mark_writer_ready};
 
@@ -46,6 +49,11 @@ pub(crate) trait ModelKind {
     fn sched_mut(&mut self) -> &mut Sched;
     fn subscribed(&self) -> bool;
     fn is_cached(&self, key: &Key) -> bool;
+    /// Whether the watch passes on this version of an object, or leaves it out
+    /// because it cannot read it. `listed` if it is part of the initial LIST.
+    fn passes_on(&self, obj: &Value, listed: bool) -> bool;
+    /// Whether a type that expects a readable object can be made from `obj`.
+    fn can_read(&self, obj: &Value) -> bool;
     /// A watch event reaches the reflector, then (if it is a change a
     /// reconcile can observe) the scheduler.
     fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>, store: &ConfigStore);
@@ -149,6 +157,28 @@ where
 
     fn is_cached(&self, key: &Key) -> bool {
         self.cache.contains_key(key)
+    }
+
+    fn passes_on(&self, obj: &Value, listed: bool) -> bool {
+        let guarded = serde_json::from_value::<DeserializeGuard<K>>(obj.clone());
+        let guarded = guarded.expect("an object with metadata");
+        // The production watch has the guard for this group only.
+        if guarded.0.is_ok() || K::group(&()) != "gateway.networking.k8s.io" {
+            return true;
+        }
+        let (known, mut writer) = reflector::store();
+        for (cached, _) in self.cache.values() {
+            writer.apply_watcher_event(&watcher::Event::Apply(K::clone(cached)));
+        }
+        let event = match listed {
+            true => watcher::Event::InitApply(guarded),
+            false => watcher::Event::Apply(guarded),
+        };
+        readable_event(event, &known).is_some()
+    }
+
+    fn can_read(&self, obj: &Value) -> bool {
+        serde_json::from_value::<K>(obj.clone()).is_ok()
     }
 
     fn deliver(&mut self, key: Key, obj: Option<Arc<Value>>, store: &ConfigStore) {

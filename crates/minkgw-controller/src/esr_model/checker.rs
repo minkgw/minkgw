@@ -543,6 +543,9 @@ pub(crate) fn check_sim_with_mode(
             if let Err(msg) = properties::check_no_dangling_store_parents(&sim.store) {
                 errs.push(msg);
             }
+            if let Err(msg) = properties::check_watches_ready(sim) {
+                errs.push(msg);
+            }
             let (_, fresh_store) = get_oracle(sim);
             if let Err(msg) =
                 properties::check_compiled_config_matches_fresh(&sim.store, &fresh_store)

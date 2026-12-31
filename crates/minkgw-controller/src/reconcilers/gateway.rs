@@ -44,11 +44,36 @@ pub fn detect_listener_conflicts(
             .or_default()
             .push(name);
     }
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::overlapping_hostnames_conflict() {
+        return overlapping_hostnames(listeners);
+    }
     groups
         .into_values()
         .filter(|names| names.len() > 1)
         .flatten()
         .map(|name| (name.to_string(), true))
+        .collect()
+}
+
+/// The listeners that conflicted up to 0.9.0: also those with an exact hostname
+/// and a wildcard that covers it.
+#[cfg(all(test, not(coverage)))]
+fn overlapping_hostnames(
+    listeners: &[(String, u16, String, Option<String>)],
+) -> HashMap<String, bool> {
+    let overlap = |a: &Option<String>, b: &Option<String>| match (a, b) {
+        (Some(a), Some(b)) => super::hostname_matches(a, b),
+        _ => true,
+    };
+    listeners
+        .iter()
+        .filter(|(name, port, protocol, hostname)| {
+            listeners.iter().any(|(n, p, proto, h)| {
+                n != name && (p, proto) == (port, protocol) && overlap(hostname, h)
+            })
+        })
+        .map(|(name, ..)| (name.clone(), true))
         .collect()
 }
 

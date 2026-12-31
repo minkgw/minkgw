@@ -4,6 +4,8 @@
 //!   controller status write on routes and `BackendTLSPolicy`.
 //! - No `ConfigStore` entry refers to a parent that is absent from the store at
 //!   a resting place.
+//! - At a resting place every watch has delivered its initial LIST and all later
+//!   events, whatever the objects in the cluster are.
 //! - Compiling the resting `ConfigStore` yields the same `CompiledConfig`
 //!   (including `config_fingerprint`) as compiling a fresh controller's store.
 //! - The compiled config sends a listener's TCP, UDP and TLS connections only
@@ -698,6 +700,25 @@ pub(crate) fn check_compiler_woken(
         ));
     }
     Ok(())
+}
+
+/// Property 10: at a resting place, the watch of every kind in the scenario has
+/// delivered its initial LIST and all later events. A fresh controller can be stuck
+/// in the same way, so the comparison with one does not show it.
+pub(crate) fn check_watches_ready(sim: &Sim) -> Result<(), String> {
+    let waiting = sim
+        .cluster
+        .watch
+        .iter()
+        .filter(|(kind, events)| sim.kinds.contains_key(kind) && !events.is_empty());
+    let waiting: Vec<Kind> = waiting.map(|(kind, _)| *kind).collect();
+    if sim.listing.is_empty() && waiting.is_empty() {
+        return Ok(());
+    }
+    let listing: Vec<_> = sim.listing.keys().collect();
+    Err(format!(
+        "WATCH NOT READY: events wait for {waiting:?}, and the initial LIST of {listing:?} is not complete"
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

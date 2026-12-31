@@ -46,6 +46,8 @@ impl Size {
     }
 
     pub(crate) fn fits(self, limit: Self) -> bool {
+        #[cfg(all(test, not(coverage)))]
+        let limit = crate::route_budget::limit_in_model(limit);
         self.message <= limit.message && self.memory <= limit.memory
     }
 }

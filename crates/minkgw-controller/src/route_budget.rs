@@ -38,6 +38,46 @@ const COPY: Size = Size {
     memory: size_of::<RouteConfig>() + 512,
 };
 
+/// How much smaller the limits of a Gateway are in the models that ask for it.
+#[cfg(all(test, not(coverage)))]
+const SMALLER: usize = 1200;
+
+/// The limit that a model check asks for: usually `limit`.
+#[cfg(all(test, not(coverage)))]
+pub(crate) fn limit_in_model(limit: Size) -> Size {
+    use crate::esr_model::mutations;
+    let part = |of: usize| Size {
+        message: limit.message / of,
+        memory: limit.memory / of,
+    };
+    if mutations::routes_have_no_budget() {
+        Size {
+            message: usize::MAX,
+            memory: usize::MAX,
+        }
+    } else if !mutations::small_budgets() {
+        limit
+    } else if limit == MAX_ROUTE {
+        // Larger than the others, so that three routes are too much for a Gateway.
+        part(500)
+    } else {
+        part(SMALLER)
+    }
+}
+
+/// Whether the compiled routes of a Gateway take no more than all limits together.
+#[cfg(all(test, not(coverage)))]
+pub(crate) fn within_all_limits(size: Size) -> bool {
+    use crate::esr_model::mutations;
+    let part = if mutations::small_budgets() {
+        SMALLER
+    } else {
+        1
+    };
+    let limit = MAX_GATEWAY_WITH_DENIALS + MAX_GATEWAY_CLOSED;
+    size.message <= limit.message / part && size.memory <= limit.memory / part
+}
+
 /// The message of the `Accepted` condition of a route over `MAX_ROUTE`.
 pub(crate) const ROUTE_TOO_LARGE: &str = "Route is too large: every match and hostname needs its own \
     copy of the filters and backends of its rule. All copies together may take 4 MiB, and 16 MiB \
@@ -205,6 +245,11 @@ pub(crate) fn limit_rules<R: LimitedRule>(rules: &mut Vec<R>, copies: usize) -> 
     if compiled_size(rules, copies).fits(MAX_ROUTE) {
         return false;
     }
+    #[cfg(all(test, not(coverage)))]
+    if crate::esr_model::mutations::routes_over_budget_are_dropped() {
+        rules.clear();
+        return true;
+    }
     rules.iter_mut().for_each(R::deny);
     if !compiled_size(rules, copies).fits(MAX_ROUTE) {
         rules.truncate(1);
@@ -319,6 +364,10 @@ impl GatewayBudgets {
                 continue;
             }
             denied += 1;
+            #[cfg(all(test, not(coverage)))]
+            if crate::esr_model::mutations::routes_over_budget_are_dropped() {
+                continue;
+            }
             let denial = denial_of(compiled);
             let size = Size::of(&denial);
             if (budget.used + size).fits(MAX_GATEWAY_WITH_DENIALS) {

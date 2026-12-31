@@ -698,7 +698,7 @@ pub fn is_not_found(err: &ReconcileError) -> bool {
 /// watch never becomes ready. A version that cannot be read is left out: the last
 /// one in `known`, if any, stays until the object is deleted. A list replaces
 /// what is known, so it gets that last one again.
-fn readable_event<K>(
+pub(crate) fn readable_event<K>(
     event: watcher::Event<DeserializeGuard<K>>,
     known: &Store<K>,
 ) -> Option<watcher::Event<K>>

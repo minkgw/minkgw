@@ -749,6 +749,9 @@ fn compile_parents(
             let denies_its_hostname = !listener.conflicted
                 && matches!(listener.protocol.as_str(), "HTTP" | "HTTPS")
                 && !listener.external_auth_filters.is_empty();
+            #[cfg(all(test, not(coverage)))]
+            let denies_its_hostname = denies_its_hostname
+                && !crate::esr_model::mutations::rejected_listeners_are_left_out();
             if listener.accepted || denies_its_hostname {
                 // For HTTPS/TLS Terminate listeners, resolve cert data from Secrets
                 // unless active TLS policy enforce blocks the leaf/chain SPKI.
