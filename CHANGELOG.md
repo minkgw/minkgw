@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The dataplane needs less memory for connections and requests. Each request reserved memory for opening a backend connection and for an `ExternalAuth` server, also if it needed neither, and each HTTPS connection kept the memory of its TLS handshake until it was closed. In a test on amd64, a dataplane with 5,000 quiet HTTPS connections took 205 MiB, where `0.9.1` took 317, and 349 instead of 503 with requests on all of them.
+
 ### Fixed
 
 - A backend can no longer have the gateway's response headers removed when it accepts an upgrade (WebSocket). The dataplane passed the `Connection` header of the backend's `101 Switching Protocols` on to the client unchanged. A proxy or CDN in front of the gateway must remove every header that `Connection` names, so a backend could name headers there that the gateway sets with a `ResponseHeaderModifier`, the CORS filter or an `ExternalAuth` server's `response_headers_to_add`. With `Connection: upgrade, set-cookie`, for example, a session cookie that the authorization server refreshed was lost. The dataplane now removes the backend's headers that `Connection` names before it sets its own, as for any other response, and sends `Connection: upgrade`. The backend's `Keep-Alive` and `Proxy-Connection` no longer reach the client either. Clients that connect to the gateway directly got all of the gateway's headers. Releases `0.8.3` to `0.9.1` are affected.

@@ -268,6 +268,10 @@ fn record_frontend_handshake_error(
     }
 }
 
+/// A client's connection after its TLS handshake. Boxed, because every layer
+/// that it passes through on the way to the HTTP server stores it in its future.
+pub(super) type ClientStream = Box<TlsStream<TcpStream>>;
+
 /// Passes the client's certificate on to the request path, if the handshake
 /// got one that validates under the policy of `handshake`.
 #[derive(Clone)]
@@ -278,14 +282,13 @@ struct PeerCertExtractor<S> {
     telemetry: Option<Arc<HandshakeTelemetry>>,
 }
 
-impl<S> Service<TlsStream<TcpStream>> for PeerCertExtractor<S>
-where
-    S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
-{
-    type Output = S::Output;
-    type Error = BoxError;
-
-    async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
+impl<S> PeerCertExtractor<S> {
+    /// Adds what the handshake of `stream` showed to its extensions. The guard
+    /// counts the connection for as long as it is held.
+    fn inspect(
+        &self,
+        stream: TlsStream<TcpStream>,
+    ) -> (ClientStream, Option<Arc<StalePolicyGuard>>) {
         let raw: rama::tls::rustls::dep::tokio_rustls::server::TlsStream<TcpStream> = stream.into();
         let (peer_certs, ver, kx, cs, handshake_kind) = {
             let conn = raw.get_ref().1;
@@ -321,7 +324,7 @@ where
             Some(rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest)
         );
         let stream = TlsStream::new(raw);
-        let _stale_guard = self.telemetry.as_ref().map(|tel| {
+        let stale_guard = self.telemetry.as_ref().map(|tel| {
             tel.recorder
                 .record_handshake_success_opt(TlsDirection::Frontend, ver, kx, cs);
             record_frontend_audit_on_accept(tel, ver, kx, signing_callback_ran);
@@ -351,6 +354,19 @@ where
                 stream.extensions().insert(params);
             }
         }
+        (Box::new(stream), stale_guard)
+    }
+}
+
+impl<S> Service<ClientStream> for PeerCertExtractor<S>
+where
+    S: Service<ClientStream, Error: Into<BoxError>> + Clone,
+{
+    type Output = S::Output;
+    type Error = BoxError;
+
+    async fn serve(&self, stream: ClientStream) -> Result<Self::Output, Self::Error> {
+        let (stream, _stale_guard) = self.inspect(*stream);
         self.inner.serve(stream).await.map_err(Into::into)
     }
 }
@@ -360,17 +376,17 @@ where
 struct Handshaken;
 
 impl Service<TlsStream<TcpStream>> for Handshaken {
-    type Output = TlsStream<TcpStream>;
+    type Output = ClientStream;
     type Error = BoxError;
 
     async fn serve(&self, stream: TlsStream<TcpStream>) -> Result<Self::Output, Self::Error> {
-        Ok(stream)
+        Ok(Box::new(stream))
     }
 }
 
 impl<S> Service<TcpStream> for PortTlsAcceptor<S>
 where
-    S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
+    S: Service<ClientStream, Error: Into<BoxError>> + Clone,
 {
     type Output = S::Output;
     type Error = BoxError;
@@ -397,7 +413,9 @@ where
         };
         let tls_config = TlsServerConfig::new().with_dynamic_config(Arc::new(provider));
         let acceptor = TlsAcceptorService::new(tls_config, Handshaken, true);
-        let stream = match limit_handshake("client", acceptor.serve(stream)).await {
+        // Boxed, so that the connection does not keep the memory of its handshake.
+        let handshake = Box::pin(limit_handshake("client", acceptor.serve(stream)));
+        let stream = match handshake.await {
             Ok(s) => s,
             Err(e) => {
                 debug!("rama: TLS handshake failed: {e}");
@@ -604,7 +622,7 @@ mod tests {
         tokio::task::JoinHandle<Result<S::Output, BoxError>>,
     )
     where
-        S: Service<TlsStream<TcpStream>, Error: Into<BoxError>> + Clone,
+        S: Service<ClientStream, Error: Into<BoxError>> + Clone,
     {
         let table = tls_table_443((&cert.0, &cert.1), None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -617,9 +635,8 @@ mod tests {
         (client, served)
     }
 
-    fn never_reached() -> impl Service<TlsStream<TcpStream>, Output = (), Error = BoxError> + Clone
-    {
-        rama::service::service_fn(|_: TlsStream<TcpStream>| async {
+    fn never_reached() -> impl Service<ClientStream, Output = (), Error = BoxError> + Clone {
+        rama::service::service_fn(|_: ClientStream| async {
             panic!("the handshake never completes")
         })
     }
@@ -688,7 +705,7 @@ mod tests {
         let release = Arc::new(tokio::sync::Notify::new());
         let inner = rama::service::service_fn({
             let release = Arc::clone(&release);
-            move |_stream: TlsStream<TcpStream>| {
+            move |_stream: ClientStream| {
                 let (reached, release) = (reached.clone(), Arc::clone(&release));
                 async move {
                     reached.send(()).await.unwrap();

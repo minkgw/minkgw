@@ -61,9 +61,10 @@ pub async fn handoff_loop<S>(
             .extensions()
             .insert(SocketInfo::new(local.map(Into::into), peer.into()));
         let service = service.clone();
-        exec.spawn_task(async move {
+        // Boxed, because `spawn_task` stores the future that it gets twice.
+        exec.spawn_task(Box::pin(async move {
             let _ = service.serve(stream).await;
-        });
+        }));
     }
 }
 

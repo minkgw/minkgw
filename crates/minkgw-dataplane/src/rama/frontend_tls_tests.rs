@@ -1114,7 +1114,7 @@ async fn acceptor_refuses(
 ) -> bool {
     let service = PortTlsAcceptor::new(
         table,
-        rama::service::service_fn(|_: rama::tls::rustls::server::TlsStream<_>| async {
+        rama::service::service_fn(|_: super::tls::ClientStream| async {
             Ok::<_, rama::error::BoxError>(())
         }),
     );
@@ -1159,19 +1159,17 @@ async fn client_cert_passed_on(
 
     let service = PortTlsAcceptor::new(
         table,
-        rama::service::service_fn(
-            |stream: rama::tls::rustls::server::TlsStream<_>| async move {
-                let extensions = stream.extensions();
-                let cert = extensions
-                    .get_ref::<FrontendClientCert>()
-                    .map(|c| Arc::clone(&c.0));
-                let has_chain = extensions
-                    .get_ref::<NegotiatedTlsParameters>()
-                    .is_some_and(|p| p.peer_certificate_chain.is_some());
-                assert_eq!(cert.is_some(), has_chain);
-                Ok::<_, rama::error::BoxError>(cert)
-            },
-        ),
+        rama::service::service_fn(|stream: super::tls::ClientStream| async move {
+            let extensions = stream.extensions();
+            let cert = extensions
+                .get_ref::<FrontendClientCert>()
+                .map(|c| Arc::clone(&c.0));
+            let has_chain = extensions
+                .get_ref::<NegotiatedTlsParameters>()
+                .is_some_and(|p| p.peer_certificate_chain.is_some());
+            assert_eq!(cert.is_some(), has_chain);
+            Ok::<_, rama::error::BoxError>(cert)
+        }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = TcpStream::connect(listener.local_addr().unwrap())
