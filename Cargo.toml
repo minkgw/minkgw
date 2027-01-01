@@ -25,7 +25,10 @@ log = "0.4"
 env_logger = "0.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-log = "0.2"
-mimalloc = "3.7"
+# By default, 3.7 returns free memory to the system only in whole 2 MiB blocks. Under
+# load nearly every block has something in it, so a pod stays at its peak. Without
+# transparent huge pages it returns single pages.
+mimalloc = { version = "3.7", features = ["no_thp"] }
 futures = "0.3"
 bytes = "1"
 http = "1"
@@ -36,8 +39,6 @@ x509-parser = { version = "0.18", default-features = false }
 sha2 = "0.11"
 
 # NEW for Phase 7 (Gateway API)
-# gateway-api: deferred -- 0.19 requires kube 2.x/k8s-openapi 0.26, incompatible with workspace kube 3.x/k8s-openapi 0.27
-# Will resolve in Plan 02 when reconcilers actually need CRD types (options: downgrade kube, define types manually, or wait for gateway-api 0.20)
 thiserror = "2"
 
 # NEW for Phase 6 (gRPC + proto)

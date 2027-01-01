@@ -27,6 +27,8 @@ mod http_upgrade_tests;
 #[cfg(test)]
 mod legacy_leaf_tests;
 #[cfg(test)]
+mod memory_tests;
+#[cfg(test)]
 mod mixed_version_tests;
 mod proxy;
 #[cfg(test)]

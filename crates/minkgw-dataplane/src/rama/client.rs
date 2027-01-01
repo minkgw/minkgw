@@ -1276,6 +1276,9 @@ impl Upstream {
         }
     }
 
+    /// A connection for `req`, from the pool or a new one. Connecting is boxed:
+    /// its future is several times larger than the rest of a request, and most
+    /// requests reuse a connection.
     async fn lease(&self, req: &Request, target: UpstreamTarget) -> Result<Lease, BoxError> {
         let pool = Arc::clone(&self.pool);
         let policy_key = if target.tls {
@@ -1295,7 +1298,7 @@ impl Upstream {
                     c
                 }
                 None => {
-                    let c = self.connect(req, target, policy_key).await?;
+                    let c = Box::pin(self.connect(req, target, policy_key)).await?;
                     self.h2_add(target, &c);
                     c
                 }
@@ -1310,7 +1313,7 @@ impl Upstream {
         }
         let conn = match self.pool.take_with_policy(&target, policy_key) {
             Some(c) => c,
-            None => self.connect(req, target, policy_key).await?,
+            None => Box::pin(self.connect(req, target, policy_key)).await?,
         };
         conn.exchange.begin();
         Ok(Lease {

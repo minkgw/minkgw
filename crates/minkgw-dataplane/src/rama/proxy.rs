@@ -512,6 +512,8 @@ impl ProxyService {
         );
     }
 
+    /// Callers box its future, which is large, because most requests have no
+    /// `ExternalAuth` filter.
     #[allow(clippy::too_many_arguments)]
     async fn run_ext_authz_chain(
         &self,
@@ -833,20 +835,19 @@ impl ProxyService {
         let mut auth_response_headers: Vec<HeaderMutationOp> = Vec::new();
         if let Some(b) = bucket
             && !b.external_auth_filters.is_empty()
-            && let Err(reply) = self
-                .run_ext_authz_chain(
-                    &b.external_auth_filters,
-                    AuthPhase::PreRouting,
-                    &ctx,
-                    snap,
-                    &mut req,
-                    &mut buffered_body,
-                    &mut auth_response_headers,
-                    max_request_body_bytes(),
-                    None,
-                    None,
-                )
-                .await
+            && let Err(reply) = Box::pin(self.run_ext_authz_chain(
+                &b.external_auth_filters,
+                AuthPhase::PreRouting,
+                &ctx,
+                snap,
+                &mut req,
+                &mut buffered_body,
+                &mut auth_response_headers,
+                max_request_body_bytes(),
+                None,
+                None,
+            ))
+            .await
         {
             let status = reply.status;
             self.account_direct_reply(&ctx, &path_owned, "ext_authz", status, start);
@@ -906,20 +907,19 @@ impl ProxyService {
             } => {
                 let overall_deadline = request_timeout.map(|d| clock::now() + d);
                 if !external_auth_filters.is_empty()
-                    && let Err(deny) = self
-                        .run_ext_authz_chain(
-                            &external_auth_filters,
-                            AuthPhase::PostRouting,
-                            &ctx,
-                            snap,
-                            &mut req,
-                            &mut buffered_body,
-                            &mut auth_response_headers,
-                            max_request_body_bytes,
-                            None,
-                            overall_deadline,
-                        )
-                        .await
+                    && let Err(deny) = Box::pin(self.run_ext_authz_chain(
+                        &external_auth_filters,
+                        AuthPhase::PostRouting,
+                        &ctx,
+                        snap,
+                        &mut req,
+                        &mut buffered_body,
+                        &mut auth_response_headers,
+                        max_request_body_bytes,
+                        None,
+                        overall_deadline,
+                    ))
+                    .await
                 {
                     let status = deny.status;
                     self.account_direct_reply(&ctx, &path_owned, "ext_authz", status, start);
@@ -1087,7 +1087,7 @@ impl ProxyService {
         if !plan.external_auth_filters.is_empty()
             && let Some((snap, ctx)) = auth_ctx.as_ref()
         {
-            self.run_ext_authz_chain(
+            Box::pin(self.run_ext_authz_chain(
                 &plan.external_auth_filters,
                 AuthPhase::PostRouting,
                 ctx,
@@ -1098,7 +1098,7 @@ impl ProxyService {
                 plan.max_request_body_bytes,
                 plan.trace.as_ref(),
                 overall_deadline,
-            )
+            ))
             .await?;
 
             if !plan.deferred_mirrors.is_empty() {
