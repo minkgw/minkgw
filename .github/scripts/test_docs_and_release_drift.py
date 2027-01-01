@@ -482,8 +482,9 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
             self._assert_contains(release_jobs[job], "uses: actions/attest@", f"release.yml {job}")
             for ref in re.findall(r"(?:--tag|-t) (\S+)", release_jobs[job]):
                 self.assertIn("@$digest", ref, f"release.yml {job} must push by digest, not set the tag {ref}")
-        self._assert_contains(release_jobs["publish"], "needs: [manifests, chart]", "release.yml publish")
-        self._assert_contains(release_jobs["release"], "needs: publish", "release.yml release")
+        self._assert_contains(release_jobs["publish"], "needs: [verify, manifests, chart]", "release.yml publish")
+        self._assert_contains(release_jobs["publish"], 'if [ "$LATEST" = true ]; then', "release.yml publish")
+        self._assert_contains(release_jobs["release"], "needs: [verify, publish]", "release.yml release")
 
         # deny.toml must check every Linux target the release images and CI build.
         deny = tomllib.loads(self._read("deny.toml"))
@@ -892,6 +893,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
                 "GITHUB_REF_NAME": f"v{chart_version}",
                 "IMAGE_NS": "ghcr.io/minkgw",
                 "GH_TOKEN": "test-token",
+                "LATEST": "false",
                 "GH_CAPTURE_NOTES": captured_path,
                 "GH_CAPTURE_ARGS": captured_args,
             }

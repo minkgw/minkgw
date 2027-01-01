@@ -2,8 +2,9 @@
 # on github.com or in the GitHub app.
 #
 # Runs when a push to main changes the chart, and does nothing if the chart's
-# version is tagged already. To try again, start it by hand on main. Releases from
-# a `release-X.Y` branch are tagged by hand.
+# version is tagged already. Start it by hand on main to try again, or to release
+# the head of a `release-X.Y` branch. It always runs on main, so its code is
+# main's, and the settings below need no change for a new release branch.
 #
 # It needs these settings of the repository:
 #   - An environment `release`: a required reviewer, no bypass for administrators,
@@ -23,13 +24,18 @@ on:
     branches: [main]
     paths: [deploy/helm/Chart.yaml]
   workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to release: main or release-X.Y"
+        required: false
+        default: main
 
 permissions:
   contents: read
 
-# A newer commit replaces one that still waits for approval.
+# A newer commit replaces one of the same branch that still waits for approval.
 concurrency:
-  group: tag-release
+  group: tag-release-${{ github.ref }}-${{ inputs.branch || 'main' }}
   cancel-in-progress: true
 
 jobs:
@@ -44,12 +50,21 @@ jobs:
       actions: read # To read the environment.
     outputs:
       tag: ${{ steps.preflight.outputs.tag }}
+      sha: ${{ steps.preflight.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the commit to release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.branch && format('refs/heads/{0}', inputs.branch) || github.sha }}
+          path: target
+          persist-credentials: false
       - name: Check the version, the approval rule and CI
         id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ inputs.branch || 'main' }}
+          TARGET_DIR: target
         run: python3 -W error .github/scripts/release-preflight.py
 
   tag:
@@ -72,4 +87,5 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           TAG: ${{ needs.preflight.outputs.tag }}
-        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"

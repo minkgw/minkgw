@@ -1,8 +1,11 @@
 # Release: a `vX.Y.Z` tag publishes multi-arch images and the Helm chart to GHCR.
 #
-#   ghcr.io/minkgw/controller:X.Y.Z (+ latest)   linux/amd64, linux/arm64
-#   ghcr.io/minkgw/dataplane:X.Y.Z  (+ latest)   linux/amd64, linux/arm64
+#   ghcr.io/minkgw/controller:X.Y.Z (+ latest*)  linux/amd64, linux/arm64
+#   ghcr.io/minkgw/dataplane:X.Y.Z  (+ latest*)  linux/amd64, linux/arm64
 #   oci://ghcr.io/minkgw/charts/minkgw   version X.Y.Z
+#
+# * Only if no higher version is released, so that a fix for an older one does
+#   not move `latest` back.
 #
 # Each architecture builds natively on its own runner (no QEMU). Images, their
 # manifest lists and the chart are pushed by digest, without a tag, and then
@@ -40,12 +43,17 @@ jobs:
     if: github.repository == 'minkgw/minkgw'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      latest: ${{ steps.highest.outputs.latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # All branches, for the next step.
       - name: Verify that the commit is on main or a release branch
         run: .github/scripts/check-release-commit.sh
+      - name: Check whether this is the highest version
+        id: highest
+        run: echo "latest=$(.github/scripts/is-highest-release.sh "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: ${{ env.HELM_VERSION }}
@@ -294,7 +302,7 @@ jobs:
 
   publish:
     name: set the public tags
-    needs: [manifests, chart]
+    needs: [verify, manifests, chart]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -313,6 +321,7 @@ jobs:
       - name: Tag the signed images and the chart
         env:
           CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+          LATEST: ${{ needs.verify.outputs.latest }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -324,12 +333,14 @@ jobs:
           tag controller "$controller" "$VERSION"
           tag dataplane "$dataplane" "$VERSION"
           tag charts/minkgw "$CHART_DIGEST" "$VERSION"
-          tag controller "$controller" latest
-          tag dataplane "$dataplane" latest
+          if [ "$LATEST" = true ]; then
+            tag controller "$controller" latest
+            tag dataplane "$dataplane" latest
+          fi
 
   release:
     name: github release
-    needs: publish
+    needs: [verify, publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -342,6 +353,7 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ needs.verify.outputs.latest }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -370,5 +382,5 @@ jobs:
             echo "Release $GITHUB_REF_NAME already exists; only attaching the SBOMs."
             gh release upload "$GITHUB_REF_NAME" /tmp/sboms/*.spdx.json --clobber
           else
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --verify-tag /tmp/sboms/*.spdx.json
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --verify-tag "--latest=$LATEST" /tmp/sboms/*.spdx.json
           fi
