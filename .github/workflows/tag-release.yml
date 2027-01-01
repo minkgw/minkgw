@@ -1,0 +1,75 @@
+# Creates the tag `vX.Y.Z`, which starts release.yml, after a person approves it
+# on github.com or in the GitHub app.
+#
+# Runs when a push to main changes the chart, and does nothing if the chart's
+# version is tagged already. To try again, start it by hand on main. Releases from
+# a `release-X.Y` branch are tagged by hand.
+#
+# It needs these settings of the repository:
+#   - An environment `release`: a required reviewer, no bypass for administrators,
+#     and `main` as the only deployment branch. Self-review must be allowed, as the
+#     person who merges the release also approves it.
+#   - A private GitHub App of the organization, installed on this repository, with
+#     write access to contents. Its workload federation policy trusts this workflow
+#     on main, for `push` and `workflow_dispatch`, with the claim
+#     `environment: release`. So there is no private key to store, and only the
+#     approved job can act as the App.
+#   - The variable RELEASE_APP_CLIENT_ID in that environment.
+#   - The App on the bypass list of the ruleset for `v*` tags.
+name: tag-release
+
+on:
+  push:
+    branches: [main]
+    paths: [deploy/helm/Chart.yaml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit replaces one that still waits for approval.
+concurrency:
+  group: tag-release
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: check the release
+    if: github.repository == 'minkgw/minkgw' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60 # It waits for ci-checks on the same commit.
+    permissions:
+      contents: read
+      checks: read
+      actions: read # To read the environment.
+    outputs:
+      tag: ${{ steps.preflight.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the version, the approval rule and CI
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -W error .github/scripts/release-preflight.py
+
+  tag:
+    name: tag ${{ needs.preflight.outputs.tag }}
+    needs: preflight
+    if: needs.preflight.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      # A tag created with GITHUB_TOKEN would not start release.yml.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+      - name: Create the tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"

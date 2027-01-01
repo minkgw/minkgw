@@ -371,6 +371,7 @@ class DocsAndReleaseDriftTests(unittest.TestCase):
         reviewed_actions = {
             "actions/attest": (4, 2, 2),
             "actions/checkout": (7, 0, 1),
+            "actions/create-github-app-token": (3, 5, 0),
             "actions/upload-artifact": (7, 0, 2),
             "actions/download-artifact": (8, 0, 2),
             "azure/setup-helm": (5, 1, 0),

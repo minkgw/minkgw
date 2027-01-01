@@ -36,6 +36,8 @@ env:
 jobs:
   verify:
     name: verify release metadata
+    # The other jobs need this one, so a tag in a copy of the repository does nothing.
+    if: github.repository == 'minkgw/minkgw'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
