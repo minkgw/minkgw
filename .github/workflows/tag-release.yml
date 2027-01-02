@@ -1,0 +1,91 @@
+# Creates the tag `vX.Y.Z`, which starts release.yml, after a person approves it
+# on github.com or in the GitHub app.
+#
+# Runs when a push to main changes the chart, and does nothing if the chart's
+# version is tagged already. Start it by hand on main to try again, or to release
+# the head of a `release-X.Y` branch. It always runs on main, so its code is
+# main's, and the settings below need no change for a new release branch.
+#
+# It needs these settings of the repository:
+#   - An environment `release`: a required reviewer, no bypass for administrators,
+#     and `main` as the only deployment branch. Self-review must be allowed, as the
+#     person who merges the release also approves it.
+#   - A private GitHub App of the organization, installed on this repository, with
+#     write access to contents. Its workload federation policy trusts this workflow
+#     on main, for `push` and `workflow_dispatch`, with the claim
+#     `environment: release`. So there is no private key to store, and only the
+#     approved job can act as the App.
+#   - The variable RELEASE_APP_CLIENT_ID in that environment.
+#   - The App on the bypass list of the ruleset for `v*` tags.
+name: tag-release
+
+on:
+  push:
+    branches: [main]
+    paths: [deploy/helm/Chart.yaml]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to release: main or release-X.Y"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+# A newer commit replaces one of the same branch that still waits for approval.
+concurrency:
+  group: tag-release-${{ github.ref }}-${{ inputs.branch || 'main' }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: check the release
+    if: github.repository == 'minkgw/minkgw' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60 # It waits for ci-checks on the same commit.
+    permissions:
+      contents: read
+      checks: read
+      actions: read # To read the environment.
+    outputs:
+      tag: ${{ steps.preflight.outputs.tag }}
+      sha: ${{ steps.preflight.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the commit to release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.branch && format('refs/heads/{0}', inputs.branch) || github.sha }}
+          path: target
+          persist-credentials: false
+      - name: Check the version, the approval rule and CI
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_BRANCH: ${{ inputs.branch || 'main' }}
+          TARGET_DIR: target
+        run: python3 -W error .github/scripts/release-preflight.py
+
+  tag:
+    name: tag ${{ needs.preflight.outputs.tag }}
+    needs: preflight
+    if: needs.preflight.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      # A tag created with GITHUB_TOKEN would not start release.yml.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          permission-contents: write
+      - name: Create the tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA"
