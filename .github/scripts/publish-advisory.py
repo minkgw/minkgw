@@ -35,7 +35,7 @@ def unpublished(repo: str, version: str, api=release.gh_api) -> list[str]:
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise Refused(f"`{version}` is not a release version")
     try:
-        notes = api(f"repos/{repo}/releases/tags/v{version}")["body"]
+        notes = api(f"repos/{repo}/releases/tags/v{version}")["body"] or ""
     except subprocess.CalledProcessError as error:
         raise Refused(f"cannot read the release `v{version}`; is it published?") from error
     linked = linked_advisories(repo, notes)
@@ -69,8 +69,12 @@ def publish(repo: str, version: str, idents: list[str], api=release.gh_api, patc
             raise Refused(f"{ident} does not name {version} as the only fixed version")
         drafts.append((ident, path))
     for ident, path in drafts:
-        if patch(path)["state"] != "published":
-            raise Refused(f"GitHub did not publish {ident}")
+        try:
+            state = patch(path)["state"]
+        except subprocess.CalledProcessError as error:
+            raise Refused(f"GitHub refused to publish {ident}") from error
+        if state != "published":
+            raise Refused(f"{ident} is still not published, its state is `{state}`")
 
 
 def main(argv: list[str]) -> int:

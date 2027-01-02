@@ -48,8 +48,10 @@ on:
 permissions:
   contents: read
 
+# A group keeps only its newest waiting run, so each published version has its own.
+# Otherwise a nightly run or the next release could drop the run of a release.
 concurrency:
-  group: conformance-${{ github.event.pull_request.number || github.ref }}
+  group: conformance-${{ inputs.chart_version && format('release-{0}', inputs.chart_version) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 env:

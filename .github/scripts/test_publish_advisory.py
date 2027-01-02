@@ -26,7 +26,7 @@ def draft(state: str = "draft", fixed: tuple[str, ...] = ("0.9.2", "0.9.2")) -> 
 
 
 class CheckTests(unittest.TestCase):
-    def _unpublished(self, notes: str, published: tuple[str, ...] = (), version: str = "0.9.2") -> list[str]:
+    def _unpublished(self, notes: str | None, published: tuple[str, ...] = (), version: str = "0.9.2") -> list[str]:
         def api(path: str):
             if path == f"repos/{REPO}/releases/tags/v0.9.2":
                 return {"body": notes}
@@ -43,7 +43,7 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(self._unpublished(notes, (ONE, TWO)), [])
 
     def test_ignores_notes_without_a_link_to_an_advisory_of_this_repository(self) -> None:
-        for notes in ("Only fixes.", ONE, f"https://github.com/other/repo/security/advisories/{ONE}"):
+        for notes in (None, "", "Only fixes.", ONE, f"https://github.com/other/repo/security/advisories/{ONE}"):
             self.assertEqual(self._unpublished(notes), [])
 
     def test_refuses_a_version_that_is_not_released(self) -> None:
@@ -53,7 +53,7 @@ class CheckTests(unittest.TestCase):
 
 
 class PublishTests(unittest.TestCase):
-    def _publish(self, advisories: dict[str, dict], result: str = "published") -> list[str]:
+    def _publish(self, advisories: dict[str, dict], result: str | None = "published") -> list[str]:
         published = []
 
         def api(path: str) -> dict:
@@ -63,6 +63,8 @@ class PublishTests(unittest.TestCase):
             return advisories[ident]
 
         def patch(path: str) -> dict:
+            if result is None:
+                raise subprocess.CalledProcessError(1, "gh")
             published.append(path.rsplit("/", 1)[1])
             return {"state": result}
 
@@ -84,6 +86,7 @@ class PublishTests(unittest.TestCase):
 
     def test_fails_if_github_does_not_publish(self) -> None:
         self.assertEqual(self._publish({ONE: draft(), TWO: draft()}, "draft"), [ONE, "refused"])
+        self.assertEqual(self._publish({ONE: draft(), TWO: draft()}, None), ["refused"])
 
 
 class MainTests(unittest.TestCase):
@@ -146,6 +149,23 @@ class WorkflowTests(unittest.TestCase):
         for workflow, field in (("publish-advisory.yml", "version"), ("conformance.yml", "chart_version")):
             self.assertIn(f'gh workflow run {workflow} --ref main -f {field}="${{GITHUB_REF_NAME#v}}"', job)
             self.assertRegex(self._read(workflow), rf"\n  workflow_dispatch:\n    inputs:\n(?: .*\n)*?      {field}:\n")
+
+    def test_a_waiting_conformance_run_of_a_release_is_not_replaced(self) -> None:
+        """GitHub cancels the waiting run of a group when another one arrives."""
+        group = re.search(r"^concurrency:\n  group: (.+)$", self._read("conformance.yml"), re.M).group(1)
+        self.assertEqual(
+            group,
+            "conformance-${{ inputs.chart_version && format('release-{0}', inputs.chart_version)"
+            " || github.event.pull_request.number || github.ref }}",
+        )
+
+        def group_of(version: str | None, pull: int | None = None) -> str:
+            return f"conformance-{version and f'release-{version}' or pull or 'refs/heads/main'}"
+
+        groups = [group_of(None), group_of("0.9.2"), group_of("0.10.0"), group_of(None, 173)]
+        self.assertEqual(len(set(groups)), len(groups))
+        # A manual run without a version keeps the group of the nightly run.
+        self.assertEqual(group_of(""), group_of(None))
 
 
 if __name__ == "__main__":
