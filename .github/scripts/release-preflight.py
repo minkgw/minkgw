@@ -66,17 +66,17 @@ def tag_exists(repo: str, tag: str, api=gh_api) -> bool:
     return any(ref["ref"] == f"refs/tags/{tag}" for ref in refs)
 
 
-def require_approval(repo: str, api=gh_api) -> None:
+def require_approval(repo: str, name: str, api=gh_api) -> None:
     """A job that names a missing environment creates it without any protection."""
     try:
-        environment = api(f"repos/{repo}/environments/{ENVIRONMENT}")
+        environment = api(f"repos/{repo}/environments/{name}")
     except subprocess.CalledProcessError as error:
-        raise Refused(f"cannot read the environment `{ENVIRONMENT}`; does it exist?") from error
+        raise Refused(f"cannot read the environment `{name}`; does it exist?") from error
     rules = environment.get("protection_rules") or []
     if not any(rule["type"] == "required_reviewers" and rule.get("reviewers") for rule in rules):
-        raise Refused(f"the environment `{ENVIRONMENT}` has no required reviewer")
+        raise Refused(f"the environment `{name}` has no required reviewer")
     if environment.get("can_admins_bypass") is not False:
-        raise Refused(f"administrators can bypass the rules of the environment `{ENVIRONMENT}`")
+        raise Refused(f"administrators can bypass the rules of the environment `{name}`")
 
 
 def pending_checks(runs: list[dict]) -> list[str]:
@@ -140,7 +140,7 @@ def preflight(repo: str, sha: str, event: str, version: str, api=gh_api, sleep=t
     elif tag_exists(repo, tag, api):
         reason = f"the tag `{tag}` exists already"
     else:
-        require_approval(repo, api)
+        require_approval(repo, ENVIRONMENT, api)
         wait_for_checks(repo, sha, api, sleep)
         return tag
     if event != "push":
