@@ -384,3 +384,20 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --verify-tag "--latest=$LATEST" /tmp/sboms/*.spdx.json
           fi
+
+  # Both run on main. The advisory waits there for an approval, if there is one.
+  follow-up:
+    name: start the advisory and conformance
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish the advisory of this release
+        run: gh workflow run publish-advisory.yml --ref main -f version="${GITHUB_REF_NAME#v}"
+      - name: Test the published version
+        if: ${{ !cancelled() }}
+        run: gh workflow run conformance.yml --ref main -f chart_version="${GITHUB_REF_NAME#v}"

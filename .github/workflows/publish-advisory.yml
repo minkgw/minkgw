@@ -1,0 +1,88 @@
+# Publishes the draft security advisories of a release after a person approves it
+# on github.com or in the GitHub app.
+#
+# release.yml starts it for each release. It does nothing unless the release notes
+# link to an advisory of this repository that is not published yet. To try again,
+# start it by hand on main.
+#
+# It is a workflow of its own because an App can trust a workflow only on a
+# branch, and release.yml runs on a tag.
+#
+# It needs these settings of the repository:
+#   - An environment `advisory`: a required reviewer, no bypass for administrators,
+#     `main` as the only deployment branch, and self-review allowed.
+#   - A private GitHub App of the organization, installed on this repository, with
+#     write access to repository security advisories and nothing else. Its workload
+#     federation policy trusts this workflow on main, for `workflow_dispatch`, with
+#     the claim `environment: advisory`.
+#   - The variable ADVISORIES_APP_CLIENT_ID in that environment.
+name: publish-advisory
+run-name: "advisory: v${{ inputs.version }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published version (e.g. 0.9.2)"
+        required: true
+
+permissions:
+  contents: read
+
+# A new run for a version replaces one that still waits for approval.
+concurrency:
+  group: publish-advisory-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: true
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  check:
+    name: check the release
+    if: github.repository == 'minkgw/minkgw' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # To read the environment.
+    outputs:
+      advisories: ${{ steps.check.outputs.advisories }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find the advisories and check the approval rule
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -W error .github/scripts/publish-advisory.py check
+      - name: Check that anyone can download the fixed version
+        if: steps.check.outputs.advisories != ''
+        run: |
+          set -euo pipefail
+          for name in controller dataplane charts/minkgw; do
+            docker buildx imagetools inspect "ghcr.io/minkgw/$name:$VERSION"
+          done
+
+  publish:
+    name: publish ${{ needs.check.outputs.advisories }}
+    needs: check
+    if: needs.check.outputs.advisories != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: advisory
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The action has no input to narrow a token to advisories, so the App must
+      # not have other permissions.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.ADVISORIES_APP_CLIENT_ID }}
+      - name: Publish the advisories
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ADVISORIES: ${{ needs.check.outputs.advisories }}
+        run: python3 -W error .github/scripts/publish-advisory.py publish
